@@ -1,0 +1,46 @@
+html[data-theme='night'] {
+  --paper-bg: #1e2022;
+  --chrome-bg: #141619;
+  --sidebar-bg: #181a1d;
+  --sidebar-border: #2a2e35;
+  --tab-divider: rgba(255, 255, 255, 0.07);
+  --input-bg: rgba(255, 255, 255, 0.055);
+  --hover-bg: rgba(255, 255, 255, 0.065);
+  --active-tint: rgba(108, 182, 255, 0.13);
+  --text-primary: #e0e3e8;
+  --text-secondary: #9da5b0;
+  --text-muted: #8b949e;
+  --accent-color: #6cb6ff;
+  --caret-color: #e6edf3;
+  --selection-bg: rgba(108, 182, 255, 0.22);
+  --border-subtle: #30353e;
+  --table-stripe-bg: #23262a;
+  --code-bg: #17191c;
+  --inline-code-bg: rgba(157, 165, 176, 0.16);
+  --quote-border: #3d444d;
+  --quote-text: #9da5b0;
+  --popover-bg: #262a31;
+  --popover-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  --scrollbar-thumb: rgba(222, 222, 222, 0.14);
+  --scrollbar-thumb-hover: rgba(222, 222, 222, 0.3);
+  --font-ui: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Microsoft YaHei UI', sans-serif;
+  --font-body: 'Open Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Segoe UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
+  --code-font-size: 0.85em;
+  --code-token-heading: #79c0ff;
+  --code-token-keyword: #ff7b72;
+  --code-token-string: #a5d6ff;
+  --code-token-number: #79c0ff;
+  --code-token-func: #d2a8ff;
+  --code-token-type: #ffa657;
+  --code-token-comment: #8b949e;
+}
+
+html[data-theme='night'] .theme-pill.active,
+html[data-theme='night'] .license-primary-btn,
+html[data-theme='night'] .typora-link-popover-btn {
+  color: #141619;
+  font-weight: 600;
+}

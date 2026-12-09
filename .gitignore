@@ -1,0 +1,14 @@
+node_modules/
+dist/
+src-tauri/target/
+crates/*/target/
+src-tauri/gen/
+playwright-report/
+test-results/
+release-artifacts/
+.cargo/
+.xwin-cache/
+.secrets/
+seller-tools/
+.DS_Store
+*.log

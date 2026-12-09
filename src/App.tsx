@@ -1,0 +1,2136 @@
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type CustomThemeItem,
+  type DocumentPayload,
+  desktopApi,
+  isMacPlatform,
+  isTauriRuntime,
+  type LicenseStatusPayload,
+  type NativeFileDropPayload,
+  sanitizeExportStylesheetText,
+  type UserPreferences,
+} from './bridge/tauri-api';
+import { CloseConfirmModal } from './components/CloseConfirmModal';
+import { ContextMenu } from './components/ContextMenu';
+import { FindReplaceBar } from './components/FindReplaceBar';
+import { FolderDrawer } from './components/FolderDrawer';
+import { LicenseModal } from './components/LicenseModal';
+import { OpenTabsBar } from './components/OpenTabsBar';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { Sidebar } from './components/Sidebar';
+import { StatusBar } from './components/StatusBar';
+import { TitleBar } from './components/TitleBar';
+import { EditorWorkspace, type EditorWorkspaceHandle } from './editor/EditorWorkspace';
+import type { SearchQuerySpec } from './editor/search-highlight';
+import {
+  BUILTIN_THEMES,
+  DocSessionStore,
+  getDisplayFileName,
+  getTabDisplayLabel,
+  type ThemeId,
+} from './store/doc-session';
+
+const INITIAL_WELCOME_MD = `# Typora Lite
+
+安静、纯粹、低内存的跨平台 Markdown 写作空间。
+
+## 快速上手
+
+- **顶部标签栏**实时展示所有已打开文档（支持 \`Ctrl+W\` 关闭、\`Ctrl+Tab\` 秒切），**左侧边栏**常驻展示文档大纲与文件夹树。
+- 按 \`Ctrl + /\`（macOS 为 \`Cmd + /\`）在**所见即所得**与**源代码**间无缝切换。
+- 支持标准 GFM 语法、点击切换任务复选框、代码块一键复制、KaTeX 公式 $E = mc^2$ 与可视化表格。
+
+> [!TIP]
+> 按 \`F1\` 或点击右下角 \`?\` 可随时查看完整快捷键速查表。
+
+- [x] 顶部多文件标签栏与左侧常驻大纲
+- [ ] 点击此复选框体验直接勾选
+
+| 平台 | 原生渲染内核 | 目标常驻内存 |
+| :--- | :--- | :--- |
+| macOS | WKWebView | 35–70 MB |
+| Windows | WebView2 | 40–75 MB |
+
+\`\`\`typescript
+export function createNote(title: string): string {
+  return \`# \${title}\\n\`;
+}
+\`\`\`
+`;
+
+function collectActiveStylesheetText(): string {
+  const chunks: string[] = [];
+  for (const sheet of Array.from(document.styleSheets)) {
+    try {
+      const rules = Array.from(sheet.cssRules)
+        .map((r) => r.cssText)
+        .join('\n');
+      if (!rules) continue;
+      const mediaText = sheet.media?.mediaText?.trim() || '';
+      if (mediaText && mediaText !== 'all') {
+        chunks.push(`@media ${mediaText} {\n${rules}\n}`);
+      } else {
+        chunks.push(rules);
+      }
+    } catch {
+      // Ignore inaccessible stylesheets if any.
+    }
+  }
+  return sanitizeExportStylesheetText(chunks.join('\n'));
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const commaIdx = res.indexOf(',');
+      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('读取剪贴板图片失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function App() {
+  const store = useMemo(
+    () => new DocSessionStore(isTauriRuntime() ? '' : INITIAL_WELCOME_MD, 'github'),
+    [],
+  );
+
+  const state = useSyncExternalStore(store.subscribe, store.getState);
+  const editorRef = useRef<EditorWorkspaceHandle | null>(null);
+  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(false));
+  const tabOpChainRef = useRef<Promise<void>>(Promise.resolve());
+  const prefsHydratedRef = useRef(false);
+
+  const enqueueTabOp = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = tabOpChainRef.current.then(task, task);
+    tabOpChainRef.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }, []);
+  const startupInitRef = useRef<{
+    nextSessionForCli: number;
+    promise: Promise<
+      [
+        PromiseSettledResult<UserPreferences>,
+        PromiseSettledResult<CustomThemeItem[]>,
+        PromiseSettledResult<DocumentPayload | null>,
+      ]
+    >;
+  } | null>(null);
+  const [docSessionKey, setDocSessionKey] = useState(1);
+
+  const [findOpen, setFindOpen] = useState(false);
+  const [showReplace, setShowReplace] = useState(false);
+  const [findFocusSeq, setFindFocusSeq] = useState(0);
+  const [findQuery, setFindQuery] = useState('');
+  const [replaceText, setReplaceText] = useState('');
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const [totalMatches, setTotalMatches] = useState(0);
+
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [licenseStatus, setLicenseStatus] = useState<LicenseStatusPayload | null>(null);
+  const [licenseModalOpen, setLicenseModalOpen] = useState(false);
+  const [folderRefreshSeq, setFolderRefreshSeq] = useState(0);
+  const [closeConfirm, setCloseConfirm] = useState<{
+    open: boolean;
+    quitWholeApp: boolean;
+    saving: boolean;
+  }>({ open: false, quitWholeApp: false, saving: false });
+  const [dragHovering, setDragHovering] = useState(false);
+  const closingTabIdsRef = useRef<Set<string>>(new Set());
+  const externalCheckInFlightRef = useRef(false);
+  const dismissedExternalMtimeRef = useRef<Map<string, number>>(new Map());
+  const licenseLocked = Boolean(licenseStatus && !licenseStatus.allowed);
+  const licenseLockedRef = useRef(licenseLocked);
+  licenseLockedRef.current = licenseLocked;
+  const [ctxMenu, setCtxMenu] = useState<{ open: boolean; x: number; y: number; inTable: boolean }>({
+    open: false,
+    x: 0,
+    y: 0,
+    inTable: false,
+  });
+
+  const [printStagingHtml, setPrintStagingHtml] = useState<string | null>(null);
+
+  const activeTabObj = store.getTabById(state.activeTabId) ?? state.tabs[0];
+  const fileName = getTabDisplayLabel(activeTabObj, state.tabs);
+
+  const activeSearchSpec: SearchQuerySpec | null = useMemo(
+    () => (findOpen ? { query: findQuery, caseSensitive, activeIndex: activeMatchIndex } : null),
+    [findOpen, findQuery, caseSensitive, activeMatchIndex],
+  );
+
+  const persistUiPrefsNow = useCallback(() => {
+    if (!prefsHydratedRef.current) return;
+    const snap = store.getState();
+    void desktopApi.persistUiPreferences({
+      sidebarOpen: snap.sidebarOpen,
+      sidebarWidth: snap.sidebarWidth,
+      autoSave: snap.autoSave,
+      zoomPercent: snap.zoomPercent,
+    });
+  }, [store]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void desktopApi
+      .getLicenseStatus()
+      .then((status) => {
+        if (!cancelled) setLicenseStatus(status);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLicenseStatus({
+            status: 'expired',
+            allowed: false,
+            machineCode: 'UNKNOWN',
+            trialDaysLeft: 0,
+            licenseId: null,
+            expireDate: null,
+            reason: err instanceof Error ? err.message : '授权校验异常，请联系卖家',
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!startupInitRef.current) {
+      const nextSessionForCli = store.getState().sessionId + 1;
+      startupInitRef.current = {
+        nextSessionForCli,
+        promise: Promise.allSettled([
+          desktopApi.loadUserPreferences(),
+          desktopApi.listCustomThemes(),
+          desktopApi.openLaunchArgDocument(nextSessionForCli),
+        ]),
+      };
+    }
+    const { nextSessionForCli, promise } = startupInitRef.current;
+    void promise.then(([prefsRes, themesRes, cliDocRes]) => {
+      if (cancelled) return;
+      const customList = themesRes.status === 'fulfilled' ? themesRes.value : [];
+      store.setCustomThemes(customList);
+      if (prefsRes.status === 'fulfilled') {
+        const prefs = prefsRes.value;
+        store.setRecentFiles(prefs.recentFiles || []);
+        store.hydrateUiPreferences({
+          sidebarOpen: prefs.sidebarOpen,
+          sidebarWidth: prefs.sidebarWidth,
+          autoSave: prefs.autoSave,
+          zoomPercent: prefs.zoomPercent,
+        });
+        if (prefs.theme) {
+          const isBuiltin = BUILTIN_THEMES.some((t) => t.id === prefs.theme);
+          const isValidCustom = customList.some((c) => c.id === prefs.theme);
+          if (isBuiltin || isValidCustom) {
+            store.setTheme(prefs.theme as ThemeId);
+          }
+        }
+      }
+      if (
+        cliDocRes.status === 'fulfilled' &&
+        cliDocRes.value &&
+        store.getState().sessionId < nextSessionForCli
+      ) {
+        store.loadOpenedDocument(cliDocRes.value, { explicitSessionId: nextSessionForCli });
+        setDocSessionKey((k) => k + 1);
+      }
+      prefsHydratedRef.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [store]);
+
+  useEffect(() => {
+    const px = ((16 * state.zoomPercent) / 100).toFixed(2);
+    document.documentElement.style.setProperty('--editor-font-size', `${px}px`);
+  }, [state.zoomPercent]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const customStyleId = 'typora-custom-theme-style';
+    let styleEl = document.getElementById(customStyleId) as HTMLStyleElement | null;
+
+    if (state.theme.startsWith('custom:')) {
+      document.documentElement.setAttribute('data-theme', 'github');
+      const cssFileName = state.theme.slice('custom:'.length);
+      void desktopApi
+        .readCustomThemeCss(cssFileName)
+        .then((safeCss) => {
+          if (cancelled) return;
+          if (!styleEl) {
+            styleEl = document.createElement('style');
+            styleEl.id = customStyleId;
+            styleEl.media = 'screen';
+            document.head.appendChild(styleEl);
+          }
+          styleEl.textContent = safeCss;
+        })
+        .catch(() => {
+          if (!cancelled) {
+            store.setTheme('github');
+          }
+        });
+    } else {
+      document.documentElement.setAttribute('data-theme', state.theme);
+      styleEl?.remove();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [state.theme, store]);
+
+  const applyAndPersistUserTheme = useCallback(
+    (nextTheme: ThemeId) => {
+      store.setTheme(nextTheme);
+      void desktopApi.persistThemePreference(nextTheme);
+    },
+    [store],
+  );
+
+  // Sync window title & ANY open tab's dirty status with native close guard!
+  useEffect(() => {
+    const prefix = state.isDirty ? '● ' : '';
+    void desktopApi.syncDirtyState({
+      sessionId: state.sessionId,
+      revision: state.revision,
+      savedRevision: state.savedRevision,
+      isDirty: state.anyDirty,
+      title: `${prefix}${fileName} — Typora Lite`,
+    });
+  }, [fileName, state.anyDirty, state.isDirty, state.revision, state.savedRevision, state.sessionId]);
+
+  useEffect(() => {
+    if (!findOpen || !editorRef.current) return;
+    const res = editorRef.current.applySearch(
+      { query: findQuery, caseSensitive, activeIndex: activeMatchIndex },
+      false,
+    );
+    setTotalMatches(res.total);
+    if (res.activeIndex !== activeMatchIndex) {
+      setActiveMatchIndex(res.activeIndex);
+    }
+  }, [findOpen, findQuery, caseSensitive, activeMatchIndex, state.currentMarkdown]);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    editorRef.current?.applySearch({ query: '', caseSensitive: false, activeIndex: 0 }, false);
+    editorRef.current?.focusActiveEditor();
+  }, []);
+
+  const openFindBar = useCallback((withReplace: boolean) => {
+    const selected = editorRef.current?.getSelectedSingleLineText() || '';
+    if (selected) {
+      setFindQuery(selected);
+      setActiveMatchIndex(0);
+    }
+    setShowReplace(withReplace);
+    setFindOpen(true);
+    setFindFocusSeq((n) => n + 1);
+  }, []);
+
+  const stepSearchMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (!editorRef.current || !findQuery) return;
+      const nextIdx = totalMatches > 0 ? (activeMatchIndex + delta + totalMatches) % totalMatches : 0;
+      setActiveMatchIndex(nextIdx);
+      const res = editorRef.current.applySearch(
+        { query: findQuery, caseSensitive, activeIndex: nextIdx },
+        true,
+      );
+      setTotalMatches(res.total);
+    },
+    [activeMatchIndex, caseSensitive, findQuery, totalMatches],
+  );
+
+  const executeReplace = useCallback(
+    (all: boolean) => {
+      if (!editorRef.current || !findQuery) return;
+      const res = editorRef.current.replaceSearch(
+        { query: findQuery, caseSensitive, activeIndex: activeMatchIndex },
+        replaceText,
+        all,
+      );
+      setTotalMatches(res.total);
+      setActiveMatchIndex(res.activeIndex);
+    },
+    [activeMatchIndex, caseSensitive, findQuery, replaceText],
+  );
+
+  const showTransientNotice = useCallback(
+    (msg: string) => {
+      store.setStatusNotice(msg);
+      setTimeout(() => {
+        if (store.getState().statusNotice === msg) {
+          store.setStatusNotice(null);
+        }
+      }, 2600);
+    },
+    [store],
+  );
+
+  const handleSelectTab = useCallback(
+    (tabId: string): Promise<void> =>
+      enqueueTabOp(async () => {
+        if (tabId === store.getState().activeTabId) {
+          editorRef.current?.focusActiveEditor();
+          return;
+        }
+        await editorRef.current?.waitUntilSettledAndSync();
+        if (tabId === store.getState().activeTabId) return;
+        const target = store.getTabById(tabId);
+        if (!target) return;
+        const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+        const nextSessionId = store.getState().sessionId + 1;
+        try {
+          await desktopApi.activateOpenTab(nextSessionId, target.docToken);
+          const activated = store.activateTab(tabId, outgoingLine, nextSessionId);
+          if (activated) {
+            setDocSessionKey((k) => k + 1);
+          }
+        } catch (err) {
+          window.alert(err instanceof Error ? err.message : String(err));
+        }
+      }),
+    [enqueueTabOp, store],
+  );
+
+  const handleCloseTab = useCallback(
+    (tabId: string): Promise<void> =>
+      enqueueTabOp(async () => {
+        if (tabId === store.getState().activeTabId) {
+          await editorRef.current?.waitUntilSettledAndSync();
+        }
+        const tab = store.getTabById(tabId);
+        if (!tab) return;
+        const label = getTabDisplayLabel(tab, store.getState().tabs);
+        if (
+          tab.isDirty &&
+          !window.confirm(`文档 “${label}” 有未保存修改，确定放弃更改并关闭标签页吗？`)
+        ) {
+          return;
+        }
+        if (tabId === store.getState().activeTabId) {
+          await editorRef.current?.waitUntilSettledAndSync();
+        }
+        const latestTab = store.getTabById(tabId);
+        if (!latestTab) return;
+
+        const closingActive = store.getState().activeTabId === tabId;
+        const nextSessionIfSwitched = store.getState().sessionId + 1;
+        const closedTok = latestTab.docToken;
+        closingTabIdsRef.current.add(tabId);
+
+        try {
+          if (closingActive) {
+            const snapTabs = store.getState().tabs;
+            const idx = snapTabs.findIndex((t) => t.tabId === tabId);
+            const remaining = snapTabs.filter((t) => t.tabId !== tabId);
+            const nextTok =
+              remaining.length > 0
+                ? remaining[Math.min(idx, remaining.length - 1)].docToken
+                : null;
+            await desktopApi.activateOpenTab(nextSessionIfSwitched, nextTok);
+          }
+          const res = store.closeTab(tabId, nextSessionIfSwitched);
+          if (res.switchedActive) {
+            setDocSessionKey((k) => k + 1);
+          }
+          if (closedTok && !store.hasOtherTabWithToken(closedTok)) {
+            await desktopApi.releaseClosedTab(closedTok).catch(() => {});
+          }
+        } catch (err) {
+          window.alert(err instanceof Error ? err.message : String(err));
+        } finally {
+          closingTabIdsRef.current.delete(tabId);
+        }
+      }),
+    [enqueueTabOp, store],
+  );
+
+  const performSave = useCallback(
+    (forceSaveAs = false, silent = false, explicitTabId?: string): Promise<boolean> => {
+      const targetTabId = explicitTabId ?? store.getState().activeTabId;
+      const enqueuedTabSnap = store.getTabById(targetTabId);
+      const wasUntitledAtEnqueue = !enqueuedTabSnap?.docToken;
+      const sessionAtEnqueue =
+        store.getState().activeTabId === targetTabId ? store.getState().sessionId : null;
+      const nextOp = saveChainRef.current.then(async () => {
+        try {
+          const contentSnapshot = editorRef.current
+            ? await editorRef.current.waitUntilSettledAndSync(targetTabId)
+            : store.getTabById(targetTabId)?.currentMarkdown;
+          const tabSnap = store.getTabById(targetTabId);
+          if (!tabSnap || typeof contentSnapshot !== 'string') {
+            return false;
+          }
+
+          const revisionAtSave = tabSnap.revision;
+          const eolAtSave = tabSnap.eol;
+          const bomAtSave = tabSnap.hasBom;
+          const displayLabelAtSave = getTabDisplayLabel(tabSnap, store.getState().tabs);
+          const suggestedNameAtSave = getDisplayFileName(tabSnap.path, tabSnap.untitledIndex);
+          const existingPath = forceSaveAs ? null : tabSnap.path;
+          const currentDocToken = tabSnap.docToken;
+          const currentMtime = tabSnap.mtimeMs;
+
+          // First-time save of an Untitled tab requires that exact tab & session to remain active!
+          if (wasUntitledAtEnqueue || !currentDocToken) {
+            if (
+              sessionAtEnqueue === null ||
+              Boolean(currentDocToken) ||
+              store.getState().activeTabId !== targetTabId ||
+              store.getState().sessionId !== sessionAtEnqueue
+            ) {
+              return false;
+            }
+          }
+          const sessionIdAtSave = sessionAtEnqueue ?? store.getState().sessionId;
+
+          if (existingPath && !tabSnap.isDirty && contentSnapshot === tabSnap.rawBaseline) {
+            if (!silent) showTransientNotice('已保存');
+            return true;
+          }
+
+          if (existingPath && currentDocToken && currentMtime !== null) {
+            const ext = await desktopApi.checkExternalChange(
+              currentDocToken,
+              currentMtime,
+              existingPath,
+            );
+            if (!store.getTabById(targetTabId)) {
+              return false;
+            }
+            if (ext.changed) {
+              if (silent) {
+                showTransientNotice(
+                  ext.exists
+                    ? '自动保存暂停：文件存在外部修改，请按 Ctrl+S 确认'
+                    : '自动保存暂停：原文件已移动或删除，请按 Ctrl+S 保存',
+                );
+                return false;
+              }
+              const msg = ext.exists
+                ? `文件 “${displayLabelAtSave}” 已被外部程序修改，是否仍用当前编辑内容覆盖保存？`
+                : `磁盘上的原文件 “${displayLabelAtSave}” 已被删除，是否重新创建并保存？`;
+              if (!window.confirm(msg)) {
+                return false;
+              }
+            }
+          }
+
+          const res = await desktopApi.saveDocumentAtomic({
+            sessionId: sessionIdAtSave,
+            expectedDocToken: currentDocToken,
+            saveAs: forceSaveAs,
+            fallbackPath: existingPath,
+            suggestedName: suggestedNameAtSave,
+            content: contentSnapshot,
+            eol: eolAtSave,
+            hasBom: bomAtSave,
+            revision: revisionAtSave,
+          });
+          if (!store.getTabById(targetTabId)) {
+            if (res.docToken && res.docToken !== currentDocToken) {
+              await desktopApi.releaseClosedTab(res.docToken).catch(() => {});
+            }
+            return false;
+          }
+          if (!res.saved || !res.path || res.mtimeMs === null || !res.docToken) {
+            return false;
+          }
+          store.recordSaveSuccess({
+            tabId: targetTabId,
+            path: res.path,
+            dirPath: res.dirPath,
+            workspaceRoot: res.workspaceRoot,
+            mtimeMs: res.mtimeMs,
+            docToken: res.docToken,
+            savedSnapshot: contentSnapshot,
+            savedRevision: res.savedRevision ?? revisionAtSave,
+          });
+          if (store.getState().activeTabId === targetTabId) {
+            editorRef.current?.refreshAssetUrls();
+          }
+          if (wasUntitledAtEnqueue || forceSaveAs) {
+            setFolderRefreshSeq((n) => n + 1);
+          }
+          if (!silent) showTransientNotice('已保存');
+          return true;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (silent) {
+            showTransientNotice(`自动保存失败：${message}`);
+          } else {
+            window.alert(message);
+          }
+          return false;
+        }
+      });
+      saveChainRef.current = nextOp;
+      return nextOp;
+    },
+    [store, showTransientNotice],
+  );
+
+  // Auto-Save: when enabled and editing an already-saved active tab, save quietly after 2s idle.
+  useEffect(() => {
+    if (!state.autoSave || !state.isDirty || !state.path) return;
+    const activeId = state.activeTabId;
+    const timer = setTimeout(() => {
+      if (closingTabIdsRef.current.has(activeId)) return;
+      void performSave(false, true, activeId);
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [state.activeTabId, state.autoSave, state.isDirty, state.path, state.revision, performSave]);
+
+  const handleOpenByPath = useCallback(
+    (path: string): Promise<void> => {
+      const existing = store.findTabByPath(path);
+      if (existing) {
+        return handleSelectTab(existing.tabId);
+      }
+      return enqueueTabOp(async () => {
+        const recheck = store.findTabByPath(path);
+        if (recheck) {
+          if (recheck.tabId === store.getState().activeTabId) return;
+          const outLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+          const nextSid = store.getState().sessionId + 1;
+          await desktopApi.activateOpenTab(nextSid, recheck.docToken);
+          if (store.activateTab(recheck.tabId, outLine, nextSid)) {
+            setDocSessionKey((k) => k + 1);
+          }
+          return;
+        }
+        await editorRef.current?.waitUntilSettledAndSync();
+        const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+        const sessionBeforeRead = store.getState().sessionId;
+        try {
+          const nextSessionId = sessionBeforeRead + 1;
+          const doc = await desktopApi.readDocumentByPath(path, nextSessionId);
+          if (store.getState().sessionId !== sessionBeforeRead) {
+            await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+            return;
+          }
+          const { supersededToken } = store.loadOpenedDocument(doc, {
+            explicitSessionId: nextSessionId,
+            outgoingAnchorLine: outgoingLine,
+          });
+          if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
+            await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
+          }
+          setDocSessionKey((k) => k + 1);
+        } catch (err) {
+          window.alert(err instanceof Error ? err.message : String(err));
+        }
+      });
+    },
+    [enqueueTabOp, handleSelectTab, store],
+  );
+
+  const handleOpenRecentPath = useCallback(
+    (path: string): Promise<void> => {
+      const existing = store.findTabByPath(path);
+      if (existing) {
+        return handleSelectTab(existing.tabId);
+      }
+      return enqueueTabOp(async () => {
+        const recheck = store.findTabByPath(path);
+        if (recheck) {
+          if (recheck.tabId === store.getState().activeTabId) return;
+          const outLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+          const nextSid = store.getState().sessionId + 1;
+          await desktopApi.activateOpenTab(nextSid, recheck.docToken);
+          if (store.activateTab(recheck.tabId, outLine, nextSid)) {
+            setDocSessionKey((k) => k + 1);
+          }
+          return;
+        }
+        await editorRef.current?.waitUntilSettledAndSync();
+        const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+        const sessionBeforeRead = store.getState().sessionId;
+        try {
+          const nextSessionId = sessionBeforeRead + 1;
+          const doc = await desktopApi.openRecentDocument(path, nextSessionId);
+          if (store.getState().sessionId !== sessionBeforeRead) {
+            await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+            return;
+          }
+          const { supersededToken } = store.loadOpenedDocument(doc, {
+            explicitSessionId: nextSessionId,
+            outgoingAnchorLine: outgoingLine,
+          });
+          if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
+            await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
+          }
+          setDocSessionKey((k) => k + 1);
+        } catch (err) {
+          const prefs = await desktopApi.loadUserPreferences();
+          store.setRecentFiles(prefs.recentFiles);
+          window.alert(err instanceof Error ? err.message : String(err));
+        }
+      });
+    },
+    [enqueueTabOp, handleSelectTab, store],
+  );
+
+  const handleCreateNoteInDir = useCallback(
+    (parentDir: string, rawName: string): Promise<boolean> =>
+      enqueueTabOp(async () => {
+        await editorRef.current?.waitUntilSettledAndSync();
+        const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+        try {
+          const nextSessionId = store.getState().sessionId + 1;
+          const doc = await desktopApi.createDocumentInWorkspace(parentDir, rawName, nextSessionId);
+          const { supersededToken } = store.loadOpenedDocument(doc, {
+            explicitSessionId: nextSessionId,
+            outgoingAnchorLine: outgoingLine,
+          });
+          if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
+            await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
+          }
+          setDocSessionKey((k) => k + 1);
+          showTransientNotice(`已创建 ${getDisplayFileName(doc.path)}`);
+          return true;
+        } catch (err) {
+          window.alert(err instanceof Error ? err.message : String(err));
+          return false;
+        }
+      }),
+    [enqueueTabOp, showTransientNotice, store],
+  );
+
+  const handleCreateFolderInDir = useCallback(
+    async (parentDir: string, folderName: string): Promise<boolean> => {
+      try {
+        await desktopApi.createFolderInWorkspace(parentDir, folderName);
+        showTransientNotice(`已创建文件夹 ${folderName.trim()}`);
+        return true;
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [showTransientNotice],
+  );
+
+  const handleRenameEntry = useCallback(
+    (targetPath: string, newName: string): Promise<boolean> =>
+      enqueueTabOp(async () => {
+        const sessionBefore = store.getState().sessionId;
+        try {
+          const res = await desktopApi.renameWorkspaceEntry(targetPath, newName, sessionBefore);
+          if (res.renamedTabs.length > 0) {
+            const activeUpdated = store.applyRenamedTabs(res.renamedTabs);
+            if (activeUpdated) {
+              editorRef.current?.refreshAssetUrls();
+            }
+          }
+          if (res.recentFiles !== null) {
+            store.setRecentFiles(res.recentFiles);
+          }
+          showTransientNotice(res.warning ?? '已重命名');
+          return true;
+        } catch (err) {
+          window.alert(err instanceof Error ? err.message : String(err));
+          return false;
+        }
+      }),
+    [enqueueTabOp, showTransientNotice, store],
+  );
+
+  const handleDeleteEntry = useCallback(
+    (targetPath: string, isDir: boolean): Promise<boolean> =>
+      enqueueTabOp(async () => {
+        await editorRef.current?.waitUntilSettledAndSync();
+        const display = getDisplayFileName(targetPath);
+        const dirtyAffected = store.findDirtyTabsUnderPath(targetPath);
+        const dirtyWarning =
+          dirtyAffected.length > 0
+            ? `\n\n注意：以下已打开文档包含未保存修改，删除后更改也将一并丢失：\n${dirtyAffected
+                .map((t) => `• ${getTabDisplayLabel(t, store.getState().tabs)}`)
+                .join('\n')}`
+            : '';
+        if (
+          !window.confirm(
+            `确定要永久删除${isDir ? '文件夹' : '文档'} “${display}” 吗？${dirtyWarning}`,
+          )
+        ) {
+          return false;
+        }
+        await editorRef.current?.waitUntilSettledAndSync();
+        const sessionBefore = store.getState().sessionId;
+        const nextSessionIfActive = sessionBefore + 1;
+        try {
+          const res = await desktopApi.deleteWorkspaceEntry(
+            targetPath,
+            sessionBefore,
+            nextSessionIfActive,
+          );
+          if (res.recentFiles !== null) {
+            store.setRecentFiles(res.recentFiles);
+          }
+          if (res.deletedDocTokens.length > 0) {
+            const purgeRes = store.purgeDeletedTabTokens(
+              res.deletedDocTokens,
+              nextSessionIfActive,
+            );
+            if (purgeRes.activeReplaced) {
+              if (purgeRes.nextActiveDocToken !== null) {
+                const syncSession = store.getState().sessionId + 1;
+                await desktopApi.activateOpenTab(syncSession, purgeRes.nextActiveDocToken);
+                store.activateTab(store.getState().activeTabId, undefined, syncSession);
+              }
+              setDocSessionKey((k) => k + 1);
+            }
+          }
+          if (res.error) {
+            window.alert(res.error);
+            return false;
+          }
+          showTransientNotice('已删除');
+          return true;
+        } catch (err) {
+          window.alert(err instanceof Error ? err.message : String(err));
+          return false;
+        }
+      }),
+    [enqueueTabOp, showTransientNotice, store],
+  );
+
+  const handlePasteImageFile = useCallback(
+    async (file: File, sourceTabId: string) => {
+      let currentSnap = store.getState();
+      if (currentSnap.activeTabId !== sourceTabId) return;
+      const targetTabId = sourceTabId;
+      if (!currentSnap.path || !currentSnap.docToken) {
+        const anchored = await performSave(false, false, targetTabId);
+        if (!anchored) return;
+        currentSnap = store.getState();
+      }
+      if (
+        currentSnap.activeTabId !== targetTabId ||
+        !currentSnap.path ||
+        !currentSnap.docToken
+      ) {
+        return;
+      }
+      const targetDocToken = currentSnap.docToken;
+
+      try {
+        const ext = file.name.includes('.')
+          ? file.name.slice(file.name.lastIndexOf('.') + 1)
+          : file.type.split('/')[1] || 'png';
+        const b64 = await readFileAsBase64(file);
+        const midSnap = store.getState();
+        if (midSnap.activeTabId !== targetTabId || midSnap.docToken !== targetDocToken) return;
+        const relPath = await desktopApi.savePastedImage(targetDocToken, ext, b64);
+        await editorRef.current?.waitUntilEditorReady();
+        const afterSnap = store.getState();
+        if (afterSnap.activeTabId !== targetTabId || afterSnap.docToken !== targetDocToken) {
+          return;
+        }
+        const inserted =
+          editorRef.current?.insertPastedImage(
+            relPath,
+            file.name.replace(/\.[^.]+$/, ''),
+            targetTabId,
+          ) ?? false;
+        showTransientNotice(
+          inserted ? `图片已存入 ${relPath}` : `图片已存入 ${relPath}（请手动插入引用）`,
+        );
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [performSave, showTransientNotice, store],
+  );
+
+  const handlePickAndInsertImage = useCallback(async () => {
+    let currentSnap = store.getState();
+    const targetTabId = currentSnap.activeTabId;
+    if (!currentSnap.path || !currentSnap.docToken) {
+      const anchored = await performSave(false, false, targetTabId);
+      if (!anchored) return;
+      currentSnap = store.getState();
+    }
+    if (
+      currentSnap.activeTabId !== targetTabId ||
+      !currentSnap.path ||
+      !currentSnap.docToken
+    ) {
+      return;
+    }
+    const targetDocToken = currentSnap.docToken;
+    try {
+      const relPath = await desktopApi.pickAndCopyLocalImage(targetDocToken);
+      await editorRef.current?.waitUntilEditorReady();
+      const afterSnap = store.getState();
+      if (
+        !relPath ||
+        afterSnap.activeTabId !== targetTabId ||
+        afterSnap.docToken !== targetDocToken
+      ) {
+        return;
+      }
+      const inserted = editorRef.current?.insertPastedImage(relPath, '', targetTabId) ?? false;
+      showTransientNotice(
+        inserted ? `图片已插入 (${relPath})` : `图片已存入 ${relPath}（请手动插入引用）`,
+      );
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : String(err));
+    }
+  }, [performSave, showTransientNotice, store]);
+
+  const handleCopyAsRichHtml = useCallback(async () => {
+    if (!editorRef.current) return;
+    const md = await editorRef.current.waitUntilSettledAndSync();
+    const exportTabId = store.getState().activeTabId;
+    const exportDocToken = store.getState().docToken;
+    const htmlBody = await editorRef.current.getExportHtml((relPaths) => {
+      if (store.getState().activeTabId !== exportTabId) return Promise.resolve({});
+      return desktopApi.resolveExportImagesBase64(relPaths, exportDocToken);
+    });
+    try {
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        const item = new ClipboardItem({
+          'text/html': new Blob([htmlBody], { type: 'text/html' }),
+          'text/plain': new Blob([md], { type: 'text/plain' }),
+        });
+        await navigator.clipboard.write([item]);
+        showTransientNotice('已复制为富文本 HTML（可直接粘贴至飞书/Word/邮件）');
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(htmlBody);
+        showTransientNotice('当前环境不支持富文本剪贴板，已复制 HTML 源码文本');
+      } else {
+        showTransientNotice('复制失败：剪贴板不可用');
+      }
+    } catch {
+      showTransientNotice('复制富文本失败');
+    }
+  }, [showTransientNotice, store]);
+
+  const handlePrintPdf = useCallback(async () => {
+    if (!editorRef.current) return;
+    await editorRef.current.waitUntilSettledAndSync();
+    const exportTabId = store.getState().activeTabId;
+    const exportDocToken = store.getState().docToken;
+    const html = await editorRef.current.getExportHtml((relPaths) => {
+      if (store.getState().activeTabId !== exportTabId) return Promise.resolve({});
+      return desktopApi.resolveExportImagesBase64(relPaths, exportDocToken);
+    });
+    setPrintStagingHtml(html);
+
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+
+    const cleanupStaging = () => {
+      setPrintStagingHtml(null);
+      window.removeEventListener('afterprint', cleanupStaging);
+      window.removeEventListener('focus', cleanupOnFocus);
+    };
+    const cleanupOnFocus = () => {
+      setTimeout(cleanupStaging, 300);
+    };
+    window.addEventListener('afterprint', cleanupStaging, { once: true });
+    window.addEventListener('focus', cleanupOnFocus, { once: true });
+    window.print();
+  }, [store]);
+
+  const handleMenuAction = useCallback(
+    async (actionId: string) => {
+      switch (actionId) {
+        case 'file.new': {
+          await enqueueTabOp(async () => {
+            await editorRef.current?.waitUntilSettledAndSync();
+            const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+            const nextSessionId = store.getState().sessionId + 1;
+            await desktopApi.activateOpenTab(nextSessionId, null);
+            store.createNewTab(nextSessionId, outgoingLine);
+            setDocSessionKey((k) => k + 1);
+          });
+          break;
+        }
+        case 'file.close_tab': {
+          await handleCloseTab(store.getState().activeTabId);
+          break;
+        }
+        case 'file.open': {
+          await enqueueTabOp(async () => {
+            await editorRef.current?.waitUntilSettledAndSync();
+            const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+            try {
+              const sessionBefore = store.getState().sessionId;
+              const nextSessionId = sessionBefore + 1;
+              const doc = await desktopApi.pickAndReadDocument(nextSessionId);
+              if (doc) {
+                if (store.getState().sessionId !== sessionBefore) {
+                  await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+                  return;
+                }
+                const { supersededToken } = store.loadOpenedDocument(doc, {
+                  explicitSessionId: nextSessionId,
+                  outgoingAnchorLine: outgoingLine,
+                });
+                if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
+                  await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
+                }
+                setDocSessionKey((k) => k + 1);
+              }
+            } catch (err) {
+              window.alert(err instanceof Error ? err.message : String(err));
+            }
+          });
+          break;
+        }
+        case 'file.open_folder': {
+          try {
+            const expectedSessionId = store.getState().sessionId;
+            const folder = await desktopApi.pickAndOpenFolder(expectedSessionId);
+            if (folder && store.getState().sessionId === expectedSessionId) {
+              store.openWorkspaceFolder(folder);
+              persistUiPrefsNow();
+            }
+          } catch (err) {
+            window.alert(err instanceof Error ? err.message : String(err));
+          }
+          break;
+        }
+        case 'file.save':
+          await performSave(false);
+          break;
+        case 'file.save_as':
+          await performSave(true);
+          break;
+        case 'file.toggle_autosave':
+          store.toggleAutoSave();
+          persistUiPrefsNow();
+          showTransientNotice(store.getState().autoSave ? '已开启自动保存' : '已关闭自动保存');
+          break;
+        case 'file.export_pdf':
+          await handlePrintPdf();
+          break;
+        case 'file.export_html': {
+          try {
+            await editorRef.current?.waitUntilSettledAndSync();
+            const curSnap = store.getState();
+            const exportTabId = curSnap.activeTabId;
+            const exportDocToken = curSnap.docToken;
+            const exportTab = store.getTabById(exportTabId);
+            const cleanBaseName = getDisplayFileName(
+              curSnap.path,
+              exportTab?.untitledIndex ?? 1,
+            );
+            const htmlBody =
+              (await editorRef.current?.getExportHtml((relPaths) => {
+                if (store.getState().activeTabId !== exportTabId) return Promise.resolve({});
+                return desktopApi.resolveExportImagesBase64(relPaths, exportDocToken);
+              })) ?? '';
+            const themeCss = collectActiveStylesheetText();
+            const builtinTheme = curSnap.theme.startsWith('custom:') ? 'github' : curSnap.theme;
+            const out = await desktopApi.exportStandaloneHtml({
+              suggestedName: cleanBaseName,
+              htmlBody,
+              themeCss,
+              builtinTheme,
+              title: cleanBaseName.replace(/\.md$/i, ''),
+            });
+            if (out) {
+              showTransientNotice('已导出 HTML');
+            }
+          } catch (err) {
+            window.alert(err instanceof Error ? err.message : String(err));
+          }
+          break;
+        }
+        case 'ctx.copy': {
+          const sel = window.getSelection()?.toString() || '';
+          if (sel) void navigator.clipboard?.writeText(sel);
+          break;
+        }
+        case 'edit.copy_html':
+          await handleCopyAsRichHtml();
+          break;
+        case 'edit.undo':
+        case 'edit.redo': {
+          const active = document.activeElement;
+          if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+            document.execCommand(actionId === 'edit.undo' ? 'undo' : 'redo');
+            break;
+          }
+          editorRef.current?.execEditorCommand(actionId === 'edit.undo' ? 'undo' : 'redo');
+          break;
+        }
+        case 'edit.find':
+          openFindBar(false);
+          break;
+        case 'edit.replace':
+          openFindBar(true);
+          break;
+        case 'para.h1':
+        case 'para.h2':
+        case 'para.h3':
+        case 'para.h4':
+        case 'para.h5':
+        case 'para.h6':
+          editorRef.current?.execEditorCommand(
+            actionId.slice('para.'.length) as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6',
+          );
+          break;
+        case 'para.paragraph':
+          editorRef.current?.execEditorCommand('paragraph');
+          break;
+        case 'para.table':
+          editorRef.current?.execEditorCommand('table');
+          break;
+        case 'para.codeblock':
+          editorRef.current?.execEditorCommand('codeblock');
+          break;
+        case 'para.mathblock':
+          editorRef.current?.execEditorCommand('mathblock');
+          break;
+        case 'para.quote':
+          editorRef.current?.execEditorCommand('quote');
+          break;
+        case 'para.ul':
+          editorRef.current?.execEditorCommand('ul');
+          break;
+        case 'para.ol':
+          editorRef.current?.execEditorCommand('ol');
+          break;
+        case 'para.task':
+          editorRef.current?.execEditorCommand('task');
+          break;
+        case 'para.hr':
+          editorRef.current?.execEditorCommand('hr');
+          break;
+        case 'fmt.bold':
+          editorRef.current?.execEditorCommand('bold');
+          break;
+        case 'fmt.italic':
+          editorRef.current?.execEditorCommand('italic');
+          break;
+        case 'fmt.strike':
+          editorRef.current?.execEditorCommand('strike');
+          break;
+        case 'fmt.code':
+          editorRef.current?.execEditorCommand('inline_code');
+          break;
+        case 'fmt.link':
+          editorRef.current?.execEditorCommand('link');
+          break;
+        case 'fmt.image':
+          await handlePickAndInsertImage();
+          break;
+        case 'fmt.clear':
+          editorRef.current?.execEditorCommand('clear_format');
+          break;
+        case 'table.add_row':
+          editorRef.current?.execEditorCommand('table_add_row');
+          break;
+        case 'table.del_row':
+          editorRef.current?.execEditorCommand('table_del_row');
+          break;
+        case 'table.add_col':
+          editorRef.current?.execEditorCommand('table_add_col');
+          break;
+        case 'table.del_col':
+          editorRef.current?.execEditorCommand('table_del_col');
+          break;
+        case 'view.show_outline':
+          store.ensureOutlineVisible();
+          persistUiPrefsNow();
+          break;
+        case 'view.show_files':
+          store.ensureFilesVisible();
+          if (!store.getState().workspaceDir) {
+            await handleMenuAction('file.open_folder');
+          }
+          break;
+        case 'view.toggle_folder_panel':
+          store.toggleFolderPanel();
+          break;
+        case 'view.toggle_sidebar':
+          store.toggleSidebar();
+          persistUiPrefsNow();
+          break;
+        case 'view.toggle_source':
+          await editorRef.current?.toggleSourceMode();
+          break;
+        case 'view.toggle_focus':
+          store.toggleFocusMode();
+          break;
+        case 'view.toggle_typewriter':
+          store.toggleTypewriterMode();
+          break;
+        case 'view.zoom_in':
+          store.adjustZoom(10);
+          persistUiPrefsNow();
+          break;
+        case 'view.zoom_out':
+          store.adjustZoom(-10);
+          persistUiPrefsNow();
+          break;
+        case 'view.zoom_reset':
+          store.adjustZoom('reset');
+          persistUiPrefsNow();
+          break;
+        case 'theme.github':
+          applyAndPersistUserTheme('github');
+          break;
+        case 'theme.newsprint':
+          applyAndPersistUserTheme('newsprint');
+          break;
+        case 'theme.vue':
+          applyAndPersistUserTheme('vue');
+          break;
+        case 'theme.lapis':
+          applyAndPersistUserTheme('lapis');
+          break;
+        case 'theme.night':
+          applyAndPersistUserTheme('night');
+          break;
+        case 'theme.nord':
+          applyAndPersistUserTheme('nord');
+          break;
+        case 'theme.open_folder': {
+          const folder = await desktopApi.getThemesFolderPath();
+          const list = await desktopApi.listCustomThemes();
+          store.setCustomThemes(list);
+          showTransientNotice(`主题目录：${folder}`);
+          break;
+        }
+        case 'help.license':
+          setLicenseModalOpen(true);
+          break;
+        case 'help.shortcuts':
+          setShortcutsOpen((v) => !v);
+          break;
+      }
+    },
+    [
+      applyAndPersistUserTheme,
+      enqueueTabOp,
+      fileName,
+      handleCloseTab,
+      handleCopyAsRichHtml,
+      handlePickAndInsertImage,
+      handlePrintPdf,
+      openFindBar,
+      performSave,
+      persistUiPrefsNow,
+      showTransientNotice,
+      store,
+    ],
+  );
+
+  const handleRevealInFileManager = useCallback((targetPath: string) => {
+    void desktopApi.revealInFileManager(targetPath).catch((err) => {
+      window.alert(err instanceof Error ? err.message : String(err));
+    });
+  }, []);
+
+  const handleNativeFileDrop = useCallback(
+    (payload: NativeFileDropPayload) => {
+      // Capture drop-time target tab & session BEFORE queueing so queued switches cannot redirect images!
+      const dropTimeTabId = store.getState().activeTabId;
+      const dropTimeSessionId = store.getState().sessionId;
+      void enqueueTabOp(async () => {
+        try {
+          if (payload.folders.length > 0) {
+            try {
+              const folder = await desktopApi.openDroppedFolder(
+                payload.batchId,
+                payload.folders[0],
+                store.getState().sessionId,
+              );
+              if (folder) {
+                store.openWorkspaceFolder(folder);
+                showTransientNotice(`已打开文件夹 ${getDisplayFileName(folder)}`);
+              }
+            } catch (err) {
+              window.alert(err instanceof Error ? err.message : String(err));
+            }
+          }
+
+          let lastOpenedDocTabId: string | null = null;
+          for (const docPath of payload.documents) {
+            const existing = store.findTabByPath(docPath);
+            if (existing) {
+              if (existing.tabId !== store.getState().activeTabId) {
+                await editorRef.current?.waitUntilSettledAndSync();
+                const outLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+                const nextSid = store.getState().sessionId + 1;
+                await desktopApi.activateOpenTab(nextSid, existing.docToken);
+                if (store.activateTab(existing.tabId, outLine, nextSid)) {
+                  setDocSessionKey((k) => k + 1);
+                }
+              }
+              lastOpenedDocTabId = existing.tabId;
+              continue;
+            }
+            try {
+              await editorRef.current?.waitUntilSettledAndSync();
+              const outLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+              const nextSid = store.getState().sessionId + 1;
+              const doc = await desktopApi.openDroppedDocument(payload.batchId, docPath, nextSid);
+              const { supersededToken } = store.loadOpenedDocument(doc, {
+                explicitSessionId: nextSid,
+                outgoingAnchorLine: outLine,
+              });
+              if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
+                await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
+              }
+              lastOpenedDocTabId = store.getState().activeTabId;
+              setDocSessionKey((k) => k + 1);
+            } catch (err) {
+              window.alert(err instanceof Error ? err.message : String(err));
+            }
+          }
+
+          if (payload.images.length > 0) {
+            // If this mixed drop also included documents but none opened successfully, abort inserting images into an unrelated tab!
+            if (payload.documents.length > 0 && !lastOpenedDocTabId) {
+              return;
+            }
+            const currentBeforeImages = store.getState();
+            const imageTargetTabId = lastOpenedDocTabId ?? dropTimeTabId;
+            if (
+              payload.documents.length === 0 &&
+              (currentBeforeImages.activeTabId !== dropTimeTabId ||
+                currentBeforeImages.sessionId !== dropTimeSessionId)
+            ) {
+              return;
+            }
+
+            await editorRef.current?.waitUntilEditorReady();
+            for (const imgPath of payload.images) {
+              let snap = store.getState();
+              if (snap.activeTabId !== imageTargetTabId) break;
+              if (!snap.path || !snap.docToken) {
+                const anchored = await performSaveRef.current(false, false, imageTargetTabId);
+                if (!anchored) break;
+                snap = store.getState();
+              }
+              if (snap.activeTabId !== imageTargetTabId || !snap.docToken) break;
+              const targetTok = snap.docToken;
+              try {
+                const relPath = await desktopApi.copyDroppedImage(
+                  payload.batchId,
+                  targetTok,
+                  imgPath,
+                );
+                await editorRef.current?.waitUntilEditorReady();
+                const after = store.getState();
+                if (after.activeTabId === imageTargetTabId && after.docToken === targetTok) {
+                  const alt = getDisplayFileName(imgPath).replace(/\.[^.]+$/, '');
+                  const inserted =
+                    editorRef.current?.insertPastedImage(relPath, alt, imageTargetTabId) ?? false;
+                  showTransientNotice(
+                    inserted
+                      ? `图片已插入 (${relPath})`
+                      : `图片已存入 ${relPath}（编辑器未就绪，请手动插入）`,
+                  );
+                }
+              } catch (err) {
+                window.alert(err instanceof Error ? err.message : String(err));
+              }
+            }
+          }
+        } finally {
+          void desktopApi.releaseDroppedBatch(payload.batchId).catch(() => {});
+        }
+      });
+    },
+    [enqueueTabOp, showTransientNotice, store],
+  );
+
+  const handleMenuActionRef = useRef(handleMenuAction);
+  handleMenuActionRef.current = handleMenuAction;
+  const performSaveRef = useRef(performSave);
+  performSaveRef.current = performSave;
+  const handleSelectTabRef = useRef(handleSelectTab);
+  handleSelectTabRef.current = handleSelectTab;
+  const handleNativeFileDropRef = useRef(handleNativeFileDrop);
+  handleNativeFileDropRef.current = handleNativeFileDrop;
+
+  useEffect(() => {
+    let disposed = false;
+    let unlistenMenu: (() => void) | undefined;
+    let unlistenCloseCheck: (() => void) | undefined;
+    let unlistenShowCloseConfirm: (() => void) | undefined;
+    let unlistenSaveClose: (() => void) | undefined;
+    let unlistenDrop: (() => void) | undefined;
+    let unlistenDragHover: (() => void) | undefined;
+
+    void desktopApi
+      .onMenuAction((id) => {
+        if (licenseLockedRef.current && id !== 'help.license') return;
+        void handleMenuActionRef.current(id);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenMenu = fn;
+      });
+
+    void desktopApi
+      .onCloseCheckRequest(async ({ handshakeId, quitWholeApp }) => {
+        try {
+          if (licenseLockedRef.current) {
+            const snap = store.getState();
+            await desktopApi.finishClosePrecheck({
+              handshakeId,
+              sessionId: snap.sessionId,
+              revision: snap.revision,
+              savedRevision: snap.savedRevision,
+              isDirty: false,
+              quitWholeApp,
+            });
+            return;
+          }
+          await editorRef.current?.waitUntilSettledAndSync();
+          const snap = store.getState();
+          await desktopApi.finishClosePrecheck({
+            handshakeId,
+            sessionId: snap.sessionId,
+            revision: snap.revision,
+            savedRevision: snap.savedRevision,
+            isDirty: snap.anyDirty,
+            quitWholeApp,
+          });
+        } catch {
+          await desktopApi.cancelClosePrompt();
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenCloseCheck = fn;
+      });
+
+    void desktopApi
+      .onShowCloseConfirm((quitWholeApp) => {
+        if (!disposed) {
+          setCloseConfirm((prev) =>
+            prev.open ? prev : { open: true, quitWholeApp, saving: false },
+          );
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenShowCloseConfirm = fn;
+      });
+
+    void desktopApi
+      .onSaveAndCloseRequest(async (quitWholeApp) => {
+        try {
+          await editorRef.current?.waitUntilSettledAndSync();
+          const dirtyTabIds = store
+            .getState()
+            .tabs.filter((t) => t.isDirty)
+            .map((t) => t.tabId);
+          let allSaved = true;
+          for (const tid of dirtyTabIds) {
+            const tab = store.getTabById(tid);
+            if (!tab || !tab.isDirty) continue;
+            if (!tab.path || !tab.docToken) {
+              await handleSelectTabRef.current(tid);
+            }
+            const ok = await performSaveRef.current(false, false, tid);
+            if (!ok) {
+              allSaved = false;
+              break;
+            }
+          }
+          await editorRef.current?.waitUntilSettledAndSync();
+          if (allSaved && !store.getState().anyDirty) {
+            await desktopApi.confirmForceClose(quitWholeApp);
+          } else {
+            await desktopApi.cancelClosePrompt();
+          }
+        } catch {
+          await desktopApi.cancelClosePrompt();
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenSaveClose = fn;
+      });
+
+    void desktopApi
+      .onNativeFileDrop((payload) => {
+        if (licenseLockedRef.current) {
+          void desktopApi.releaseDroppedBatch(payload.batchId).catch(() => {});
+          return;
+        }
+        handleNativeFileDropRef.current(payload);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenDrop = fn;
+      });
+
+    void desktopApi
+      .onDragHover((hovering) => {
+        if (!disposed) setDragHovering(licenseLockedRef.current ? false : hovering);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenDragHover = fn;
+      });
+
+    return () => {
+      disposed = true;
+      unlistenMenu?.();
+      unlistenCloseCheck?.();
+      unlistenShowCloseConfirm?.();
+      unlistenSaveClose?.();
+      unlistenDrop?.();
+      unlistenDragHover?.();
+    };
+  }, [store]);
+
+  const clampPanelWidth = useCallback(
+    (requested: number, which: 'left' | 'right') => {
+      const snap = store.getState();
+      const MIN_CENTER_PX = 260;
+      const otherWidth =
+        which === 'left'
+          ? snap.folderPanelOpen
+            ? snap.folderPanelWidth
+            : 0
+          : snap.sidebarOpen
+            ? snap.sidebarWidth
+            : 0;
+      const maxBudget = Math.max(150, window.innerWidth - MIN_CENTER_PX - otherWidth);
+      return Math.max(150, Math.min(requested, maxBudget));
+    },
+    [store],
+  );
+
+  useEffect(() => {
+    const enforceCenterBudget = () => {
+      const snap = store.getState();
+      const MIN_PANEL = 150;
+      const MIN_CENTER = 260;
+      const maxTotal = Math.max(0, window.innerWidth - MIN_CENTER);
+      let nextLeft = snap.sidebarOpen ? snap.sidebarWidth : 0;
+      let nextRight = snap.folderPanelOpen ? snap.folderPanelWidth : 0;
+      let excess = nextLeft + nextRight - maxTotal;
+      if (excess <= 0) return;
+
+      if (snap.sidebarOpen && snap.folderPanelOpen) {
+        const leftSlack = Math.max(0, nextLeft - MIN_PANEL);
+        const rightSlack = Math.max(0, nextRight - MIN_PANEL);
+        const shrinkLeft = Math.min(leftSlack, Math.floor(excess / 2));
+        nextLeft -= shrinkLeft;
+        excess -= shrinkLeft;
+        const shrinkRight = Math.min(rightSlack, excess);
+        nextRight -= shrinkRight;
+        excess -= shrinkRight;
+        if (excess > 0) {
+          const extraLeft = Math.min(Math.max(0, nextLeft - MIN_PANEL), excess);
+          nextLeft -= extraLeft;
+        }
+        store.setSidebarWidth(nextLeft);
+        store.setFolderPanelWidth(nextRight);
+      } else if (snap.folderPanelOpen) {
+        store.setFolderPanelWidth(Math.max(MIN_PANEL, nextRight - excess));
+      } else if (snap.sidebarOpen) {
+        store.setSidebarWidth(Math.max(MIN_PANEL, nextLeft - excess));
+      }
+    };
+    window.addEventListener('resize', enforceCenterBudget);
+    enforceCenterBudget();
+    return () => window.removeEventListener('resize', enforceCenterBudget);
+  }, [state.folderPanelOpen, state.sidebarOpen, store]);
+
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        store.adjustZoom(e.deltaY < 0 ? 10 : -10);
+        persistUiPrefsNow();
+      }
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => window.removeEventListener('wheel', onWheel);
+  }, [persistUiPrefsNow, store]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (licenseLocked || closeConfirm.open || shortcutsOpen || licenseModalOpen) return;
+      if (e.defaultPrevented) return;
+      if (e.key === 'F1') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const inAuxiliaryField = Boolean(
+        activeEl &&
+          (activeEl.tagName === 'INPUT' ||
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.closest(
+              '.typora-codeblock, .typora-math-block, .typora-math-inline, .typora-link-popover, .find-replace-bar, .folder-drawer',
+            )),
+      );
+
+      // Ctrl+Tab / Ctrl+Shift+Tab -> switch open tabs on all platforms!
+      if (e.ctrlKey && e.key === 'Tab' && !e.altKey) {
+        e.preventDefault();
+        const snap = store.getState();
+        if (snap.tabs.length > 1) {
+          const curIdx = snap.tabs.findIndex((t) => t.tabId === snap.activeTabId);
+          const step = e.shiftKey ? -1 : 1;
+          const nextIdx = (curIdx + step + snap.tabs.length) % snap.tabs.length;
+          void handleSelectTab(snap.tabs[nextIdx].tabId);
+        }
+        return;
+      }
+
+      if (isTauriRuntime() && isMacPlatform()) {
+        return;
+      }
+
+      if (e.key === 'F8' && !inAuxiliaryField) {
+        e.preventDefault();
+        void handleMenuAction('view.toggle_focus');
+        return;
+      }
+      if (e.key === 'F9' && !inAuxiliaryField) {
+        e.preventDefault();
+        void handleMenuAction('view.toggle_typewriter');
+        return;
+      }
+
+      if (
+        !inAuxiliaryField &&
+        e.altKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        (e.key === '5' || e.code === 'Digit5')
+      ) {
+        e.preventDefault();
+        void handleMenuAction('fmt.strike');
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+
+      if (e.shiftKey && !e.altKey && (e.code === 'Digit1' || e.key === '!')) {
+        e.preventDefault();
+        void handleMenuAction('view.show_outline');
+        return;
+      }
+      if (e.shiftKey && !e.altKey && (e.code === 'Digit2' || e.key === '@')) {
+        e.preventDefault();
+        void handleMenuAction('view.toggle_folder_panel');
+        return;
+      }
+
+      if ((e.key === 'w' || e.key === 'W') && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('file.close_tab');
+      } else if ((e.key === 'q' || e.key === 'Q') && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void desktopApi.windowClose();
+      } else if (e.key === '/' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('view.toggle_source');
+      } else if ((e.key === 'f' || e.key === 'F') && !e.shiftKey) {
+        e.preventDefault();
+        void handleMenuAction(e.altKey ? 'edit.replace' : 'edit.find');
+      } else if ((e.key === 'h' || e.key === 'H') && !e.shiftKey && !e.altKey && !isMacPlatform()) {
+        e.preventDefault();
+        void handleMenuAction('edit.replace');
+      } else if ((e.key === 's' || e.key === 'S') && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction(e.shiftKey ? 'file.save_as' : 'file.save');
+      } else if ((e.key === 'o' || e.key === 'O') && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction(e.shiftKey ? 'file.open_folder' : 'file.open');
+      } else if ((e.key === 'n' || e.key === 'N') && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('file.new');
+      } else if ((e.key === 'L' || e.key === 'l') && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('view.toggle_sidebar');
+      } else if ((e.key === 'p' || e.key === 'P') && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('file.export_pdf');
+      } else if ((e.key === '=' || e.key === '+') && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('view.zoom_in');
+      } else if (e.key === '-' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('view.zoom_out');
+      } else if (inAuxiliaryField) {
+        return;
+      } else if ((e.key === 'y' || e.key === 'Y') && !e.shiftKey && !e.altKey && !isMacPlatform()) {
+        e.preventDefault();
+        void handleMenuAction('edit.redo');
+      } else if (['1', '2', '3', '4', '5', '6'].includes(e.key) && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction(`para.h${e.key}`);
+      } else if (e.key === '0' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('para.paragraph');
+      } else if ((e.key === 'b' || e.key === 'B') && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('fmt.bold');
+      } else if ((e.key === 'i' || e.key === 'I') && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction(e.shiftKey ? 'fmt.image' : 'fmt.italic');
+      } else if (e.key === '`' && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('fmt.code');
+      } else if ((e.key === 'k' || e.key === 'K') && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction(e.shiftKey ? 'para.codeblock' : 'fmt.link');
+      } else if (e.key === '\\' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('fmt.clear');
+      } else if ((e.key === 'c' || e.key === 'C') && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('edit.copy_html');
+      } else if ((e.key === 'm' || e.key === 'M') && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('para.mathblock');
+      } else if ((e.key === 'q' || e.key === 'Q') && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('para.quote');
+      } else if ((e.key === ']' || e.code === 'BracketRight') && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('para.ul');
+      } else if ((e.key === '[' || e.code === 'BracketLeft') && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('para.ol');
+      } else if ((e.key === 'x' || e.key === 'X') && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('para.task');
+      } else if ((e.key === 't' || e.key === 'T') && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('para.table');
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    closeConfirm.open,
+    handleMenuAction,
+    handleSelectTab,
+    licenseLocked,
+    licenseModalOpen,
+    shortcutsOpen,
+    store,
+  ]);
+
+  useEffect(() => {
+    const onFocus = async () => {
+      if (externalCheckInFlightRef.current) return;
+      externalCheckInFlightRef.current = true;
+      try {
+        void desktopApi
+          .getLicenseStatus()
+          .then((status) => setLicenseStatus(status))
+          .catch(() => {});
+
+        if (licenseLockedRef.current) return;
+
+        void desktopApi
+          .listCustomThemes()
+          .then((list) => store.setCustomThemes(list))
+          .catch(() => {});
+
+        await editorRef.current?.waitUntilSettledAndSync();
+        const startSnap = store.getState();
+        if (!startSnap.path || !startSnap.docToken || startSnap.mtimeMs === null) return;
+        const targetTabId = startSnap.activeTabId;
+        const targetPath = startSnap.path;
+        const tokenAtStart = startSnap.docToken;
+
+        const check = await desktopApi.checkExternalChange(
+          tokenAtStart,
+          startSnap.mtimeMs,
+          targetPath,
+        );
+        if (!check.changed || !check.exists) return;
+
+        const diskMtime = check.currentMtimeMs ?? -1;
+        if (
+          diskMtime >= 0 &&
+          dismissedExternalMtimeRef.current.get(tokenAtStart) === diskMtime
+        ) {
+          return;
+        }
+
+        await editorRef.current?.waitUntilSettledAndSync();
+        const afterCheck = store.getState();
+        if (
+          afterCheck.activeTabId !== targetTabId ||
+          afterCheck.path !== targetPath ||
+          afterCheck.docToken !== tokenAtStart
+        ) {
+          return;
+        }
+
+        if (!afterCheck.isDirty) {
+          const revBeforeRead = afterCheck.revision;
+          const doc = await desktopApi.peekCurrentDocument(tokenAtStart, targetPath);
+          await editorRef.current?.waitUntilSettledAndSync();
+          const postRead = store.getState();
+          if (
+            doc.docToken === tokenAtStart &&
+            postRead.activeTabId === targetTabId &&
+            postRead.docToken === tokenAtStart &&
+            !postRead.isDirty &&
+            postRead.revision === revBeforeRead
+          ) {
+            store.applyExternalReload(doc);
+            setDocSessionKey((k) => k + 1);
+            showTransientNotice('已同步外部文件更新');
+          }
+        } else if (
+          window.confirm('文件在外部已被修改，是否丢弃当前未保存内容并重新加载磁盘版本？')
+        ) {
+          await editorRef.current?.waitUntilSettledAndSync();
+          const confirmedSnap = store.getState();
+          if (
+            confirmedSnap.activeTabId !== targetTabId ||
+            confirmedSnap.docToken !== tokenAtStart
+          ) {
+            return;
+          }
+          const revAtConfirm = confirmedSnap.revision;
+          const doc = await desktopApi.peekCurrentDocument(tokenAtStart, targetPath);
+          await editorRef.current?.waitUntilSettledAndSync();
+          const postRead = store.getState();
+          if (
+            doc.docToken === tokenAtStart &&
+            postRead.activeTabId === targetTabId &&
+            postRead.docToken === tokenAtStart &&
+            postRead.revision === revAtConfirm
+          ) {
+            dismissedExternalMtimeRef.current.delete(tokenAtStart);
+            store.applyExternalReload(doc);
+            setDocSessionKey((k) => k + 1);
+            showTransientNotice('已重新加载磁盘版本');
+          }
+        } else if (diskMtime >= 0) {
+          // User declined reload for this exact disk mtime — do not re-prompt until disk changes again.
+          dismissedExternalMtimeRef.current.set(tokenAtStart, diskMtime);
+        }
+      } catch {
+        // Non-blocking focus check; do not interrupt active editing.
+      } finally {
+        externalCheckInFlightRef.current = false;
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [showTransientNotice, store]);
+
+  return (
+    <div
+      className={`app-shell ${printStagingHtml ? 'has-print-staging' : ''} ${dragHovering ? 'drag-hover-active' : ''}`}
+      onDragOver={(e) => {
+        if (!isTauriRuntime() && e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+        }
+      }}
+      onDrop={(e) => {
+        if (isTauriRuntime()) return;
+        const files = e.dataTransfer?.files;
+        if (!files || files.length === 0) return;
+        const mdFiles = Array.from(files).filter((f) => /\.(md|markdown|mdown|txt)$/i.test(f.name));
+        if (mdFiles.length === 0) return;
+        e.preventDefault();
+        void enqueueTabOp(async () => {
+          for (const f of mdFiles) {
+            const text = await f.text();
+            const nextSid = store.getState().sessionId + 1;
+            await desktopApi.activateOpenTab(nextSid, null);
+            store.createNewTab(nextSid, editorRef.current?.getCurrentAnchorLine() ?? 1);
+            store.applyUserEdit(text, 'source');
+            setDocSessionKey((k) => k + 1);
+          }
+        });
+      }}
+    >
+      <TitleBar
+        activeFileName={licenseLocked ? '需要激活' : fileName}
+        locked={licenseLocked}
+        sidebarOpen={state.sidebarOpen}
+        folderPanelOpen={state.folderPanelOpen}
+        mode={state.mode}
+        focusMode={state.focusMode}
+        typewriterMode={state.typewriterMode}
+        autoSave={state.autoSave}
+        theme={state.theme}
+        customThemes={state.customThemes}
+        recentFiles={state.recentFiles}
+        onOpenRecentPath={(p) => void handleOpenRecentPath(p)}
+        onClearRecentFiles={() => {
+          void desktopApi
+            .clearRecentFiles()
+            .then((empty) => store.setRecentFiles(empty))
+            .catch((err) => {
+              window.alert(err instanceof Error ? err.message : String(err));
+            });
+        }}
+        onSelectTheme={applyAndPersistUserTheme}
+        onMenuAction={(id) => void handleMenuAction(id)}
+      />
+
+      <FindReplaceBar
+        open={!licenseLocked && findOpen}
+        showReplace={showReplace}
+        query={findQuery}
+        replacement={replaceText}
+        caseSensitive={caseSensitive}
+        activeIndex={activeMatchIndex}
+        totalMatches={totalMatches}
+        focusTrigger={findFocusSeq}
+        onChangeQuery={(q) => {
+          setFindQuery(q);
+          setActiveMatchIndex(0);
+        }}
+        onChangeReplacement={setReplaceText}
+        onToggleCaseSensitive={() => {
+          setCaseSensitive((v) => !v);
+          setActiveMatchIndex(0);
+        }}
+        onToggleShowReplace={() => setShowReplace((v) => !v)}
+        onStepMatch={stepSearchMatch}
+        onReplaceCurrent={() => executeReplace(false)}
+        onReplaceAll={() => executeReplace(true)}
+        onClose={closeFindBar}
+      />
+
+      <ContextMenu
+        open={ctxMenu.open}
+        x={ctxMenu.x}
+        y={ctxMenu.y}
+        inTable={ctxMenu.inTable}
+        onAction={(id) => void handleMenuAction(id)}
+        onClose={() => setCtxMenu((prev) => ({ ...prev, open: false }))}
+      />
+
+      <ShortcutsModal open={!licenseLocked && shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      <CloseConfirmModal
+        open={closeConfirm.open}
+        dirtyCount={state.tabs.filter((t) => t.isDirty).length}
+        saving={closeConfirm.saving}
+        onCancel={() => {
+          setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
+          void desktopApi.cancelClosePrompt();
+        }}
+        onDiscardAndClose={() => {
+          const quitApp = closeConfirm.quitWholeApp;
+          setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
+          void desktopApi.confirmForceClose(quitApp);
+        }}
+        onSaveAndClose={() => {
+          const quitApp = closeConfirm.quitWholeApp;
+          setCloseConfirm((prev) => ({ ...prev, saving: true }));
+          void (async () => {
+            try {
+              await editorRef.current?.waitUntilSettledAndSync();
+              const dirtyTabIds = store
+                .getState()
+                .tabs.filter((t) => t.isDirty)
+                .map((t) => t.tabId);
+              let allSaved = true;
+              for (const tid of dirtyTabIds) {
+                const tab = store.getTabById(tid);
+                if (!tab || !tab.isDirty) continue;
+                if (!tab.path || !tab.docToken) {
+                  await handleSelectTab(tid);
+                }
+                const ok = await performSave(false, false, tid);
+                if (!ok) {
+                  allSaved = false;
+                  break;
+                }
+              }
+              await editorRef.current?.waitUntilSettledAndSync();
+              if (allSaved && !store.getState().anyDirty) {
+                setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
+                await desktopApi.confirmForceClose(quitApp);
+              } else {
+                setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
+                await desktopApi.cancelClosePrompt();
+              }
+            } catch {
+              setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
+              await desktopApi.cancelClosePrompt();
+            }
+          })();
+        }}
+      />
+
+      <LicenseModal
+        open={licenseLocked || licenseModalOpen}
+        locked={licenseLocked}
+        status={licenseStatus}
+        onActivated={(next) => {
+          const wasLocked = licenseLockedRef.current;
+          setLicenseStatus(next);
+          setLicenseModalOpen(false);
+          showTransientNotice(`激活成功（编号 ${next.licenseId ?? ''}，${next.expireDate ?? '永久授权'}）`);
+          if (wasLocked) {
+            const retrySid = store.getState().sessionId + 1;
+            void desktopApi
+              .openLaunchArgDocument(retrySid)
+              .then((doc) => {
+                if (doc && store.getState().sessionId < retrySid) {
+                  store.loadOpenedDocument(doc, { explicitSessionId: retrySid });
+                  setDocSessionKey((k) => k + 1);
+                }
+              })
+              .catch(() => {});
+          }
+        }}
+        onClose={() => setLicenseModalOpen(false)}
+      />
+
+      {!licenseLocked && (
+      <>
+      <div
+        className="workspace-body"
+        onContextMenu={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('input, textarea')) return;
+          if (target?.closest('.editor-scroll-viewport')) {
+            e.preventDefault();
+            setCtxMenu({
+              open: true,
+              x: e.clientX,
+              y: e.clientY,
+              inTable: editorRef.current?.isCursorInTable() ?? false,
+            });
+          }
+        }}
+      >
+        <Sidebar
+          open={state.sidebarOpen}
+          width={state.sidebarWidth}
+          toc={state.toc}
+          activeHeadingIndex={state.activeHeadingIndex}
+          onResizeWidth={(w) => store.setSidebarWidth(clampPanelWidth(w, 'left'))}
+          onResizeCommit={persistUiPrefsNow}
+          onJumpHeading={(idx, line) => {
+            store.setActiveHeadingIndex(idx);
+            editorRef.current?.jumpToTocItem(idx, line);
+          }}
+        />
+
+        <div className="center-editor-pane">
+          <OpenTabsBar
+            tabs={state.tabs}
+            activeTabId={state.activeTabId}
+            onSelectTab={(tid) => void handleSelectTab(tid)}
+            onCloseTab={(tid) => void handleCloseTab(tid)}
+            onNewTab={() => void handleMenuAction('file.new')}
+          />
+
+          <EditorWorkspace
+            ref={editorRef}
+            store={store}
+            activeTabId={state.activeTabId}
+            docSessionKey={docSessionKey}
+            mode={state.mode}
+            focusMode={state.focusMode}
+            typewriterMode={state.typewriterMode}
+            activeSearchSpec={activeSearchSpec}
+            onSearchStatsUpdate={(s) => {
+              setTotalMatches(s.total);
+              setActiveMatchIndex(s.activeIndex);
+            }}
+            onPasteImageFile={(file, ownerTabId) => void handlePasteImageFile(file, ownerTabId)}
+          />
+        </div>
+
+        <FolderDrawer
+          open={state.folderPanelOpen}
+          width={state.folderPanelWidth}
+          workspaceDir={state.workspaceDir}
+          activePath={state.path}
+          openTabs={state.tabs}
+          refreshSeq={folderRefreshSeq}
+          onClose={() => store.setFolderPanelOpen(false)}
+          onResizeWidth={(w) => store.setFolderPanelWidth(clampPanelWidth(w, 'right'))}
+          onOpenFilePath={(p) => void handleOpenByPath(p)}
+          onCreateNoteInDir={handleCreateNoteInDir}
+          onCreateFolderInDir={handleCreateFolderInDir}
+          onRenameEntry={handleRenameEntry}
+          onDeleteEntry={handleDeleteEntry}
+          onRevealInFileManager={handleRevealInFileManager}
+          onRequestOpenFolderDialog={() => void handleMenuAction('file.open_folder')}
+        />
+      </div>
+
+      {printStagingHtml && (
+        <div className="print-staging paper-column">
+          <div
+            className="typora-prosemirror"
+            dangerouslySetInnerHTML={{ __html: printStagingHtml }}
+          />
+        </div>
+      )}
+
+      <StatusBar
+        sidebarOpen={state.sidebarOpen}
+        folderPanelOpen={state.folderPanelOpen}
+        mode={state.mode}
+        theme={state.theme}
+        customThemes={state.customThemes}
+        focusMode={state.focusMode}
+        typewriterMode={state.typewriterMode}
+        autoSave={state.autoSave}
+        zoomPercent={state.zoomPercent}
+        stats={state.stats}
+        notice={state.statusNotice}
+        licenseStatus={licenseStatus}
+        onOpenLicense={() => setLicenseModalOpen(true)}
+        onToggleSidebar={() => void handleMenuAction('view.toggle_sidebar')}
+        onToggleFolderPanel={() => void handleMenuAction('view.toggle_folder_panel')}
+        onToggleSourceMode={() => void handleMenuAction('view.toggle_source')}
+        onToggleFocusMode={() => store.toggleFocusMode()}
+        onToggleTypewriterMode={() => store.toggleTypewriterMode()}
+        onToggleAutoSave={() => void handleMenuAction('file.toggle_autosave')}
+        onResetZoom={() => void handleMenuAction('view.zoom_reset')}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onSelectTheme={applyAndPersistUserTheme}
+        onOpenThemePopover={() => {
+          void desktopApi
+            .listCustomThemes()
+            .then((list) => store.setCustomThemes(list))
+            .catch(() => {});
+        }}
+      />
+      </>
+      )}
+    </div>
+  );
+}

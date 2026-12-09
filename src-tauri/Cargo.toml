@@ -1,0 +1,27 @@
+[package]
+name = "typora-lite"
+version = "0.1.0"
+description = "Cross-platform low-memory Typora-style Markdown editor"
+authors = ["typora-lite"]
+edition = "2021"
+default-run = "typora-lite"
+
+[lib]
+name = "typora_lite_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "typora-lite"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+percent-encoding = "2.3"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+typora-license-core = { path = "../crates/license-core" }

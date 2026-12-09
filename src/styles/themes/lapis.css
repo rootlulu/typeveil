@@ -1,0 +1,71 @@
+html[data-theme='lapis'] {
+  --paper-bg: #ffffff;
+  --chrome-bg: #f0f4f8;
+  --sidebar-bg: #f6f9fc;
+  --sidebar-border: #e1e8f0;
+  --tab-divider: rgba(55, 65, 81, 0.08);
+  --input-bg: rgba(72, 112, 172, 0.055);
+  --hover-bg: rgba(72, 112, 172, 0.08);
+  --active-tint: rgba(72, 112, 172, 0.12);
+  --text-primary: #374151;
+  --text-secondary: #4e5d70;
+  --text-muted: #617083;
+  --accent-color: #4870ac;
+  --caret-color: #4870ac;
+  --selection-bg: rgba(72, 112, 172, 0.17);
+  --border-subtle: #d6e0ec;
+  --table-stripe-bg: #f4f7fb;
+  --code-bg: #f6f8fb;
+  --inline-code-bg: #edf2f8;
+  --quote-border: #4870ac;
+  --quote-text: #56657a;
+  --popover-bg: #ffffff;
+  --popover-shadow: 0 8px 24px rgba(30, 50, 82, 0.12), 0 1px 3px rgba(30, 50, 82, 0.06);
+  --scrollbar-thumb: rgba(72, 112, 172, 0.2);
+  --scrollbar-thumb-hover: rgba(72, 112, 172, 0.38);
+  --font-ui: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Microsoft YaHei UI', sans-serif;
+  --font-body: 'Cantarell', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
+  --code-font-size: 0.85em;
+  --code-token-heading: #35588c;
+  --code-token-keyword: #8250df;
+  --code-token-string: #1f7a5c;
+  --code-token-number: #b35900;
+  --code-token-func: #2c5aa0;
+  --code-token-type: #a04060;
+  --code-token-comment: #768496;
+}
+
+/* Signature Typora Lapis academic/editorial heading & quote polish */
+html[data-theme='lapis'] .typora-prosemirror h1 {
+  color: #315386;
+  border-bottom-color: rgba(72, 112, 172, 0.28);
+}
+
+html[data-theme='lapis'] .typora-prosemirror h2 {
+  color: #3b6096;
+  border-bottom: none;
+  border-left: 4px solid #4870ac;
+  padding-left: 10px;
+  padding-bottom: 0;
+}
+
+html[data-theme='lapis'] .typora-prosemirror h3 {
+  color: #3f5d87;
+}
+
+html[data-theme='lapis'] .typora-prosemirror code {
+  color: #35588c;
+}
+
+html[data-theme='lapis'] .typora-prosemirror pre code {
+  color: inherit;
+}
+
+html[data-theme='lapis'] .typora-prosemirror blockquote:not(.typora-callout) {
+  background-color: #f5f8fc;
+  padding: 0.55em 1em;
+  border-radius: 0 6px 6px 0;
+}

@@ -1,0 +1,1302 @@
+import {
+  Editor,
+  defaultValueCtx,
+  editorViewCtx,
+  editorViewOptionsCtx,
+  remarkStringifyOptionsCtx,
+  rootCtx,
+} from '@milkdown/kit/core';
+import { clipboard } from '@milkdown/kit/plugin/clipboard';
+import { history, redoCommand, undoCommand } from '@milkdown/kit/plugin/history';
+import { indent } from '@milkdown/kit/plugin/indent';
+import { trailing } from '@milkdown/kit/plugin/trailing';
+import {
+  codeBlockSchema,
+  commonmark,
+  createCodeBlockCommand,
+  imageSchema,
+  insertHrCommand,
+  insertImageCommand,
+  linkSchema,
+  listItemSchema,
+  toggleEmphasisCommand,
+  toggleInlineCodeCommand,
+  toggleStrongCommand,
+  turnIntoTextCommand,
+  wrapInBlockquoteCommand,
+  wrapInBulletListCommand,
+  wrapInHeadingCommand,
+  wrapInOrderedListCommand,
+} from '@milkdown/kit/preset/commonmark';
+import { gfm, insertTableCommand, toggleStrikethroughCommand } from '@milkdown/kit/preset/gfm';
+import { lift } from '@milkdown/kit/prose/commands';
+import { keymap as proseKeymap } from '@milkdown/kit/prose/keymap';
+import { NodeSelection, Plugin, PluginKey, TextSelection } from '@milkdown/kit/prose/state';
+import { addRowAfter, goToNextCell, isInTable } from '@milkdown/kit/prose/tables';
+import { Decoration, DecorationSet } from '@milkdown/kit/prose/view';
+import { $prose, $view, callCommand, getMarkdown } from '@milkdown/kit/utils';
+import { desktopApi, resolveMdAssetUrl } from '../bridge/tauri-api';
+import { COMMON_EDITOR_CONTENT_ATTRS } from './cm6-theme';
+import { CodeBlockCm6NodeView } from './codeblock-cm6-nodeview';
+import { HeadingLevelPicker } from './heading-picker';
+import type { ImeAndInputGuard } from './ime-guard';
+import { SafeImageNodeView } from './image-nodeview';
+import { InlineLinkPopover } from './link-popover';
+import {
+  createMathViewPlugins,
+  insertMathBlockCommand,
+  mathBlockInputRule,
+  mathBlockSchema,
+  MathDraftRegistry,
+  mathInlineInputRule,
+  mathInlineSchema,
+  remarkMathPlugin,
+  renderLatexSafe,
+} from './math-plugin';
+import { renderMermaidDiagram } from './mermaid-renderer';
+import {
+  createProseMirrorSearchPlugin,
+  replaceInProseMirror,
+  type SearchQuerySpec,
+  updateProseMirrorSearch,
+} from './search-highlight';
+import { TableFloatingToolbar } from './table-toolbar';
+
+const focusBlockKey = new PluginKey<DecorationSet>('typoraFocusActiveBlock');
+const calloutBlockKey = new PluginKey<DecorationSet>('typoraCalloutBlocks');
+const liveSyntaxKey = new PluginKey<DecorationSet>('typoraLiveSyntaxReveal');
+
+export type RichOrSourceCommand =
+  | 'undo'
+  | 'redo'
+  | 'h1'
+  | 'h2'
+  | 'h3'
+  | 'h4'
+  | 'h5'
+  | 'h6'
+  | 'paragraph'
+  | 'table'
+  | 'codeblock'
+  | 'mathblock'
+  | 'quote'
+  | 'ul'
+  | 'ol'
+  | 'task'
+  | 'hr'
+  | 'bold'
+  | 'italic'
+  | 'strike'
+  | 'inline_code'
+  | 'link'
+  | 'clear_format'
+  | 'table_add_row'
+  | 'table_del_row'
+  | 'table_add_col'
+  | 'table_del_col';
+
+export interface MilkdownHeadlessCallbacks {
+  initialMarkdown: string;
+  imeGuard: ImeAndInputGuard;
+  getDocToken: () => string | null;
+  isTypewriterEnabled: () => boolean;
+  onUserMarkdownChange: (markdown: string) => void;
+  onActiveHeadingChange: (headingIdx: number) => void;
+  onPasteImageFile: (file: File) => void;
+}
+
+export class MilkdownHeadlessController {
+  private editor: Editor | null = null;
+  private popover: InlineLinkPopover | null = null;
+  private tableToolbar: TableFloatingToolbar | null = null;
+  private headingPicker: HeadingLevelPicker | null = null;
+  private mathDrafts = new MathDraftRegistry();
+  private proseHost: HTMLDivElement | null = null;
+  private mountEl: HTMLElement;
+  private callbacks: MilkdownHeadlessCallbacks;
+  private destroyed = false;
+  private readyForMutations = false;
+  private pendingDocSync = false;
+  private initialCanonicalMd = '';
+  private lastCanonicalMd = '';
+  private lastEffectiveMd = '';
+  private typewriterRaf: number | null = null;
+  private detachDomListeners: (() => void) | null = null;
+
+  constructor(mountEl: HTMLElement, callbacks: MilkdownHeadlessCallbacks) {
+    this.mountEl = mountEl;
+    this.callbacks = callbacks;
+    this.lastEffectiveMd = callbacks.initialMarkdown;
+  }
+
+  async init(): Promise<void> {
+    const proseHost = document.createElement('div');
+    proseHost.className = 'typora-rich-host';
+    this.proseHost = proseHost;
+    this.mountEl.appendChild(proseHost);
+
+    const popover = new InlineLinkPopover(this.mountEl);
+    this.popover = popover;
+
+    const tableToolbar = new TableFloatingToolbar(this.mountEl);
+    this.tableToolbar = tableToolbar;
+
+    const headingPicker = new HeadingLevelPicker(this.mountEl);
+    this.headingPicker = headingPicker;
+
+    const codeBlockViewPlugin = $view(
+      codeBlockSchema.node,
+      () => (node, view, getPos) => new CodeBlockCm6NodeView(node, view, getPos),
+    );
+
+    const safeImageViewPlugin = $view(
+      imageSchema.node,
+      () => (node, view, getPos) => new SafeImageNodeView(node, view, getPos, this.callbacks.getDocToken),
+    );
+
+    const [mathInlineView, mathBlockView] = createMathViewPlugins(
+      this.callbacks.imeGuard,
+      this.mathDrafts,
+    );
+
+    let lastHeadingHashBumpAt = 0;
+
+    const blockquoteExitKeymap = $prose(() =>
+      proseKeymap({
+        Tab: (state, dispatch, view) => {
+          if (!isInTable(state)) return false;
+          // Move to next table cell; if already at the last cell, auto-append a new row like Typora!
+          if (goToNextCell(1)(state, dispatch)) {
+            return true;
+          }
+          if (addRowAfter(state, dispatch)) {
+            if (view) {
+              goToNextCell(1)(view.state, view.dispatch);
+            }
+            return true;
+          }
+          return true;
+        },
+        'Mod-Enter': (state, dispatch, view) => {
+          if (!isInTable(state)) return false;
+          // Typora table shortcut: Ctrl/Cmd+Enter inserts a new row below and focuses its first cell.
+          if (addRowAfter(state, dispatch)) {
+            if (view) {
+              goToNextCell(1)(view.state, view.dispatch);
+            }
+            return true;
+          }
+          return false;
+        },
+        'Shift-Enter': (state, dispatch) => {
+          if (!isInTable(state)) return false;
+          const brType = state.schema.nodes.hardbreak;
+          if (!brType) return false;
+          if (dispatch) {
+            dispatch(state.tr.replaceSelectionWith(brType.create()).scrollIntoView());
+          }
+          return true;
+        },
+        ArrowRight: (state, dispatch) => {
+          const { $from, empty } = state.selection;
+          if (!empty || !$from.parent.isTextblock) return false;
+          // Typora inline-mark escape: at the trailing end of a block with active inline code/bold/italic/strike,
+          // pressing ArrowRight clears storedMarks so the user can immediately type plain text.
+          if ($from.parentOffset !== $from.parent.content.size) return false;
+          const activeMarks = state.storedMarks ?? $from.marks();
+          const escapable = ['inlineCode', 'strong', 'emphasis', 'strike_through'];
+          if (activeMarks.some((m) => escapable.includes(m.type.name))) {
+            if (dispatch) {
+              dispatch(state.tr.setStoredMarks([]));
+            }
+            return true;
+          }
+          return false;
+        },
+        Enter: (state, dispatch) => {
+          const { $from, empty } = state.selection;
+          if (!empty) return false;
+          // Empty heading + Enter -> convert cleanly to normal paragraph (Typora behavior)
+          if ($from.parent.type.name === 'heading' && $from.parent.content.size === 0) {
+            const pType = state.schema.nodes.paragraph;
+            if (pType && dispatch) {
+              const pos = $from.before($from.depth);
+              const tr = state.tr.setNodeMarkup(pos, pType, {});
+              dispatch(tr.scrollIntoView());
+              return true;
+            }
+          }
+
+          // Typora Enter-triggered block shorthands on top-level paragraphs:
+          // ```lang + Enter, $$ + Enter, ---/*** /___ + Enter, | col1 | col2 | + Enter
+          if ($from.parent.type.name === 'paragraph' && $from.depth === 1) {
+            const lineText = $from.parent.textContent;
+            const pos = $from.before(1);
+            const endPos = pos + $from.parent.nodeSize;
+
+            // 1. ```lang + Enter -> Fenced Code Block
+            const fenceMatch = lineText.match(/^```([a-zA-Z0-9_+#.-]*)\s*$/);
+            if (fenceMatch) {
+              const codeType = state.schema.nodes.code_block;
+              if (codeType) {
+                if (dispatch) {
+                  const node = codeType.create({ language: fenceMatch[1] || '' });
+                  const tr = state.tr.replaceWith(pos, endPos, node);
+                  tr.setSelection(NodeSelection.create(tr.doc, pos));
+                  dispatch(tr.scrollIntoView());
+                }
+                return true;
+              }
+            }
+
+            // 2. $$ + Enter -> Math Block
+            if (/^\$\$\s*$/.test(lineText)) {
+              const mathType = state.schema.nodes.math_block;
+              if (mathType) {
+                if (dispatch) {
+                  const node = mathType.create({ value: '' });
+                  const tr = state.tr.replaceWith(pos, endPos, node);
+                  tr.setSelection(NodeSelection.create(tr.doc, pos));
+                  dispatch(tr.scrollIntoView());
+                }
+                return true;
+              }
+            }
+
+            // 3. --- / *** / ___ + Enter -> Horizontal Rule + fresh paragraph below
+            if (/^(?:-{3,}|\*{3,}|_{3,})\s*$/.test(lineText)) {
+              const hrType = state.schema.nodes.hr;
+              const pType = state.schema.nodes.paragraph;
+              if (hrType && pType) {
+                if (dispatch) {
+                  const hrNode = hrType.create();
+                  const pNode = pType.create();
+                  const tr = state.tr.replaceWith(pos, endPos, [hrNode, pNode]);
+                  tr.setSelection(TextSelection.create(tr.doc, pos + hrNode.nodeSize + 1));
+                  dispatch(tr.scrollIntoView());
+                }
+                return true;
+              }
+            }
+
+            // 4. | col1 | col2 | + Enter -> GFM Table with headers + empty body row
+            const trimmedPipe = lineText.trim();
+            if (/^\|.+\|$/.test(trimmedPipe)) {
+              const rawCells = trimmedPipe
+                .slice(1, -1)
+                .split('|')
+                .map((s) => s.trim());
+              const isAllDashes = rawCells.every((c) => /^:?-{2,}:?$/.test(c));
+              if (rawCells.length >= 2 && rawCells.length <= 12 && !isAllDashes) {
+                const { table, table_header_row, table_header, table_row, table_cell, paragraph } =
+                  state.schema.nodes;
+                if (table && table_header_row && table_header && table_row && table_cell && paragraph) {
+                  if (dispatch) {
+                    const headerCells = rawCells.map((txt) =>
+                      table_header.create(
+                        { alignment: 'left' },
+                        paragraph.create(null, txt ? state.schema.text(txt) : undefined),
+                      ),
+                    );
+                    const bodyCells = rawCells.map(() =>
+                      table_cell.create({ alignment: 'left' }, paragraph.create()),
+                    );
+                    const headerRowNode = table_header_row.create(null, headerCells);
+                    const bodyRowNode = table_row.create(null, bodyCells);
+                    const tableNode = table.create(null, [headerRowNode, bodyRowNode]);
+                    const tr = state.tr.replaceWith(pos, endPos, tableNode);
+                    // Focus first empty body cell ready for immediate typing.
+                    const firstBodyCellPos = pos + 1 + headerRowNode.nodeSize + 2;
+                    tr.setSelection(
+                      TextSelection.near(
+                        tr.doc.resolve(Math.min(firstBodyCellPos, tr.doc.content.size)),
+                        1,
+                      ),
+                    );
+                    dispatch(tr.scrollIntoView());
+                  }
+                  return true;
+                }
+              }
+            }
+          }
+
+          if ($from.parent.type.name !== 'paragraph' || $from.parent.content.size > 0) {
+            return false;
+          }
+          if ($from.depth >= 2 && $from.node($from.depth - 1).type.name === 'blockquote') {
+            const indexInQuote = $from.index($from.depth - 1);
+            const quoteChildCount = $from.node($from.depth - 1).childCount;
+            if (indexInQuote === quoteChildCount - 1) {
+              return lift(state, dispatch);
+            }
+          }
+          return false;
+        },
+        Backspace: (state, dispatch) => {
+          const { $from, empty } = state.selection;
+          if (!empty || $from.parentOffset !== 0) return false;
+          // Typora behavior: Backspace at start of heading steps level down (### -> ## -> # -> paragraph)
+          // instead of awkwardly merging the heading into the previous block.
+          if ($from.parent.type.name === 'heading') {
+            const curLevel = Number($from.parent.attrs.level) || 1;
+            const pos = $from.before($from.depth);
+            if (dispatch) {
+              if (curLevel > 1) {
+                const tr = state.tr.setNodeMarkup(pos, undefined, {
+                  ...$from.parent.attrs,
+                  level: curLevel - 1,
+                });
+                dispatch(tr);
+              } else {
+                const pType = state.schema.nodes.paragraph;
+                if (!pType) return false;
+                const tr = state.tr.setNodeMarkup(pos, pType, {});
+                dispatch(tr);
+              }
+            }
+            return true;
+          }
+          // Backspace at start of first paragraph inside blockquote lifts cleanly out of blockquote
+          if (
+            $from.parent.type.name === 'paragraph' &&
+            $from.depth >= 2 &&
+            $from.node($from.depth - 1).type.name === 'blockquote' &&
+            $from.index($from.depth - 1) === 0
+          ) {
+            return lift(state, dispatch);
+          }
+          return false;
+        },
+      }),
+    );
+
+    // Live Markdown syntax reveal (Typora-style):
+    // - Active heading reveals inline `# `..`###### ` via CSS ::before (zero DOM textContent pollution)
+    // - Active bold/italic/code/strikethrough reveals muted `**`/`*`/`~`/`` ` `` boundaries around the mark span
+    const liveSyntaxRevealPlugin = $prose(() => {
+      const INLINE_MARKS = ['inlineCode', 'strong', 'emphasis', 'strike_through'] as const;
+
+      const buildLiveSyntaxDecos = (state: Parameters<typeof DecorationSet.create>[0] extends never ? never : import('@milkdown/kit/prose/state').EditorState) => {
+        const { selection, doc } = state;
+        const { $from } = selection;
+        const decos: Decoration[] = [];
+
+        if ($from.parent.type.name === 'heading') {
+          const hPos = $from.before($from.depth);
+          const level = Math.max(1, Math.min(6, Number($from.parent.attrs.level) || 1));
+          decos.push(
+            Decoration.node(hPos, hPos + $from.parent.nodeSize, {
+              class: 'typora-active-heading',
+              'data-heading-level': String(level),
+            }),
+          );
+        }
+
+        // Inline mark boundary reveal when caret is inside a textblock with active formatting marks
+        if ($from.parent.isTextblock && selection.empty) {
+          const parentStart = $from.start($from.depth);
+          const parentOffset = $from.parentOffset;
+          const parent = $from.parent;
+
+          // Collect child text segments with offsets
+          const segs: Array<{ from: number; to: number; marks: Set<string> }> = [];
+          let cursor = 0;
+          parent.forEach((child) => {
+            const len = child.nodeSize;
+            const markNames = new Set<string>();
+            if (child.isText) {
+              for (const m of child.marks) {
+                if ((INLINE_MARKS as readonly string[]).includes(m.type.name)) {
+                  markNames.add(m.type.name);
+                }
+              }
+            }
+            segs.push({ from: cursor, to: cursor + len, marks: markNames });
+            cursor += len;
+          });
+
+          // Find segment containing caret (prefer segment right before caret if at boundary, or after)
+          let activeIdx = segs.findIndex(
+            (s) => parentOffset > s.from && parentOffset < s.to && s.marks.size > 0,
+          );
+          if (activeIdx < 0) {
+            activeIdx = segs.findIndex(
+              (s) => parentOffset === s.to && s.marks.size > 0,
+            );
+          }
+          if (activeIdx < 0) {
+            activeIdx = segs.findIndex(
+              (s) => parentOffset === s.from && s.marks.size > 0,
+            );
+          }
+
+          if (activeIdx >= 0) {
+            const activeMarks = segs[activeIdx].marks;
+            const primaryKind = activeMarks.has('inlineCode')
+              ? 'code'
+              : activeMarks.has('strong') && activeMarks.has('emphasis')
+                ? 'strong-em'
+                : activeMarks.has('strong')
+                  ? 'strong'
+                  : activeMarks.has('emphasis')
+                    ? 'em'
+                    : activeMarks.has('strike_through')
+                      ? 'strike'
+                      : null;
+
+            if (primaryKind) {
+              const matchesPrimary = (m: Set<string>) => {
+                if (primaryKind === 'code') return m.has('inlineCode');
+                if (primaryKind === 'strong-em') return m.has('strong') && m.has('emphasis');
+                if (primaryKind === 'strong') return m.has('strong');
+                if (primaryKind === 'em') return m.has('emphasis');
+                return m.has('strike_through');
+              };
+              let startIdx = activeIdx;
+              while (startIdx > 0 && matchesPrimary(segs[startIdx - 1].marks)) {
+                startIdx--;
+              }
+              let endIdx = activeIdx;
+              while (endIdx + 1 < segs.length && matchesPrimary(segs[endIdx + 1].marks)) {
+                endIdx++;
+              }
+              const spanFrom = parentStart + segs[startIdx].from;
+              const spanTo = parentStart + segs[endIdx].to;
+              if (spanTo > spanFrom) {
+                decos.push(
+                  Decoration.inline(spanFrom, spanTo, {
+                    class: `typora-active-mark typora-active-mark-${primaryKind}`,
+                  }),
+                );
+              }
+            }
+          }
+        }
+
+        return decos.length > 0 ? DecorationSet.create(doc, decos) : DecorationSet.empty;
+      };
+
+      return new Plugin({
+        key: liveSyntaxKey,
+        state: {
+          init: (_, state) => buildLiveSyntaxDecos(state),
+          apply: (tr, prev, _oldState, newState) =>
+            tr.selectionSet || tr.docChanged ? buildLiveSyntaxDecos(newState) : prev,
+        },
+        props: {
+          decorations: (state) => liveSyntaxKey.getState(state) ?? DecorationSet.empty,
+        },
+      });
+    });
+
+    // Focus Mode active top-level block decoration (retains last active block when FindBar/Sidebar takes focus).
+    const focusModePlugin = $prose(() => {
+      let lastTopIndex = 0;
+      const computeTopDeco = (doc: Parameters<typeof DecorationSet.create>[0], topIdx: number) => {
+        if (doc.childCount === 0) return DecorationSet.empty;
+        const idx = Math.max(0, Math.min(topIdx, doc.childCount - 1));
+        let offset = 0;
+        for (let i = 0; i < idx; i++) {
+          offset += doc.child(i).nodeSize;
+        }
+        const child = doc.child(idx);
+        return DecorationSet.create(doc, [
+          Decoration.node(offset, offset + child.nodeSize, {
+            class: 'typora-focus-active-block',
+          }),
+        ]);
+      };
+      return new Plugin({
+        key: focusBlockKey,
+        state: {
+          init: (_, state) => {
+            lastTopIndex = state.selection.$head.index(0);
+            return computeTopDeco(state.doc, lastTopIndex);
+          },
+          apply: (tr, _prev, _oldState, newState) => {
+            if (tr.selectionSet || tr.docChanged) {
+              lastTopIndex = newState.selection.$head.index(0);
+            }
+            return computeTopDeco(newState.doc, lastTopIndex);
+          },
+        },
+        props: {
+          decorations(state) {
+            return focusBlockKey.getState(state) ?? DecorationSet.empty;
+          },
+        },
+      });
+    });
+
+    const searchPlugin = $prose(() => createProseMirrorSearchPlugin());
+
+    // GitHub-style Callout / Alert decorations (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`)
+    const calloutPlugin = $prose(() => {
+      const buildCallouts = (doc: Parameters<typeof DecorationSet.create>[0]) => {
+        const decos: Decoration[] = [];
+        doc.forEach((node, offset) => {
+          if (node.type.name !== 'blockquote') return;
+          const firstText = node.firstChild?.textContent?.trimStart() || '';
+          const match = firstText.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i);
+          if (match) {
+            const kind = match[1].toLowerCase();
+            decos.push(
+              Decoration.node(offset, offset + node.nodeSize, {
+                class: `typora-callout typora-callout-${kind}`,
+              }),
+            );
+          }
+        });
+        return decos.length > 0 ? DecorationSet.create(doc, decos) : DecorationSet.empty;
+      };
+      return new Plugin({
+        key: calloutBlockKey,
+        state: {
+          init: (_, s) => buildCallouts(s.doc),
+          apply: (tr, prev, _o, n) => (tr.docChanged ? buildCallouts(n.doc) : prev),
+        },
+        props: {
+          decorations: (s) => calloutBlockKey.getState(s) ?? DecorationSet.empty,
+        },
+      });
+    });
+
+    const typoraInteractionPlugin = $prose((ctx) => {
+      const linkType = linkSchema.type(ctx);
+      const listItemType = listItemSchema.type(ctx);
+      return new Plugin({
+        appendTransaction: (transactions, oldState, newState) => {
+          // Typora task list ergonomics: pressing Enter on a checked task `- [x] done|` creates
+          // a NEW unchecked task `- [ ] |` instead of inheriting `checked: true`.
+          if (!transactions.some((tr) => tr.docChanged)) return null;
+          if (newState.doc.content.size <= oldState.doc.content.size) return null;
+          const { $from, empty } = newState.selection;
+          if (!empty || $from.parent.content.size !== 0) return null;
+          for (let d = $from.depth; d >= 2; d--) {
+            const node = $from.node(d);
+            if (node.type === listItemType && node.attrs.checked === true) {
+              const idxInList = $from.index(d - 1);
+              const listNode = $from.node(d - 1);
+              const prevItem = idxInList > 0 ? listNode.child(idxInList - 1) : null;
+              if (prevItem && prevItem.type === listItemType && prevItem.attrs.checked === true) {
+                const liPos = $from.before(d);
+                return newState.tr.setNodeMarkup(liPos, undefined, {
+                  ...node.attrs,
+                  checked: false,
+                });
+              }
+              break;
+            }
+          }
+          return null;
+        },
+        view: () => ({
+          update: (view, prevState) => {
+            if (!this.callbacks.imeGuard.isComposing) {
+              popover.inspectSelection(view, linkType);
+              tableToolbar.syncPosition(view);
+              headingPicker.syncPosition(view);
+              if (!view.state.selection.eq(prevState.selection)) {
+                this.reportActiveHeadingFromSelection(view);
+              }
+            }
+            if (this.readyForMutations && !this.destroyed && !view.state.doc.eq(prevState.doc)) {
+              this.pendingDocSync = true;
+              this.callbacks.imeGuard.runWhenSettled(() => {
+                this.flushMarkdownSync();
+              });
+            }
+          },
+        }),
+        props: {
+          handleTextInput: (view, from, to, text) => {
+            if (from !== to) return false;
+            const $from = view.state.doc.resolve(from);
+            if ($from.parent.type.name === 'heading' && $from.parentOffset === 0) {
+              // Typora behavior: typing `#` at start of heading deepens level (# -> ## -> ... -> ######)
+              if (text === '#') {
+                const curLevel = Number($from.parent.attrs.level) || 1;
+                const pos = $from.before($from.depth);
+                lastHeadingHashBumpAt = Date.now();
+                if (curLevel < 6) {
+                  const tr = view.state.tr.setNodeMarkup(pos, undefined, {
+                    ...$from.parent.attrs,
+                    level: curLevel + 1,
+                  });
+                  view.dispatch(tr);
+                }
+                return true;
+              }
+              // Swallow single space immediately after typing `#` at start of heading so no leading space is inserted
+              if (text === ' ' && Date.now() - lastHeadingHashBumpAt < 1200) {
+                lastHeadingHashBumpAt = 0;
+                return true;
+              }
+            }
+            return false;
+          },
+          handleDOMEvents: {
+            click: (_view, event) => {
+              const target = event.target instanceof HTMLElement ? event.target : null;
+              const anchor = target?.closest('a[href]');
+              if (anchor instanceof HTMLAnchorElement) {
+                event.preventDefault();
+                if (event.ctrlKey || event.metaKey) {
+                  const href = anchor.getAttribute('href') || '';
+                  if (/^https?:\/\//i.test(href)) {
+                    void desktopApi.openExternalUrl(href);
+                  }
+                }
+                return true;
+              }
+              return false;
+            },
+            mousedown: (view, event) => {
+              if (event.button !== 0) return false;
+              // Interactive Task List Checkbox Toggle: left-click on the checkbox gutter toggles [ ] <-> [x]!
+              const target = event.target instanceof HTMLElement ? event.target : null;
+              const taskLi = target?.closest('li[data-item-type="task"]');
+              if (taskLi instanceof HTMLElement) {
+                const liRect = taskLi.getBoundingClientRect();
+                if (event.clientX <= liRect.left + 6) {
+                  const insidePos = view.posAtDOM(taskLi, 0);
+                  const $pos = view.state.doc.resolve(insidePos);
+                  for (let d = $pos.depth; d >= 1; d--) {
+                    const anc = $pos.node(d);
+                    if (anc.type === listItemType && typeof anc.attrs.checked === 'boolean') {
+                      event.preventDefault();
+                      const liNodePos = $pos.before(d);
+                      const tr = view.state.tr.setNodeMarkup(liNodePos, undefined, {
+                        ...anc.attrs,
+                        checked: !anc.attrs.checked,
+                      });
+                      view.dispatch(tr);
+                      return true;
+                    }
+                  }
+                }
+              }
+              return false;
+            },
+          },
+          handlePaste: (view, event) => {
+            const files = event.clipboardData?.files;
+            if (files && files.length > 0) {
+              for (let i = 0; i < files.length; i++) {
+                if (files[i].type.startsWith('image/')) {
+                  event.preventDefault();
+                  this.callbacks.onPasteImageFile(files[i]);
+                  return true;
+                }
+              }
+            }
+            if (!view.state.selection.empty) {
+              const pastedText = event.clipboardData?.getData('text/plain')?.trim() ?? '';
+              if (/^https?:\/\/[^\s<>]+$/i.test(pastedText)) {
+                const { from, to } = view.state.selection;
+                const tr = view.state.tr
+                  .removeMark(from, to, linkType)
+                  .addMark(from, to, linkType.create({ href: pastedText }));
+                view.dispatch(tr);
+                return true;
+              }
+            }
+            return false;
+          },
+          handleDrop: (_view, event) => {
+            // In Tauri desktop runtime, WindowEvent::DragDrop already owns dropped OS files;
+            // skip HTML5 drop here to prevent saving & inserting the same image twice.
+            if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+              return false;
+            }
+            const files = event.dataTransfer?.files;
+            if (files && files.length > 0) {
+              let handled = false;
+              for (let i = 0; i < files.length; i++) {
+                if (files[i].type.startsWith('image/')) {
+                  if (!handled) {
+                    event.preventDefault();
+                    handled = true;
+                  }
+                  this.callbacks.onPasteImageFile(files[i]);
+                }
+              }
+              return handled;
+            }
+            return false;
+          },
+        },
+      });
+    });
+
+    const editor = Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, proseHost);
+        ctx.set(defaultValueCtx, this.callbacks.initialMarkdown);
+        ctx.update(remarkStringifyOptionsCtx, (prev) => ({
+          ...prev,
+          bullet: '-' as const,
+          fence: '`' as const,
+          fences: true,
+          rule: '-' as const,
+          listItemIndent: 'one' as const,
+        }));
+        ctx.update(editorViewOptionsCtx, (prev) => ({
+          ...prev,
+          attributes: {
+            ...(typeof prev.attributes === 'object' ? prev.attributes : {}),
+            ...COMMON_EDITOR_CONTENT_ATTRS,
+            class: 'typora-prosemirror',
+          },
+        }));
+      })
+      .use(blockquoteExitKeymap)
+      .use(commonmark)
+      .use(gfm)
+      .use(remarkMathPlugin)
+      .use(mathInlineSchema)
+      .use(mathBlockSchema)
+      .use(insertMathBlockCommand)
+      .use(mathInlineInputRule)
+      .use(mathBlockInputRule)
+      .use(history)
+      .use(typoraInteractionPlugin)
+      .use(clipboard)
+      .use(indent)
+      .use(trailing)
+      .use(codeBlockViewPlugin)
+      .use(safeImageViewPlugin)
+      .use(mathInlineView)
+      .use(mathBlockView)
+      .use(liveSyntaxRevealPlugin)
+      .use(focusModePlugin)
+      .use(calloutPlugin)
+      .use(searchPlugin);
+
+    this.editor = editor;
+    await editor.create();
+    if (this.destroyed) {
+      this.editor = null;
+      try {
+        await editor.destroy();
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.proseHost?.remove();
+      this.proseHost = null;
+      return;
+    }
+
+    // Attach keyboard-only Typewriter Mode centering (never hijacks mouse wheel or drag selection).
+    const onKeyUpOrInput = (ev: Event) => {
+      if (!this.callbacks.isTypewriterEnabled() || this.callbacks.imeGuard.isComposing) return;
+      if (ev instanceof KeyboardEvent) {
+        if (['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) return;
+      }
+      const target = ev.target instanceof HTMLElement ? ev.target : null;
+      if (
+        target?.closest('.typora-codeblock, .typora-math-block, .typora-math-inline, .typora-link-popover')
+      ) {
+        return;
+      }
+      this.scheduleTypewriterScroll();
+    };
+    proseHost.addEventListener('keyup', onKeyUpOrInput);
+    proseHost.addEventListener('input', onKeyUpOrInput);
+
+    // Sync active TOC heading while user scrolls the viewport
+    const viewport = this.mountEl.parentElement;
+    const onViewportScroll = () => {
+      this.reportActiveHeadingFromScroll();
+    };
+    viewport?.addEventListener('scroll', onViewportScroll, { passive: true });
+
+    this.detachDomListeners = () => {
+      proseHost.removeEventListener('keyup', onKeyUpOrInput);
+      proseHost.removeEventListener('input', onKeyUpOrInput);
+      viewport?.removeEventListener('scroll', onViewportScroll);
+    };
+
+    this.initialCanonicalMd = this.rawSerialize();
+    this.lastCanonicalMd = this.initialCanonicalMd;
+    this.lastEffectiveMd = this.callbacks.initialMarkdown;
+    this.readyForMutations = true;
+  }
+
+  private scheduleTypewriterScroll(): void {
+    if (this.typewriterRaf !== null) return;
+    this.typewriterRaf = requestAnimationFrame(() => {
+      this.typewriterRaf = null;
+      if (this.destroyed || !this.editor || !this.callbacks.isTypewriterEnabled()) return;
+      const viewport = this.mountEl.parentElement;
+      if (!viewport) return;
+      try {
+        const caretTop = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          return view.coordsAtPos(view.state.selection.head).top;
+        });
+        const vpRect = viewport.getBoundingClientRect();
+        const targetClientY = vpRect.top + vpRect.height * 0.45;
+        const delta = caretTop - targetClientY;
+        if (Math.abs(delta) > 6) {
+          viewport.scrollTop += delta;
+        }
+      } catch {
+        // Ignore transient coordinate lookup errors during DOM updates.
+      }
+    });
+  }
+
+  private rawSerialize(): string {
+    if (!this.editor || this.destroyed) return this.lastCanonicalMd;
+    return this.editor.action(getMarkdown());
+  }
+
+  flushMarkdownSync(): string {
+    if (!this.editor || this.destroyed || !this.readyForMutations) {
+      return this.lastEffectiveMd;
+    }
+    // Synchronously commit any active math, link, or codeblock-language draft into ProseMirror first!
+    this.mathDrafts.flushAll();
+    this.popover?.flushDraft();
+    const active = document.activeElement;
+    if (active instanceof HTMLInputElement && active.classList.contains('typora-codeblock-lang')) {
+      active.dispatchEvent(new Event('typora-flush-lang'));
+    }
+    if (!this.pendingDocSync) {
+      return this.lastEffectiveMd;
+    }
+    this.pendingDocSync = false;
+    const canonical = this.rawSerialize();
+    if (canonical === this.lastCanonicalMd) {
+      return this.lastEffectiveMd;
+    }
+    this.lastCanonicalMd = canonical;
+    const effective =
+      canonical === this.initialCanonicalMd ? this.callbacks.initialMarkdown : canonical;
+    this.lastEffectiveMd = effective;
+    this.callbacks.onUserMarkdownChange(effective);
+    return effective;
+  }
+
+  getSelectedSingleLineText(): string {
+    if (!this.editor || this.destroyed) return '';
+    return this.editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const { from, to, empty } = view.state.selection;
+      if (empty) return '';
+      const txt = view.state.doc.textBetween(from, to, ' ');
+      return txt.includes('\n') || txt.length > 120 ? '' : txt;
+    });
+  }
+
+  applySearch(spec: SearchQuerySpec, scrollToActive: boolean): { total: number; activeIndex: number } {
+    if (!this.editor || this.destroyed) return { total: 0, activeIndex: 0 };
+    return this.editor.action((ctx) =>
+      updateProseMirrorSearch(ctx.get(editorViewCtx), spec, scrollToActive),
+    );
+  }
+
+  replaceSearchMatch(
+    spec: SearchQuerySpec,
+    replacement: string,
+    replaceAll: boolean,
+  ): { total: number; activeIndex: number } {
+    if (!this.editor || this.destroyed) return { total: 0, activeIndex: 0 };
+    return this.editor.action((ctx) =>
+      replaceInProseMirror(ctx.get(editorViewCtx), spec, replacement, replaceAll),
+    );
+  }
+
+  getApproxBlockIndex(): number {
+    if (!this.editor || this.destroyed) return 1;
+    return this.editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const { $from } = view.state.selection;
+      const topIndex = $from.index(0);
+      return Math.max(1, topIndex + 1);
+    });
+  }
+
+  scrollToHeadingIndex(headingIdx: number): void {
+    const headings = this.proseHost?.querySelectorAll('h1, h2, h3, h4, h5, h6');
+    const target = headings?.[headingIdx];
+    if (target instanceof HTMLElement) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  private reportActiveHeadingFromSelection(view: { state: { doc: Parameters<typeof DecorationSet.create>[0]; selection: { head: number } } }): void {
+    let headingIdx = -1;
+    let current = 0;
+    const cursorPos = view.state.selection.head;
+    view.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'heading') {
+        if (pos <= cursorPos) {
+          headingIdx = current;
+        }
+        current++;
+        return false;
+      }
+      return true;
+    });
+    if (headingIdx >= 0) {
+      this.callbacks.onActiveHeadingChange(headingIdx);
+    }
+  }
+
+  private reportActiveHeadingFromScroll(): void {
+    if (this.destroyed || !this.proseHost) return;
+    const viewport = this.mountEl.parentElement;
+    if (!viewport) return;
+    const vpTop = viewport.getBoundingClientRect().top + 96;
+    const headings = this.proseHost.querySelectorAll('h1, h2, h3, h4, h5, h6');
+    let activeIdx = 0;
+    for (let i = 0; i < headings.length; i++) {
+      if (headings[i].getBoundingClientRect().top <= vpTop) {
+        activeIdx = i;
+      } else {
+        break;
+      }
+    }
+    this.callbacks.onActiveHeadingChange(activeIdx);
+  }
+
+  isCursorInTable(): boolean {
+    if (!this.editor || this.destroyed) return false;
+    return this.editor.action((ctx) => isInTable(ctx.get(editorViewCtx).state));
+  }
+
+  execCommand(action: RichOrSourceCommand): void {
+    if (!this.editor || this.destroyed) return;
+    switch (action) {
+      case 'undo':
+        this.editor.action(callCommand(undoCommand.key));
+        break;
+      case 'redo':
+        this.editor.action(callCommand(redoCommand.key));
+        break;
+      case 'h1':
+      case 'h2':
+      case 'h3':
+      case 'h4':
+      case 'h5':
+      case 'h6':
+        this.editor.action(callCommand(wrapInHeadingCommand.key, Number(action.slice(1))));
+        break;
+      case 'paragraph':
+        this.editor.action(callCommand(turnIntoTextCommand.key));
+        break;
+      case 'table':
+        this.editor.action(callCommand(insertTableCommand.key, { row: 3, col: 3 }));
+        break;
+      case 'codeblock':
+        this.editor.action(callCommand(createCodeBlockCommand.key));
+        break;
+      case 'mathblock':
+        this.editor.action(callCommand(insertMathBlockCommand.key));
+        break;
+      case 'quote': {
+        const lifted = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          const { $from } = view.state.selection;
+          for (let d = $from.depth; d >= 1; d--) {
+            if ($from.node(d).type.name === 'blockquote') {
+              return lift(view.state, view.dispatch);
+            }
+          }
+          return false;
+        });
+        if (!lifted) {
+          this.editor.action(callCommand(wrapInBlockquoteCommand.key));
+        }
+        break;
+      }
+      case 'ul':
+        this.editor.action(callCommand(wrapInBulletListCommand.key));
+        break;
+      case 'ol':
+        this.editor.action(callCommand(wrapInOrderedListCommand.key));
+        break;
+      case 'task':
+        this.toggleTaskList();
+        break;
+      case 'hr':
+        this.editor.action(callCommand(insertHrCommand.key));
+        break;
+      case 'bold':
+        this.editor.action(callCommand(toggleStrongCommand.key));
+        break;
+      case 'italic':
+        this.editor.action(callCommand(toggleEmphasisCommand.key));
+        break;
+      case 'strike':
+        this.editor.action(callCommand(toggleStrikethroughCommand.key));
+        break;
+      case 'inline_code':
+        this.editor.action(callCommand(toggleInlineCodeCommand.key));
+        break;
+      case 'link':
+        this.insertOrEditLink();
+        break;
+      case 'clear_format':
+        this.clearInlineFormatting();
+        break;
+      case 'table_add_row':
+      case 'table_del_row':
+      case 'table_add_col':
+      case 'table_del_col':
+        this.tableToolbar?.runQuickAction(action);
+        break;
+    }
+    if (action !== 'link') {
+      this.focus();
+    }
+  }
+
+  private toggleTaskList(): void {
+    if (!this.editor || this.destroyed) return;
+    const toggledExisting = this.editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const listItemType = listItemSchema.type(ctx);
+      const { $from } = view.state.selection;
+      for (let d = $from.depth; d >= 1; d--) {
+        const node = $from.node(d);
+        if (node.type === listItemType) {
+          const pos = $from.before(d);
+          const nextChecked = typeof node.attrs.checked === 'boolean' ? null : false;
+          view.dispatch(
+            view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, checked: nextChecked }),
+          );
+          return true;
+        }
+      }
+      return false;
+    });
+    if (!toggledExisting) {
+      this.editor.action(callCommand(wrapInBulletListCommand.key));
+      this.editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const listItemType = listItemSchema.type(ctx);
+        const { $from } = view.state.selection;
+        for (let d = $from.depth; d >= 1; d--) {
+          const node = $from.node(d);
+          if (node.type === listItemType) {
+            const pos = $from.before(d);
+            view.dispatch(
+              view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, checked: false }),
+            );
+            break;
+          }
+        }
+      });
+    }
+  }
+
+  private insertOrEditLink(): void {
+    if (!this.editor || this.destroyed) return;
+    this.editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const linkType = linkSchema.type(ctx);
+      const { from, to, empty } = view.state.selection;
+      if (empty) {
+        const label = '链接文字';
+        const textNode = view.state.schema.text(label, [linkType.create({ href: 'https://' })]);
+        let tr = view.state.tr.replaceSelectionWith(textNode, false);
+        tr = tr.setSelection(TextSelection.create(tr.doc, from + 1));
+        view.dispatch(tr);
+      } else {
+        let existingHref = 'https://';
+        view.state.doc.nodesBetween(from, to, (node) => {
+          if (existingHref === 'https://' && node.isText) {
+            const m = node.marks.find((mk) => mk.type === linkType);
+            if (m && typeof m.attrs.href === 'string' && m.attrs.href.trim()) {
+              existingHref = m.attrs.href;
+            }
+          }
+        });
+        let tr = view.state.tr
+          .removeMark(from, to, linkType)
+          .addMark(from, to, linkType.create({ href: existingHref }));
+        tr = tr.setSelection(TextSelection.create(tr.doc, from + 1));
+        view.dispatch(tr);
+      }
+      if (this.popover) {
+        this.popover.inspectSelection(view, linkType, true);
+      }
+    });
+  }
+
+  private clearInlineFormatting(): void {
+    if (!this.editor || this.destroyed) return;
+    this.editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const { from, to, empty } = view.state.selection;
+      if (empty) return;
+      view.dispatch(view.state.tr.removeMark(from, to, null));
+    });
+  }
+
+  insertSavedImage(relPath: string, alt = ''): boolean {
+    if (!this.editor || this.destroyed) return false;
+    return Boolean(
+      this.editor.action(
+        callCommand(insertImageCommand.key, {
+          src: relPath,
+          alt,
+          title: '',
+        }),
+      ),
+    );
+  }
+
+  refreshImages(): void {
+    if (!this.editor || this.destroyed || !this.proseHost) return;
+    const imgs = this.proseHost.querySelectorAll<HTMLImageElement>('img.typora-image[data-raw-src]');
+    imgs.forEach((img) => {
+      const raw = img.getAttribute('data-raw-src') || '';
+      if (raw) {
+        img.src = resolveMdAssetUrl(raw, this.callbacks.getDocToken());
+      }
+    });
+  }
+
+  async buildSemanticExportHtml(
+    resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
+  ): Promise<string> {
+    this.flushMarkdownSync();
+    const pmRoot = this.proseHost?.querySelector('.typora-prosemirror');
+    if (!pmRoot) return '';
+    const clone = pmRoot.cloneNode(true) as HTMLElement;
+
+    // Strip ephemeral search/focus/live-syntax decorations from exported HTML.
+    clone.querySelectorAll('.typora-find-match').forEach((span) => {
+      span.replaceWith(...Array.from(span.childNodes));
+    });
+    clone.querySelectorAll('.typora-focus-active-block').forEach((el) => {
+      el.classList.remove('typora-focus-active-block');
+    });
+    clone.querySelectorAll('.typora-active-heading').forEach((el) => {
+      el.classList.remove('typora-active-heading');
+      el.removeAttribute('data-heading-level');
+    });
+    clone.querySelectorAll('.typora-active-mark').forEach((span) => {
+      span.replaceWith(...Array.from(span.childNodes));
+    });
+    clone.querySelectorAll('.typora-image-editor-bar, .typora-image-broken').forEach((el) => {
+      el.remove();
+    });
+
+    // Render Mermaid blocks in deterministic light ('neutral') SVG, and normal code blocks as static <pre><code>.
+    const codeBlocks = Array.from(clone.querySelectorAll<HTMLElement>('.typora-codeblock'));
+    for (const block of codeBlocks) {
+      const printPre = block.querySelector('.typora-codeblock-print-only');
+      const langInput = block.querySelector<HTMLInputElement>('.typora-codeblock-lang');
+      const lang = (langInput?.value || block.getAttribute('data-code-lang') || '').trim();
+      const rawCode = printPre?.textContent ?? '';
+
+      if (lang.toLowerCase() === 'mermaid' && rawCode.trim()) {
+        const mmdRes = await renderMermaidDiagram(rawCode, 'light', true);
+        if (mmdRes.ok && mmdRes.svg) {
+          const fig = document.createElement('div');
+          fig.className = 'typora-mermaid-export';
+          fig.innerHTML = mmdRes.svg;
+          block.replaceWith(fig);
+          continue;
+        }
+      }
+
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      if (lang) code.className = `language-${lang}`;
+      code.textContent = rawCode;
+      pre.appendChild(code);
+      block.replaceWith(pre);
+    }
+
+    // Export math formulas as standard self-contained MathML (zero external woff2 font dependency).
+    const inlineMaths = Array.from(clone.querySelectorAll<HTMLElement>('[data-math-inline]'));
+    for (const node of inlineMaths) {
+      const tex = node.getAttribute('data-latex') || '';
+      const res = await renderLatexSafe(tex, false, 'mathml');
+      const span = document.createElement('span');
+      span.className = 'typora-math-inline';
+      if (res.ok && res.html) {
+        span.innerHTML = res.html;
+      } else {
+        span.textContent = `$${tex}$`;
+      }
+      node.replaceWith(span);
+    }
+
+    const blockMaths = Array.from(clone.querySelectorAll<HTMLElement>('[data-math-block]'));
+    for (const node of blockMaths) {
+      const tex = node.getAttribute('data-latex') || '';
+      const res = await renderLatexSafe(tex, true, 'mathml');
+      const div = document.createElement('div');
+      div.className = 'typora-math-block';
+      if (res.ok && res.html) {
+        div.innerHTML = res.html;
+      } else {
+        div.textContent = tex;
+      }
+      node.replaceWith(div);
+    }
+
+    const imgNodes = Array.from(clone.querySelectorAll<HTMLImageElement>('img[data-raw-src]'));
+    const relPaths = imgNodes
+      .map((img) => img.getAttribute('data-raw-src') || '')
+      .filter((raw) => raw && !/^(https?:|data:|blob:)/i.test(raw));
+    const inlinedMap = await resolveImages(Array.from(new Set(relPaths)));
+    for (const img of imgNodes) {
+      const raw = img.getAttribute('data-raw-src') || '';
+      img.removeAttribute('data-raw-src');
+      if (raw) {
+        const resolved = Object.prototype.hasOwnProperty.call(inlinedMap, raw)
+          ? inlinedMap[raw]
+          : raw;
+        img.setAttribute('src', resolved);
+      }
+    }
+    return clone.innerHTML;
+  }
+
+  focus(): void {
+    if (!this.editor || this.destroyed) return;
+    this.editor.action((ctx) => {
+      ctx.get(editorViewCtx).focus();
+    });
+  }
+
+  async destroy(): Promise<void> {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.readyForMutations = false;
+    this.pendingDocSync = false;
+    if (this.typewriterRaf !== null) {
+      cancelAnimationFrame(this.typewriterRaf);
+      this.typewriterRaf = null;
+    }
+    this.detachDomListeners?.();
+    this.detachDomListeners = null;
+    this.mathDrafts.clear();
+    this.popover?.destroy();
+    this.popover = null;
+    this.tableToolbar?.destroy();
+    this.tableToolbar = null;
+    this.headingPicker?.destroy();
+    this.headingPicker = null;
+    if (this.editor) {
+      const ed = this.editor;
+      this.editor = null;
+      try {
+        await ed.destroy();
+      } catch {
+        // Ensure DOM host cleanup proceeds even if Milkdown teardown rejects.
+      }
+    }
+    this.proseHost?.remove();
+    this.proseHost = null;
+  }
+}

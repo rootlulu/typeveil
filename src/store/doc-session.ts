@@ -1,0 +1,982 @@
+import type { CustomThemeItem, RenamedTabPayload } from '../bridge/tauri-api';
+
+export type EditorMode = 'rich' | 'source';
+export type BuiltinThemeName = 'github' | 'newsprint' | 'vue' | 'lapis' | 'night' | 'nord';
+export type ThemeId = BuiltinThemeName | `custom:${string}`;
+
+export const BUILTIN_THEMES: ReadonlyArray<{
+  id: BuiltinThemeName;
+  label: string;
+  shortLabel: string;
+}> = [
+  { id: 'github', label: 'GitHub', shortLabel: 'GitHub' },
+  { id: 'newsprint', label: 'Newsprint 报纸', shortLabel: 'Newsprint' },
+  { id: 'vue', label: 'Vue 清新绿', shortLabel: 'Vue' },
+  { id: 'lapis', label: 'Lapis 靛蓝', shortLabel: 'Lapis' },
+  { id: 'night', label: 'Night 暗夜', shortLabel: 'Night' },
+  { id: 'nord', label: 'Nord 极光', shortLabel: 'Nord' },
+];
+
+export interface TocHeading {
+  id: string;
+  text: string;
+  level: number;
+  line: number;
+}
+
+export interface WordStats {
+  words: number;
+  chars: number;
+  lines: number;
+  readingMinutes: number;
+}
+
+export interface OpenDocTab {
+  tabId: string;
+  untitledIndex: number;
+  path: string | null;
+  dirPath: string | null;
+  docToken: string | null;
+  rawBaseline: string;
+  currentMarkdown: string;
+  eol: 'LF' | 'CRLF';
+  hasBom: boolean;
+  mtimeMs: number | null;
+  revision: number;
+  savedRevision: number;
+  isDirty: boolean;
+  richMutatedSinceSync: boolean;
+  mode: EditorMode;
+  anchorLine: number;
+  activeHeadingIndex: number;
+  toc: TocHeading[];
+  stats: WordStats;
+}
+
+export interface DocSessionState {
+  sessionId: number;
+  tabs: OpenDocTab[];
+  activeTabId: string;
+  anyDirty: boolean;
+  path: string | null;
+  dirPath: string | null;
+  workspaceDir: string | null;
+  docToken: string | null;
+  rawBaseline: string;
+  currentMarkdown: string;
+  eol: 'LF' | 'CRLF';
+  hasBom: boolean;
+  mtimeMs: number | null;
+  revision: number;
+  savedRevision: number;
+  isDirty: boolean;
+  richMutatedSinceSync: boolean;
+  mode: EditorMode;
+  anchorLine: number;
+  theme: ThemeId;
+  focusMode: boolean;
+  typewriterMode: boolean;
+  autoSave: boolean;
+  zoomPercent: number;
+  recentFiles: string[];
+  customThemes: CustomThemeItem[];
+  sidebarOpen: boolean;
+  sidebarWidth: number;
+  folderPanelOpen: boolean;
+  folderPanelWidth: number;
+  activeHeadingIndex: number;
+  toc: TocHeading[];
+  stats: WordStats;
+  statusNotice: string | null;
+}
+
+export const LARGE_DOC_LINE_LIMIT = 8000;
+export const LARGE_DOC_BYTE_LIMIT = 1_500_000;
+
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
+const LATIN_WORD_RE = /[A-Za-z0-9_]+(?:['’-][A-Za-z0-9_]+)*/g;
+
+export function computeWordStats(markdown: string): WordStats {
+  const cjkMatches = markdown.match(CJK_CHAR_RE);
+  const withoutCjk = markdown.replace(CJK_CHAR_RE, ' ');
+  const latinMatches = withoutCjk.match(LATIN_WORD_RE);
+  const words = (cjkMatches ? cjkMatches.length : 0) + (latinMatches ? latinMatches.length : 0);
+  const chars = markdown.replace(/\r?\n/g, '').length;
+  const lines = markdown.length === 0 ? 1 : markdown.split('\n').length;
+  const readingMinutes = words === 0 ? 0 : Math.max(1, Math.ceil(words / 300));
+  return { words, chars, lines, readingMinutes };
+}
+
+function cleanHeadingInlineText(raw: string): string {
+  return raw
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .trim();
+}
+
+export function extractMarkdownToc(markdown: string): TocHeading[] {
+  const lines = markdown.split('\n');
+  const toc: TocHeading[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const fenceMatch = rawLine.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const markerSeq = fenceMatch[1];
+      const rest = fenceMatch[2].trim();
+      if (!inFence) {
+        if (markerSeq[0] !== '`' || !rest.includes('`')) {
+          inFence = true;
+          fenceChar = markerSeq[0];
+          fenceLen = markerSeq.length;
+          continue;
+        }
+      } else if (markerSeq[0] === fenceChar && markerSeq.length >= fenceLen && rest === '') {
+        inFence = false;
+        continue;
+      }
+    }
+    if (inFence) continue;
+
+    const headingMatch = rawLine.match(/^\s{0,3}(#{1,6})(?:\s+|$)(.*?)\s*#*$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const text = cleanHeadingInlineText(headingMatch[2]);
+      if (text) {
+        toc.push({
+          id: `heading-line-${i + 1}`,
+          text,
+          level,
+          line: i + 1,
+        });
+      }
+      continue;
+    }
+
+    // CommonMark Setext headings (`Heading\n===` or `Subtitle\n---`)
+    if (i + 1 < lines.length) {
+      const candidateTitle = rawLine.trim();
+      if (
+        candidateTitle &&
+        !/^(?:[-*+]\s|\d+[.)]\s|>|`{3,}|~{3,}|\|)/.test(candidateTitle)
+      ) {
+        const nextLine = lines[i + 1];
+        const setextMatch = nextLine.match(/^\s{0,3}(=+|-+)\s*$/);
+        if (setextMatch) {
+          const text = cleanHeadingInlineText(candidateTitle);
+          if (text) {
+            toc.push({
+              id: `heading-line-${i + 1}`,
+              text,
+              level: setextMatch[1][0] === '=' ? 1 : 2,
+              line: i + 1,
+            });
+            i++;
+          }
+        }
+      }
+    }
+  }
+  return toc;
+}
+
+export function normalizeFsPath(path: string): string {
+  let clean = path;
+  if (clean.startsWith('\\\\?\\UNC\\')) {
+    clean = `//${clean.slice(8)}`;
+  } else if (clean.startsWith('\\\\?\\')) {
+    clean = clean.slice(4);
+  }
+  clean = clean.replace(/\\/g, '/');
+  if (/^[a-z]:\//.test(clean)) {
+    clean = `${clean[0].toUpperCase()}${clean.slice(1)}`;
+  }
+  if (clean === '/' || /^[A-Z]:\/$/.test(clean)) return clean;
+  return clean.replace(/\/+$/, '');
+}
+
+export function normalizeFsPathForMatch(path: string): string {
+  const norm = normalizeFsPath(path);
+  const isWinLike = /^[A-Z]:\//.test(norm) || norm.startsWith('//');
+  return isWinLike ? norm.toLowerCase() : norm;
+}
+
+export function getDisplayFileName(path: string | null, untitledIndex = 1): string {
+  if (!path) {
+    return untitledIndex <= 1 ? 'Untitled.md' : `Untitled-${untitledIndex}.md`;
+  }
+  const normalized = path.replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/');
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+export function getTabDisplayLabel(tab: OpenDocTab, allTabs: OpenDocTab[]): string {
+  if (!tab.path) {
+    const base = getDisplayFileName(null, tab.untitledIndex);
+    const diskCollision = allTabs.some(
+      (other) =>
+        other.tabId !== tab.tabId &&
+        Boolean(other.path) &&
+        getDisplayFileName(other.path).toLowerCase() === base.toLowerCase(),
+    );
+    return diskCollision ? `${base} (未保存)` : base;
+  }
+  const normSelf = normalizeFsPath(tab.path);
+  const selfParts = normSelf.split('/').filter(Boolean);
+  if (selfParts.length === 0) return getDisplayFileName(tab.path);
+
+  const otherPartsList = allTabs
+    .filter(
+      (other) =>
+        other.tabId !== tab.tabId &&
+        other.path &&
+        normalizeFsPath(other.path) !== normSelf,
+    )
+    .map((other) => normalizeFsPath(other.path!).split('/').filter(Boolean));
+
+  for (let depth = 1; depth <= selfParts.length; depth++) {
+    const candidate = selfParts.slice(-depth).join('/');
+    const collides = otherPartsList.some(
+      (op) => op.length >= depth && op.slice(-depth).join('/') === candidate,
+    );
+    if (!collides) return candidate;
+  }
+  return normSelf;
+}
+
+export class DocSessionStore {
+  private state: DocSessionState;
+  private listeners = new Set<() => void>();
+  private tabSeq = 1;
+  private untitledSeq = 1;
+
+  constructor(initialMarkdown = '', initialTheme: ThemeId = 'github') {
+    const firstTab = this.buildEmptyTab(initialMarkdown, 1);
+    this.state = this.composeStateWithTabs(
+      {
+        sessionId: 1,
+        tabs: [firstTab],
+        activeTabId: firstTab.tabId,
+        anyDirty: false,
+        path: null,
+        dirPath: null,
+        workspaceDir: null,
+        docToken: null,
+        rawBaseline: initialMarkdown,
+        currentMarkdown: initialMarkdown,
+        eol: 'LF',
+        hasBom: false,
+        mtimeMs: null,
+        revision: 0,
+        savedRevision: 0,
+        isDirty: false,
+        richMutatedSinceSync: false,
+        mode: 'rich',
+        anchorLine: 1,
+        theme: initialTheme,
+        focusMode: false,
+        typewriterMode: false,
+        autoSave: false,
+        zoomPercent: 100,
+        recentFiles: [],
+        customThemes: [],
+        sidebarOpen: true,
+        sidebarWidth: 236,
+        folderPanelOpen: false,
+        folderPanelWidth: 248,
+        activeHeadingIndex: 0,
+        toc: firstTab.toc,
+        stats: firstTab.stats,
+        statusNotice: null,
+      },
+      [firstTab],
+      firstTab.tabId,
+    );
+  }
+
+  private buildEmptyTab(markdown = '', explicitUntitledIdx?: number): OpenDocTab {
+    const tabId = `tab-${this.tabSeq++}`;
+    const untitledIndex = explicitUntitledIdx ?? this.untitledSeq++;
+    if (explicitUntitledIdx && explicitUntitledIdx >= this.untitledSeq) {
+      this.untitledSeq = explicitUntitledIdx + 1;
+    }
+    return {
+      tabId,
+      untitledIndex,
+      path: null,
+      dirPath: null,
+      docToken: null,
+      rawBaseline: markdown,
+      currentMarkdown: markdown,
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: null,
+      revision: 0,
+      savedRevision: 0,
+      isDirty: false,
+      richMutatedSinceSync: false,
+      mode: 'rich',
+      anchorLine: 1,
+      activeHeadingIndex: 0,
+      toc: extractMarkdownToc(markdown),
+      stats: computeWordStats(markdown),
+    };
+  }
+
+  private nextAvailableUntitledIndex(tabs: OpenDocTab[]): number {
+    const used = new Set<number>();
+    for (const t of tabs) {
+      if (!t.path) {
+        used.add(t.untitledIndex);
+      } else {
+        const base = getDisplayFileName(t.path);
+        if (/^untitled\.md$/i.test(base)) {
+          used.add(1);
+        } else {
+          const m = base.match(/^untitled-(\d+)\.md$/i);
+          if (m) used.add(Number(m[1]));
+        }
+      }
+    }
+    let n = 1;
+    while (used.has(n)) n++;
+    return n;
+  }
+
+  private composeStateWithTabs(
+    base: DocSessionState,
+    tabs: OpenDocTab[],
+    activeTabId: string,
+  ): DocSessionState {
+    const active = tabs.find((t) => t.tabId === activeTabId) ?? tabs[0];
+    return {
+      ...base,
+      tabs,
+      activeTabId: active.tabId,
+      anyDirty: tabs.some((t) => t.isDirty),
+      path: active.path,
+      dirPath: active.dirPath,
+      docToken: active.docToken,
+      rawBaseline: active.rawBaseline,
+      currentMarkdown: active.currentMarkdown,
+      eol: active.eol,
+      hasBom: active.hasBom,
+      mtimeMs: active.mtimeMs,
+      revision: active.revision,
+      savedRevision: active.savedRevision,
+      isDirty: active.isDirty,
+      richMutatedSinceSync: active.richMutatedSinceSync,
+      mode: active.mode,
+      anchorLine: active.anchorLine,
+      activeHeadingIndex: active.activeHeadingIndex,
+      toc: active.toc,
+      stats: active.stats,
+    };
+  }
+
+  private updateActiveTab(updater: (tab: OpenDocTab) => OpenDocTab, extra?: Partial<DocSessionState>): void {
+    const nextTabs = this.state.tabs.map((t) =>
+      t.tabId === this.state.activeTabId ? updater(t) : t,
+    );
+    this.emit(this.composeStateWithTabs({ ...this.state, ...extra }, nextTabs, this.state.activeTabId));
+  }
+
+  getState = (): DocSessionState => this.state;
+
+  getTabById = (tabId: string): OpenDocTab | undefined =>
+    this.state.tabs.find((t) => t.tabId === tabId);
+
+  findTabByPath = (path: string): OpenDocTab | undefined => {
+    const target = normalizeFsPathForMatch(path);
+    return this.state.tabs.find((t) => t.path && normalizeFsPathForMatch(t.path) === target);
+  };
+
+  findDirtyTabsUnderPath = (targetPath: string): OpenDocTab[] => {
+    const normTarget = normalizeFsPathForMatch(targetPath);
+    const prefix = normTarget.endsWith('/') ? normTarget : `${normTarget}/`;
+    return this.state.tabs.filter((t) => {
+      if (!t.isDirty || !t.path) return false;
+      const normDoc = normalizeFsPathForMatch(t.path);
+      return normDoc === normTarget || normDoc.startsWith(prefix);
+    });
+  };
+
+  hasOtherTabWithToken = (docToken: string, excludeTabId?: string): boolean =>
+    this.state.tabs.some((t) => t.tabId !== excludeTabId && t.docToken === docToken);
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  private emit(next: DocSessionState): void {
+    this.state = next;
+    for (const fn of this.listeners) fn();
+  }
+
+  createNewTab(explicitSessionId?: number, outgoingAnchorLine?: number): OpenDocTab {
+    const nextSessionId = explicitSessionId ?? this.state.sessionId + 1;
+    const idx = this.nextAvailableUntitledIndex(this.state.tabs);
+    const created = this.buildEmptyTab('', idx);
+    const prevTabs = this.state.tabs.map((t) =>
+      t.tabId === this.state.activeTabId && typeof outgoingAnchorLine === 'number'
+        ? { ...t, anchorLine: Math.max(1, outgoingAnchorLine) }
+        : t,
+    );
+    const nextTabs = [...prevTabs, created];
+    this.emit(
+      this.composeStateWithTabs(
+        { ...this.state, sessionId: nextSessionId, statusNotice: null },
+        nextTabs,
+        created.tabId,
+      ),
+    );
+    return created;
+  }
+
+  resetNewDocument(explicitSessionId?: number): void {
+    const nextSessionId = explicitSessionId ?? this.state.sessionId + 1;
+    const otherTabs = this.state.tabs.filter((t) => t.tabId !== this.state.activeTabId);
+    const idx = this.nextAvailableUntitledIndex(otherTabs);
+    // Always allocate a brand-new tabId so tearing-down editor instances can never write into the reset tab!
+    const fresh = this.buildEmptyTab('', idx);
+    const nextTabs = this.state.tabs.map((t) => (t.tabId === this.state.activeTabId ? fresh : t));
+    this.emit(
+      this.composeStateWithTabs(
+        { ...this.state, sessionId: nextSessionId, statusNotice: null },
+        nextTabs,
+        fresh.tabId,
+      ),
+    );
+  }
+
+  activateTab(
+    tabId: string,
+    outgoingAnchorLine?: number,
+    explicitSessionId?: number,
+  ): OpenDocTab | null {
+    const target = this.state.tabs.find((t) => t.tabId === tabId);
+    if (!target) return null;
+    if (tabId === this.state.activeTabId) {
+      if (typeof explicitSessionId === 'number' && explicitSessionId !== this.state.sessionId) {
+        this.emit({ ...this.state, sessionId: explicitSessionId });
+      }
+      return target;
+    }
+    const nextSessionId = explicitSessionId ?? this.state.sessionId + 1;
+    const nextTabs = this.state.tabs.map((t) =>
+      t.tabId === this.state.activeTabId && typeof outgoingAnchorLine === 'number'
+        ? { ...t, anchorLine: Math.max(1, outgoingAnchorLine) }
+        : t,
+    );
+    this.emit(
+      this.composeStateWithTabs(
+        { ...this.state, sessionId: nextSessionId, statusNotice: null },
+        nextTabs,
+        tabId,
+      ),
+    );
+    return this.getTabById(tabId) ?? null;
+  }
+
+  closeTab(
+    tabId: string,
+    explicitSessionIdIfSwitched?: number,
+  ): {
+    closedTab: OpenDocTab | null;
+    switchedActive: boolean;
+    nextSessionId: number;
+    nextActiveDocToken: string | null;
+  } {
+    const idx = this.state.tabs.findIndex((t) => t.tabId === tabId);
+    if (idx < 0) {
+      return {
+        closedTab: null,
+        switchedActive: false,
+        nextSessionId: this.state.sessionId,
+        nextActiveDocToken: this.state.docToken,
+      };
+    }
+    const closedTab = this.state.tabs[idx];
+    if (this.state.tabs.length === 1) {
+      const nextSessionId = explicitSessionIdIfSwitched ?? this.state.sessionId + 1;
+      const fresh = this.buildEmptyTab('', 1);
+      this.emit(
+        this.composeStateWithTabs(
+          { ...this.state, sessionId: nextSessionId, statusNotice: null },
+          [fresh],
+          fresh.tabId,
+        ),
+      );
+      return {
+        closedTab,
+        switchedActive: true,
+        nextSessionId,
+        nextActiveDocToken: null,
+      };
+    }
+
+    const remaining = this.state.tabs.filter((t) => t.tabId !== tabId);
+    if (tabId !== this.state.activeTabId) {
+      this.emit(this.composeStateWithTabs(this.state, remaining, this.state.activeTabId));
+      return {
+        closedTab,
+        switchedActive: false,
+        nextSessionId: this.state.sessionId,
+        nextActiveDocToken: this.state.docToken,
+      };
+    }
+
+    const nextActive = remaining[Math.min(idx, remaining.length - 1)];
+    const nextSessionId = explicitSessionIdIfSwitched ?? this.state.sessionId + 1;
+    this.emit(
+      this.composeStateWithTabs(
+        { ...this.state, sessionId: nextSessionId, statusNotice: null },
+        remaining,
+        nextActive.tabId,
+      ),
+    );
+    return {
+      closedTab,
+      switchedActive: true,
+      nextSessionId,
+      nextActiveDocToken: nextActive.docToken,
+    };
+  }
+
+  loadOpenedDocument(
+    doc: {
+      path: string;
+      dirPath: string;
+      workspaceRoot?: string;
+      docToken: string;
+      content: string;
+      eol: 'LF' | 'CRLF';
+      hasBom: boolean;
+      mtimeMs: number;
+      byteLen: number;
+      lineCount: number;
+    },
+    options?: {
+      explicitSessionId?: number;
+      preserveRecentOrder?: boolean;
+      outgoingAnchorLine?: number;
+    },
+  ): { supersededToken: string | null } {
+    const forceSource =
+      doc.lineCount > LARGE_DOC_LINE_LIMIT || doc.byteLen > LARGE_DOC_BYTE_LIMIT;
+    const updatedRecent = options?.preserveRecentOrder
+      ? this.state.recentFiles
+      : [doc.path, ...this.state.recentFiles.filter((p) => p !== doc.path)].slice(0, 10);
+    const nextSessionId = options?.explicitSessionId ?? this.state.sessionId + 1;
+
+    const existing = this.findTabByPath(doc.path);
+    if (existing) {
+      const supersededToken =
+        existing.docToken && existing.docToken !== doc.docToken ? existing.docToken : null;
+      const refreshedTabId = `tab-${this.tabSeq++}`;
+      const nextTabs = this.state.tabs.map((t) => {
+        if (t.tabId === existing.tabId) {
+          return {
+            ...t,
+            tabId: refreshedTabId,
+            path: doc.path,
+            dirPath: doc.dirPath,
+            docToken: doc.docToken,
+          };
+        }
+        if (t.tabId === this.state.activeTabId && typeof options?.outgoingAnchorLine === 'number') {
+          return { ...t, anchorLine: Math.max(1, options.outgoingAnchorLine) };
+        }
+        return t;
+      });
+      this.emit(
+        this.composeStateWithTabs(
+          {
+            ...this.state,
+            sessionId: nextSessionId,
+            workspaceDir: doc.workspaceRoot || this.state.workspaceDir || doc.dirPath,
+            recentFiles: updatedRecent,
+            statusNotice: null,
+          },
+          nextTabs,
+          refreshedTabId,
+        ),
+      );
+      return { supersededToken };
+    }
+
+    const active = this.getTabById(this.state.activeTabId);
+    const replaceUntouchedInitial =
+      Boolean(active) &&
+      !active!.path &&
+      !active!.isDirty &&
+      active!.revision === 0 &&
+      this.state.tabs.length === 1;
+
+    // Always allocate a fresh tabId even when replacing the initial untouched Untitled tab!
+    const newTab: OpenDocTab = {
+      tabId: `tab-${this.tabSeq++}`,
+      untitledIndex: 1,
+      path: doc.path,
+      dirPath: doc.dirPath,
+      docToken: doc.docToken,
+      rawBaseline: doc.content,
+      currentMarkdown: doc.content,
+      eol: doc.eol,
+      hasBom: doc.hasBom,
+      mtimeMs: doc.mtimeMs,
+      revision: 0,
+      savedRevision: 0,
+      isDirty: false,
+      richMutatedSinceSync: false,
+      mode: forceSource ? 'source' : 'rich',
+      anchorLine: 1,
+      activeHeadingIndex: 0,
+      toc: extractMarkdownToc(doc.content),
+      stats: computeWordStats(doc.content),
+    };
+
+    const nextTabs = replaceUntouchedInitial
+      ? [newTab]
+      : [
+          ...this.state.tabs.map((t) =>
+            t.tabId === this.state.activeTabId && typeof options?.outgoingAnchorLine === 'number'
+              ? { ...t, anchorLine: Math.max(1, options.outgoingAnchorLine) }
+              : t,
+          ),
+          newTab,
+        ];
+
+    this.emit(
+      this.composeStateWithTabs(
+        {
+          ...this.state,
+          sessionId: nextSessionId,
+          workspaceDir: doc.workspaceRoot || this.state.workspaceDir || doc.dirPath,
+          recentFiles: updatedRecent,
+          statusNotice: forceSource ? '大文档已自动启用低内存源码模式' : null,
+        },
+        nextTabs,
+        newTab.tabId,
+      ),
+    );
+    return { supersededToken: null };
+  }
+
+  applyExternalReload(doc: {
+    content: string;
+    eol: 'LF' | 'CRLF';
+    hasBom: boolean;
+    mtimeMs: number;
+    byteLen: number;
+    lineCount: number;
+  }): void {
+    const forceSource =
+      doc.lineCount > LARGE_DOC_LINE_LIMIT || doc.byteLen > LARGE_DOC_BYTE_LIMIT;
+    this.updateActiveTab((tab) => {
+      const nextRev = tab.revision + 1;
+      return {
+        ...tab,
+        rawBaseline: doc.content,
+        currentMarkdown: doc.content,
+        eol: doc.eol,
+        hasBom: doc.hasBom,
+        mtimeMs: doc.mtimeMs,
+        revision: nextRev,
+        savedRevision: nextRev,
+        isDirty: false,
+        richMutatedSinceSync: false,
+        mode: forceSource ? 'source' : tab.mode,
+        toc: extractMarkdownToc(doc.content),
+        stats: computeWordStats(doc.content),
+      };
+    });
+  }
+
+  applyUserEdit(nextMarkdown: string, fromMode: EditorMode, targetTabId?: string): void {
+    const tid = targetTabId ?? this.state.activeTabId;
+    const target = this.getTabById(tid);
+    if (!target || nextMarkdown === target.currentMarkdown) return;
+    const nextTabs = this.state.tabs.map((tab) => {
+      if (tab.tabId !== tid) return tab;
+      const nextRevision = tab.revision + 1;
+      const matchesBaseline = nextMarkdown === tab.rawBaseline;
+      const savedRevision = matchesBaseline ? nextRevision : tab.savedRevision;
+      return {
+        ...tab,
+        currentMarkdown: nextMarkdown,
+        revision: nextRevision,
+        savedRevision,
+        isDirty: !matchesBaseline,
+        richMutatedSinceSync: fromMode === 'rich' ? !matchesBaseline : tab.richMutatedSinceSync,
+        toc: extractMarkdownToc(nextMarkdown),
+        stats: computeWordStats(nextMarkdown),
+      };
+    });
+    this.emit(this.composeStateWithTabs(this.state, nextTabs, this.state.activeTabId));
+  }
+
+  switchMode(targetMode: EditorMode, serializedFromRich?: string, anchorLine = 1): void {
+    if (targetMode === this.state.mode) return;
+    this.updateActiveTab((tab) => {
+      let nextMarkdown = tab.currentMarkdown;
+      if (
+        tab.mode === 'rich' &&
+        targetMode === 'source' &&
+        tab.richMutatedSinceSync &&
+        typeof serializedFromRich === 'string'
+      ) {
+        nextMarkdown = serializedFromRich;
+      }
+      const matchesBaseline = nextMarkdown === tab.rawBaseline;
+      const savedRevision = matchesBaseline ? tab.revision : tab.savedRevision;
+      return {
+        ...tab,
+        currentMarkdown: nextMarkdown,
+        savedRevision,
+        isDirty: !matchesBaseline,
+        richMutatedSinceSync: false,
+        mode: targetMode,
+        anchorLine: Math.max(1, anchorLine),
+        toc: extractMarkdownToc(nextMarkdown),
+        stats: computeWordStats(nextMarkdown),
+      };
+    });
+  }
+
+  recordSaveSuccess(params: {
+    tabId?: string;
+    sessionId?: number;
+    path: string;
+    dirPath: string | null;
+    workspaceRoot?: string | null;
+    mtimeMs: number;
+    docToken: string;
+    savedSnapshot: string;
+    savedRevision: number;
+  }): void {
+    let targetTabId = params.tabId;
+    if (!targetTabId) {
+      if (typeof params.sessionId === 'number' && params.sessionId !== this.state.sessionId) {
+        return;
+      }
+      targetTabId = this.state.activeTabId;
+    }
+    const target = this.getTabById(targetTabId);
+    if (!target) return;
+
+    const updatedRecent = [
+      params.path,
+      ...this.state.recentFiles.filter((p) => p !== params.path),
+    ].slice(0, 10);
+
+    const nextTabs = this.state.tabs.map((tab) => {
+      if (tab.tabId !== targetTabId) return tab;
+      const matchesSavedContent = tab.currentMarkdown === params.savedSnapshot;
+      const effectiveSavedRevision = matchesSavedContent ? tab.revision : params.savedRevision;
+      return {
+        ...tab,
+        path: params.path,
+        dirPath: params.dirPath ?? tab.dirPath,
+        docToken: params.docToken,
+        mtimeMs: params.mtimeMs,
+        rawBaseline: params.savedSnapshot,
+        savedRevision: effectiveSavedRevision,
+        isDirty: !matchesSavedContent,
+      };
+    });
+
+    this.emit(
+      this.composeStateWithTabs(
+        {
+          ...this.state,
+          workspaceDir: this.state.workspaceDir ?? params.workspaceRoot ?? params.dirPath,
+          recentFiles: updatedRecent,
+          statusNotice: null,
+        },
+        nextTabs,
+        this.state.activeTabId,
+      ),
+    );
+  }
+
+  openWorkspaceFolder(folderPath: string): void {
+    this.emit({
+      ...this.state,
+      workspaceDir: folderPath,
+      folderPanelOpen: true,
+    });
+  }
+
+  toggleFolderPanel(): void {
+    this.emit({
+      ...this.state,
+      folderPanelOpen: !this.state.folderPanelOpen,
+    });
+  }
+
+  setFolderPanelOpen(open: boolean): void {
+    if (open === this.state.folderPanelOpen) return;
+    this.emit({
+      ...this.state,
+      folderPanelOpen: open,
+    });
+  }
+
+  setFolderPanelWidth(width: number): void {
+    const clamped = Math.max(150, Math.min(440, Math.round(width)));
+    if (clamped === this.state.folderPanelWidth) return;
+    this.emit({ ...this.state, folderPanelWidth: clamped });
+  }
+
+  applyRenamedTabs(renamedTabs: RenamedTabPayload[]): boolean {
+    if (renamedTabs.length === 0) return false;
+    const byOldTok = new Map(renamedTabs.map((r) => [r.oldDocToken, r]));
+    let activeUpdated = false;
+    const nextTabs = this.state.tabs.map((tab) => {
+      if (!tab.docToken) return tab;
+      const hit = byOldTok.get(tab.docToken);
+      if (!hit) return tab;
+      if (tab.tabId === this.state.activeTabId) activeUpdated = true;
+      return {
+        ...tab,
+        path: hit.newPath,
+        dirPath: hit.newDirPath,
+        docToken: hit.newDocToken,
+      };
+    });
+    this.emit(this.composeStateWithTabs(this.state, nextTabs, this.state.activeTabId));
+    return activeUpdated;
+  }
+
+  purgeDeletedTabTokens(
+    deletedDocTokens: string[],
+    nextSessionIdIfActiveDeleted: number,
+  ): { activeReplaced: boolean; nextActiveDocToken: string | null } {
+    if (deletedDocTokens.length === 0) {
+      return { activeReplaced: false, nextActiveDocToken: this.state.docToken };
+    }
+    const delSet = new Set(deletedDocTokens);
+    const activeWasDeleted = Boolean(this.state.docToken && delSet.has(this.state.docToken));
+    const remaining = this.state.tabs.filter((t) => !(t.docToken && delSet.has(t.docToken)));
+
+    if (remaining.length === 0) {
+      const fresh = this.buildEmptyTab('', 1);
+      const nextSession = activeWasDeleted ? nextSessionIdIfActiveDeleted : this.state.sessionId + 1;
+      this.emit(
+        this.composeStateWithTabs(
+          { ...this.state, sessionId: nextSession, statusNotice: null },
+          [fresh],
+          fresh.tabId,
+        ),
+      );
+      return { activeReplaced: true, nextActiveDocToken: null };
+    }
+
+    if (!activeWasDeleted) {
+      this.emit(this.composeStateWithTabs(this.state, remaining, this.state.activeTabId));
+      return { activeReplaced: false, nextActiveDocToken: this.state.docToken };
+    }
+
+    const nextActive = remaining[remaining.length - 1];
+    this.emit(
+      this.composeStateWithTabs(
+        { ...this.state, sessionId: nextSessionIdIfActiveDeleted, statusNotice: null },
+        remaining,
+        nextActive.tabId,
+      ),
+    );
+    return { activeReplaced: true, nextActiveDocToken: nextActive.docToken };
+  }
+
+  hydrateUiPreferences(prefs: {
+    sidebarOpen?: boolean;
+    sidebarWidth?: number;
+    autoSave?: boolean;
+    zoomPercent?: number;
+  }): void {
+    this.emit({
+      ...this.state,
+      sidebarOpen:
+        typeof prefs.sidebarOpen === 'boolean' ? prefs.sidebarOpen : this.state.sidebarOpen,
+      sidebarWidth:
+        typeof prefs.sidebarWidth === 'number'
+          ? Math.max(150, Math.min(460, prefs.sidebarWidth))
+          : this.state.sidebarWidth,
+      autoSave: typeof prefs.autoSave === 'boolean' ? prefs.autoSave : this.state.autoSave,
+      zoomPercent:
+        typeof prefs.zoomPercent === 'number'
+          ? Math.max(80, Math.min(160, prefs.zoomPercent))
+          : this.state.zoomPercent,
+    });
+  }
+
+  setSidebarWidth(width: number): void {
+    const clamped = Math.max(150, Math.min(460, Math.round(width)));
+    if (clamped === this.state.sidebarWidth) return;
+    this.emit({ ...this.state, sidebarWidth: clamped });
+  }
+
+  setActiveHeadingIndex(idx: number, targetTabId?: string): void {
+    const tid = targetTabId ?? this.state.activeTabId;
+    if (tid !== this.state.activeTabId || idx === this.state.activeHeadingIndex) return;
+    this.updateActiveTab((tab) => ({ ...tab, activeHeadingIndex: Math.max(0, idx) }));
+  }
+
+  toggleAutoSave(): void {
+    this.emit({ ...this.state, autoSave: !this.state.autoSave });
+  }
+
+  adjustZoom(delta: number | 'reset'): void {
+    const next =
+      delta === 'reset'
+        ? 100
+        : Math.max(80, Math.min(160, this.state.zoomPercent + delta));
+    if (next === this.state.zoomPercent) return;
+    this.emit({ ...this.state, zoomPercent: next });
+  }
+
+  setTheme(theme: ThemeId): void {
+    this.emit({ ...this.state, theme });
+  }
+
+  toggleFocusMode(): void {
+    this.emit({ ...this.state, focusMode: !this.state.focusMode });
+  }
+
+  toggleTypewriterMode(): void {
+    this.emit({ ...this.state, typewriterMode: !this.state.typewriterMode });
+  }
+
+  setRecentFiles(recentFiles: string[]): void {
+    this.emit({ ...this.state, recentFiles });
+  }
+
+  setCustomThemes(customThemes: CustomThemeItem[]): void {
+    this.emit({ ...this.state, customThemes });
+  }
+
+  toggleSidebar(): void {
+    this.emit({ ...this.state, sidebarOpen: !this.state.sidebarOpen });
+  }
+
+  ensureOutlineVisible(): void {
+    this.emit({ ...this.state, sidebarOpen: true });
+  }
+
+  ensureFilesVisible(): void {
+    this.emit({ ...this.state, folderPanelOpen: true });
+  }
+
+  setStatusNotice(notice: string | null): void {
+    this.emit({ ...this.state, statusNotice: notice });
+  }
+}

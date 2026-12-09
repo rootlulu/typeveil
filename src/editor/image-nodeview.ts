@@ -1,0 +1,262 @@
+import type { Node as ProseNode } from '@milkdown/kit/prose/model';
+import { TextSelection } from '@milkdown/kit/prose/state';
+import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
+import { resolveMdAssetUrl } from '../bridge/tauri-api';
+
+/**
+ * Typora-style Image NodeView:
+ * - Keeps ProseMirror AST `node.attrs.src` strictly clean (`./assets/xxx.png`), translating ONLY on DOM `<img>`.
+ * - Clicking image reveals inline editable `![描述](路径)` bar + Delete button (zero export/print pollution).
+ * - Shows a clear broken-image fallback card when the image path fails to load.
+ */
+export class SafeImageNodeView implements NodeView {
+  dom: HTMLElement;
+  private img: HTMLImageElement;
+  private errorBox: HTMLDivElement;
+  private editorBar: HTMLDivElement;
+  private altInput: HTMLInputElement;
+  private srcInput: HTMLInputElement;
+  private node: ProseNode;
+  private view: ProseEditorView;
+  private getPos: () => number | undefined;
+  private getDocToken: () => string | null;
+  private editing = false;
+  private onOutsideDown: (e: MouseEvent) => void;
+
+  constructor(
+    node: ProseNode,
+    view: ProseEditorView,
+    getPos: () => number | undefined,
+    getDocToken: () => string | null,
+  ) {
+    this.node = node;
+    this.view = view;
+    this.getPos = getPos;
+    this.getDocToken = getDocToken;
+
+    this.dom = document.createElement('span');
+    this.dom.className = 'typora-image-wrapper';
+
+    this.img = document.createElement('img');
+    this.img.className = 'typora-image';
+
+    this.errorBox = document.createElement('div');
+    this.errorBox.className = 'typora-image-broken';
+    this.errorBox.hidden = true;
+
+    this.editorBar = document.createElement('div');
+    this.editorBar.className = 'typora-image-editor-bar';
+    this.editorBar.setAttribute('data-testid', 'image-editor-bar');
+    this.editorBar.hidden = true;
+
+    const altPrefix = document.createElement('span');
+    altPrefix.className = 'typora-image-syntax';
+    altPrefix.textContent = '![';
+
+    this.altInput = document.createElement('input');
+    this.altInput.type = 'text';
+    this.altInput.className = 'typora-image-input alt';
+    this.altInput.placeholder = '图片描述';
+    this.altInput.setAttribute('data-testid', 'image-alt-input');
+    this.altInput.spellcheck = false;
+
+    const midSyntax = document.createElement('span');
+    midSyntax.className = 'typora-image-syntax';
+    midSyntax.textContent = '](';
+
+    this.srcInput = document.createElement('input');
+    this.srcInput.type = 'text';
+    this.srcInput.className = 'typora-image-input src';
+    this.srcInput.placeholder = '图片路径或 URL';
+    this.srcInput.setAttribute('data-testid', 'image-src-input');
+    this.srcInput.spellcheck = false;
+
+    const endSyntax = document.createElement('span');
+    endSyntax.className = 'typora-image-syntax';
+    endSyntax.textContent = ')';
+
+    const applyBtn = document.createElement('button');
+    applyBtn.type = 'button';
+    applyBtn.className = 'typora-image-bar-btn primary';
+    applyBtn.setAttribute('data-testid', 'image-apply-btn');
+    applyBtn.textContent = '应用';
+    applyBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.commitChanges();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'typora-image-bar-btn danger';
+    delBtn.setAttribute('data-testid', 'image-delete-btn');
+    delBtn.textContent = '删除';
+    delBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.deleteImage();
+    });
+
+    for (const inp of [this.altInput, this.srcInput]) {
+      inp.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.commitChanges();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.closeEditor(true);
+        }
+      });
+    }
+
+    for (const evName of ['mousedown', 'click', 'keyup', 'input', 'beforeinput', 'paste', 'cut', 'copy'] as const) {
+      this.editorBar.addEventListener(evName, (ev) => ev.stopPropagation());
+    }
+    this.editorBar.addEventListener('keydown', (ev) => {
+      const mod = ev.ctrlKey || ev.metaKey;
+      const isGlobal = mod && ['/', 's', 'S', 'w', 'W', 'q', 'Q'].includes(ev.key);
+      if (!isGlobal) ev.stopPropagation();
+    });
+
+    this.editorBar.append(altPrefix, this.altInput, midSyntax, this.srcInput, endSyntax, applyBtn, delBtn);
+
+    const openOnClick = (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.openEditor();
+    };
+    this.img.addEventListener('click', openOnClick);
+    this.errorBox.addEventListener('click', openOnClick);
+
+    this.img.addEventListener('load', () => {
+      this.img.hidden = false;
+      this.errorBox.hidden = true;
+    });
+    this.img.addEventListener('error', () => {
+      const rawSrc = String(this.node.attrs.src || '');
+      if (!rawSrc) return;
+      this.img.hidden = true;
+      this.errorBox.textContent = `图片加载失败（点击编辑路径）：${rawSrc}`;
+      this.errorBox.hidden = false;
+    });
+
+    this.dom.append(this.img, this.errorBox, this.editorBar);
+    this.syncDomAttrs(node);
+
+    this.onOutsideDown = (e: MouseEvent) => {
+      if (!this.editing) return;
+      if (!this.dom.contains(e.target as Node)) {
+        this.commitChanges(false);
+      }
+    };
+    window.addEventListener('mousedown', this.onOutsideDown, true);
+  }
+
+  private openEditor(): void {
+    this.editing = true;
+    this.dom.classList.add('selected');
+    this.altInput.value = String(this.node.attrs.alt || '');
+    this.srcInput.value = String(this.node.attrs.src || '');
+    this.editorBar.hidden = false;
+    this.altInput.focus();
+  }
+
+  private closeEditor(refocusEditor: boolean): void {
+    this.editing = false;
+    this.dom.classList.remove('selected');
+    this.editorBar.hidden = true;
+    if (refocusEditor) {
+      this.view.focus();
+    }
+  }
+
+  private commitChanges(refocusEditor = true): void {
+    const pos = this.getPos();
+    const nextAlt = this.altInput.value;
+    const nextSrc = this.srcInput.value.trim();
+    this.closeEditor(false);
+    if (typeof pos !== 'number') return;
+    if (!nextSrc) {
+      this.deleteImage();
+      return;
+    }
+    if (nextAlt !== String(this.node.attrs.alt || '') || nextSrc !== String(this.node.attrs.src || '')) {
+      const tr = this.view.state.tr.setNodeMarkup(pos, undefined, {
+        ...this.node.attrs,
+        alt: nextAlt,
+        src: nextSrc,
+      });
+      this.view.dispatch(tr);
+    }
+    if (refocusEditor) {
+      this.view.focus();
+    }
+  }
+
+  private deleteImage(): void {
+    const pos = this.getPos();
+    this.closeEditor(false);
+    if (typeof pos !== 'number') return;
+    const tr = this.view.state.tr.delete(pos, pos + this.node.nodeSize);
+    const safePos = Math.min(pos, tr.doc.content.size);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(safePos)));
+    this.view.dispatch(tr);
+    this.view.focus();
+  }
+
+  private syncDomAttrs(node: ProseNode): void {
+    const rawSrc = String(node.attrs.src || '');
+    const alt = String(node.attrs.alt || '');
+    const title = String(node.attrs.title || '');
+    this.img.setAttribute('data-raw-src', rawSrc);
+    this.img.alt = alt;
+    if (title) {
+      this.img.title = title;
+    } else {
+      this.img.removeAttribute('title');
+    }
+    this.img.hidden = false;
+    this.errorBox.hidden = true;
+    this.img.src = resolveMdAssetUrl(rawSrc, this.getDocToken());
+    if (!this.editing) {
+      this.altInput.value = alt;
+      this.srcInput.value = rawSrc;
+    }
+  }
+
+  selectNode(): void {
+    this.dom.classList.add('selected');
+  }
+
+  deselectNode(): void {
+    if (!this.editing) {
+      this.dom.classList.remove('selected');
+    }
+  }
+
+  stopEvent(e: Event): boolean {
+    if (e.target instanceof Node && this.editorBar.contains(e.target)) {
+      if (e instanceof KeyboardEvent && (e.metaKey || e.ctrlKey) && ['s', 'S', '/'].includes(e.key)) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  update(node: ProseNode): boolean {
+    if (node.type !== this.node.type) return false;
+    this.node = node;
+    this.syncDomAttrs(node);
+    return true;
+  }
+
+  ignoreMutation(): boolean {
+    return true;
+  }
+
+  destroy(): void {
+    window.removeEventListener('mousedown', this.onOutsideDown, true);
+  }
+}

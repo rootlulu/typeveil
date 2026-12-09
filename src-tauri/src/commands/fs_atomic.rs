@@ -1,0 +1,2439 @@
+use crate::commands::prefs::PrefsManager;
+use crate::license::LicenseManager;
+use crate::protocol::mdasset::{
+    infer_safe_image_mime, MdAssetRegistry, RenamedTabPayload, VerifiedNodeId,
+};
+use crate::window_setup::WindowLifecycleRegistry;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+use tauri::{AppHandle, State, Window};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static DROP_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+pub struct SingleWindowSaveLock(pub Mutex<()>);
+
+#[derive(Default)]
+struct DroppedBatch {
+    folders: HashMap<PathBuf, VerifiedNodeId>,
+    documents: HashMap<PathBuf, VerifiedNodeId>,
+    images: HashMap<PathBuf, VerifiedNodeId>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeFileDropPayload {
+    pub batch_id: u64,
+    pub folders: Vec<String>,
+    pub documents: Vec<String>,
+    pub images: Vec<String>,
+}
+
+/// Strictly confines OS-dropped paths per window and batch ID, recording exact node identity and verifying zero symlinks.
+#[derive(Clone, Default)]
+pub struct DroppedPathAllowlist {
+    inner: Arc<Mutex<HashMap<String, VecDeque<(u64, DroppedBatch)>>>>,
+}
+
+impl DroppedPathAllowlist {
+    pub fn register_dropped_paths(
+        &self,
+        window_label: &str,
+        raw_paths: &[PathBuf],
+    ) -> NativeFileDropPayload {
+        let batch_id = DROP_BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut payload = NativeFileDropPayload {
+            batch_id,
+            ..Default::default()
+        };
+        let mut batch = DroppedBatch::default();
+
+        for raw in raw_paths.iter().take(32) {
+            let normalized_raw = normalize_macos_system_symlink_prefix(raw);
+            let Ok(raw_meta) = verify_full_path_chain_no_symlinks(&normalized_raw) else {
+                continue;
+            };
+            if raw_meta.is_dir() {
+                #[cfg(windows)]
+                let (_pin_guard, raw_id) = {
+                    let Ok((pin_file, pin_meta)) = open_pinned_windows_dir(&normalized_raw) else {
+                        continue;
+                    };
+                    if is_symlink_or_reparse(&pin_meta) || !pin_meta.is_dir() {
+                        continue;
+                    }
+                    let Ok(id) = VerifiedNodeId::from_open_file(&pin_file, &pin_meta) else {
+                        continue;
+                    };
+                    (pin_file, id)
+                };
+                #[cfg(not(windows))]
+                let raw_id = {
+                    let Ok(id) = VerifiedNodeId::from_dir_path_nofollow(&normalized_raw) else {
+                        continue;
+                    };
+                    id
+                };
+                if verify_full_path_chain_no_symlinks(&normalized_raw).is_err() {
+                    continue;
+                }
+                let Ok(canonical) = fs::canonicalize(&normalized_raw) else {
+                    continue;
+                };
+                if verify_full_path_chain_no_symlinks(&canonical).is_err()
+                    || verify_full_path_chain_no_symlinks(&normalized_raw).is_err()
+                {
+                    continue;
+                }
+                let Ok(canon_id) = VerifiedNodeId::from_dir_path_nofollow(&canonical) else {
+                    continue;
+                };
+                if canon_id != raw_id {
+                    continue;
+                }
+                let s = canonical.to_string_lossy().to_string();
+                batch.folders.insert(canonical, canon_id);
+                payload.folders.push(s);
+            } else if raw_meta.is_file() {
+                let Ok((raw_file, raw_fh_meta)) = open_file_nofollow(&normalized_raw) else {
+                    continue;
+                };
+                let Ok(raw_id) = VerifiedNodeId::from_open_file(&raw_file, &raw_fh_meta) else {
+                    continue;
+                };
+                if verify_full_path_chain_no_symlinks(&normalized_raw).is_err() {
+                    continue;
+                }
+                let Ok(canonical) = fs::canonicalize(&normalized_raw) else {
+                    continue;
+                };
+                if verify_full_path_chain_no_symlinks(&canonical).is_err()
+                    || verify_full_path_chain_no_symlinks(&normalized_raw).is_err()
+                {
+                    continue;
+                }
+                let Ok((canon_file, canon_fh_meta)) = open_file_nofollow(&canonical) else {
+                    continue;
+                };
+                let Ok(canon_id) = VerifiedNodeId::from_open_file(&canon_file, &canon_fh_meta)
+                else {
+                    continue;
+                };
+                if canon_id != raw_id {
+                    continue;
+                }
+                let ext = canonical
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "md" | "markdown" | "mdown" | "txt") {
+                    let s = canonical.to_string_lossy().to_string();
+                    batch.documents.insert(canonical, canon_id);
+                    payload.documents.push(s);
+                } else if matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif"
+                ) {
+                    let s = canonical.to_string_lossy().to_string();
+                    batch.images.insert(canonical, canon_id);
+                    payload.images.push(s);
+                }
+                drop(canon_file);
+                drop(raw_file);
+            }
+        }
+
+        if !payload.folders.is_empty()
+            || !payload.documents.is_empty()
+            || !payload.images.is_empty()
+        {
+            if let Ok(mut guard) = self.inner.lock() {
+                let queue = guard.entry(window_label.to_string()).or_default();
+                while queue.len() >= 16 {
+                    queue.pop_front();
+                }
+                queue.push_back((batch_id, batch));
+            }
+        }
+        payload
+    }
+
+    pub fn take_folder(
+        &self,
+        window_label: &str,
+        batch_id: u64,
+        raw_path: &str,
+    ) -> Option<(PathBuf, VerifiedNodeId)> {
+        let key = PathBuf::from(raw_path);
+        let mut guard = self.inner.lock().ok()?;
+        let queue = guard.get_mut(window_label)?;
+        let (_, batch) = queue.iter_mut().find(|(id, _)| *id == batch_id)?;
+        batch.folders.remove_entry(&key)
+    }
+
+    pub fn take_document(
+        &self,
+        window_label: &str,
+        batch_id: u64,
+        raw_path: &str,
+    ) -> Option<(PathBuf, VerifiedNodeId)> {
+        let key = PathBuf::from(raw_path);
+        let mut guard = self.inner.lock().ok()?;
+        let queue = guard.get_mut(window_label)?;
+        let (_, batch) = queue.iter_mut().find(|(id, _)| *id == batch_id)?;
+        batch.documents.remove_entry(&key)
+    }
+
+    pub fn take_image(
+        &self,
+        window_label: &str,
+        batch_id: u64,
+        raw_path: &str,
+    ) -> Option<(PathBuf, VerifiedNodeId)> {
+        let key = PathBuf::from(raw_path);
+        let mut guard = self.inner.lock().ok()?;
+        let queue = guard.get_mut(window_label)?;
+        let (_, batch) = queue.iter_mut().find(|(id, _)| *id == batch_id)?;
+        batch.images.remove_entry(&key)
+    }
+
+    pub fn release_batch(&self, window_label: &str, batch_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(queue) = guard.get_mut(window_label) {
+                queue.retain(|(id, _)| *id != batch_id);
+            }
+        }
+    }
+}
+
+fn normalize_macos_system_symlink_prefix(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        for (sys_link, real_prefix) in [
+            ("/var", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "/private/etc"),
+        ] {
+            if let Ok(rest) = path.strip_prefix(sys_link) {
+                return Path::new(real_prefix).join(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn verify_full_path_chain_no_symlinks(path: &Path) -> Result<fs::Metadata, String> {
+    let mut cur = PathBuf::new();
+    let mut last_meta: Option<fs::Metadata> = None;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => return Err("拒绝包含上级目录跳转的路径".to_string()),
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta =
+                    fs::symlink_metadata(&cur).map_err(|_| "校验路径组件元数据失败".to_string())?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err("拒绝访问包含符号链接或目录联接的路径".to_string());
+                }
+                last_meta = Some(meta);
+            }
+        }
+    }
+    if let Some(m) = last_meta {
+        Ok(m)
+    } else {
+        let root_meta =
+            fs::symlink_metadata(&cur).map_err(|_| "校验目标根目录元数据失败".to_string())?;
+        if is_symlink_or_reparse(&root_meta) {
+            return Err("拒绝访问符号链接或目录联接路径".to_string());
+        }
+        Ok(root_meta)
+    }
+}
+
+fn open_file_nofollow(path: &Path) -> Result<(fs::File, fs::Metadata), String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x20000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x10000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Check symlink_metadata first (std detects symlinks & junctions while allowing OneDrive cloud files).
+        let pre_meta =
+            fs::symlink_metadata(path).map_err(|e| format!("读取目标文件元数据失败: {e}"))?;
+        if is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
+            return Err("拒绝读取符号链接、目录联接或非普通文件".to_string());
+        }
+        const FILE_SHARE_READ_WRITE_NO_DELETE: u32 = 0x0000_0001 | 0x0000_0002;
+        opts.share_mode(FILE_SHARE_READ_WRITE_NO_DELETE);
+    }
+    let file = opts.open(path).map_err(|e| format!("打开目标文件失败: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取已打开文件句柄元数据失败: {e}"))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err("拒绝读取符号链接、目录联接或非普通文件".to_string());
+    }
+    Ok((file, meta))
+}
+
+fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                if !retryable || attempt == 3 {
+                    return Err(e);
+                }
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(30 * (attempt + 1) as u64));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
+fn write_reader_atomic<R: Read>(target: &Path, reader: &mut R) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "目标路径缺少父目录".to_string())?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{file_name}.typora-lite-{pid}-{nonce}.tmp"));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时文件失败: {e}"))?;
+
+    let write_res = (|| -> Result<(), String> {
+        std::io::copy(reader, &mut file).map_err(|e| format!("流式写入临时文件失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("同步临时文件落盘失败: {e}"))?;
+        drop(file);
+        rename_with_windows_retry(&tmp_path, target)
+            .map_err(|e| format!("替换目标文件失败: {e}"))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentPayload {
+    pub path: String,
+    pub dir_path: String,
+    pub workspace_root: String,
+    pub content: String,
+    pub eol: String,
+    pub has_bom: bool,
+    pub mtime_ms: u64,
+    pub doc_token: String,
+    pub byte_len: usize,
+    pub line_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveResultPayload {
+    pub saved: bool,
+    pub path: Option<String>,
+    pub dir_path: Option<String>,
+    pub workspace_root: Option<String>,
+    pub mtime_ms: Option<u64>,
+    pub doc_token: Option<String>,
+    pub saved_revision: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalCheckResult {
+    pub exists: bool,
+    pub changed: bool,
+    pub current_mtime_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirEntryItem {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameEntryResult {
+    pub new_path: String,
+    pub renamed_tabs: Vec<RenamedTabPayload>,
+    pub recent_files: Option<Vec<String>>,
+    pub warning: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteEntryResult {
+    pub deleted_active: bool,
+    pub deleted_doc_tokens: Vec<String>,
+    pub recent_files: Option<Vec<String>>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveDocumentArgs {
+    pub session_id: u64,
+    pub expected_doc_token: Option<String>,
+    pub save_as: bool,
+    pub suggested_name: String,
+    pub content: String,
+    pub eol: String,
+    pub has_bom: bool,
+    pub revision: u64,
+}
+
+pub fn detect_text_meta(raw: &[u8]) -> Result<(String, &'static str, bool), String> {
+    let (has_bom, body) = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (true, &raw[3..])
+    } else {
+        (false, raw)
+    };
+    let text = std::str::from_utf8(body).map_err(|_| "文件不是有效的 UTF-8 编码文本".to_string())?;
+    let eol = if text.contains("\r\n") { "CRLF" } else { "LF" };
+    let normalized = if eol == "CRLF" {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    };
+    Ok((normalized, eol, has_bom))
+}
+
+pub fn encode_text_with_meta(content_lf: &str, eol: &str, has_bom: bool) -> Vec<u8> {
+    let normalized = content_lf.replace("\r\n", "\n");
+    let body = if eol.eq_ignore_ascii_case("CRLF") {
+        normalized.replace('\n', "\r\n")
+    } else {
+        normalized
+    };
+    let mut out = Vec::with_capacity(body.len() + if has_bom { 3 } else { 0 });
+    if has_bom {
+        out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
+pub fn file_mtime_ms(path: &Path) -> Result<u64, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("读取文件元数据失败: {e}"))?;
+    let modified = meta
+        .modified()
+        .map_err(|e| format!("读取文件修改时间失败: {e}"))?;
+    let dur = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Ok(dur.as_millis() as u64)
+}
+
+pub fn write_bytes_atomic(target: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "目标路径缺少父目录".to_string())?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document.md");
+    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+
+    let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{file_name}.typora-lite-{pid}-{nonce}.tmp"));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    // Create temp file outside cleanup guard so pre-existing collisions are never deleted.
+    let mut file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时文件失败: {e}"))?;
+
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(data)
+            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("同步临时文件落盘失败: {e}"))?;
+        drop(file);
+        if let Some(perms) = existing_perms {
+            // Skip copying readonly onto tmp_path on Windows before rename (would leak unremovable .tmp if target is readonly).
+            if !perms.readonly() {
+                let _ = fs::set_permissions(&tmp_path, perms);
+            }
+        }
+        rename_with_windows_retry(&tmp_path, target)
+            .map_err(|e| format!("替换目标文件失败（可能被其他程序占用或只读）: {e}"))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        #[cfg(windows)]
+        if let Ok(mut p) = fs::metadata(&tmp_path).map(|m| m.permissions()) {
+            if p.readonly() {
+                p.set_readonly(false);
+                let _ = fs::set_permissions(&tmp_path, p);
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    // Rust std on Windows already filters FILE_ATTRIBUTE_REPARSE_POINT specifically for
+    // IO_REPARSE_TAG_SYMLINK & IO_REPARSE_TAG_MOUNT_POINT while allowing OneDrive Cloud Files tags.
+    meta.file_type().is_symlink()
+}
+
+pub(crate) fn validate_single_normal_filename(raw: &str) -> Result<&str, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("名称不能包含控制字符".to_string());
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() || trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return Err("请输入合法的名称（不能为空，且不能以点号开头或结尾）".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err("名称包含系统保留或非法路径字符".to_string());
+    }
+    let stem_upper = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    ) {
+        return Err("名称不能使用系统保留设备名".to_string());
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err("请输入单个合法名称（不含路径或盘符前缀）".to_string()),
+    }
+}
+
+struct VerifiedWorkspaceDir {
+    path: std::path::PathBuf,
+    #[cfg(windows)]
+    _pins: Vec<fs::File>,
+    #[cfg(unix)]
+    chain_ids: Vec<(u64, u64)>,
+}
+
+impl VerifiedWorkspaceDir {
+    fn reverify_chain(&self, workspace_root: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let rel = self
+                .path
+                .strip_prefix(workspace_root)
+                .map_err(|_| "目录链越出工作区".to_string())?;
+            let mut cur = workspace_root.to_path_buf();
+            let root_meta =
+                fs::symlink_metadata(&cur).map_err(|_| "复核工作区根目录失败".to_string())?;
+            if is_symlink_or_reparse(&root_meta)
+                || !root_meta.is_dir()
+                || self.chain_ids.first() != Some(&(root_meta.dev(), root_meta.ino()))
+            {
+                return Err("检测到工作区根目录状态变更，操作已中止".to_string());
+            }
+            for (idx, comp) in rel.components().enumerate() {
+                let Component::Normal(seg) = comp else {
+                    return Err("目录链包含非常规组件".to_string());
+                };
+                cur.push(seg);
+                let meta =
+                    fs::symlink_metadata(&cur).map_err(|_| "复核目录链节点失败".to_string())?;
+                if is_symlink_or_reparse(&meta)
+                    || !meta.is_dir()
+                    || self.chain_ids.get(idx + 1) != Some(&(meta.dev(), meta.ino()))
+                {
+                    return Err("检测到中间目录在操作期间被替换，操作已中止".to_string());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = workspace_root;
+        }
+        Ok(())
+    }
+}
+
+fn strip_workspace_prefix_lexical(
+    workspace_root: &Path,
+    candidate: &Path,
+) -> Result<std::path::PathBuf, String> {
+    if let Ok(rel) = candidate.strip_prefix(workspace_root) {
+        return Ok(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let normalize = |p: &Path| -> String {
+            strip_windows_verbatim_prefix(p).replace('/', "\\")
+        };
+        let root_str = normalize(workspace_root);
+        let cand_str = normalize(candidate);
+        let root_trim = root_str.trim_end_matches('\\');
+        let root_low = root_trim.to_ascii_lowercase();
+        let cand_low = cand_str.to_ascii_lowercase();
+        if cand_low == root_low {
+            return Ok(std::path::PathBuf::new());
+        }
+        if cand_low.starts_with(&root_low)
+            && cand_str.as_bytes().get(root_trim.len()) == Some(&b'\\')
+        {
+            return Ok(std::path::PathBuf::from(&cand_str[root_trim.len() + 1..]));
+        }
+    }
+    Err("拒绝操作当前工作区目录之外的路径".to_string())
+}
+
+#[cfg(windows)]
+fn open_pinned_windows_dir(dir: &Path) -> Result<(fs::File, fs::Metadata), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let sym_meta = fs::symlink_metadata(dir).map_err(|_| "目标工作区目录不可访问".to_string())?;
+    if is_symlink_or_reparse(&sym_meta) || !sym_meta.is_dir() {
+        return Err("拒绝通过符号链接或目录联接访问工作区".to_string());
+    }
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ_WRITE_NO_DELETE: u32 = 0x0000_0001 | 0x0000_0002;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE_NO_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .map_err(|_| "打开并锁定工作区目录失败".to_string())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "读取工作区目录句柄元数据失败".to_string())?;
+    Ok((file, meta))
+}
+
+fn verify_workspace_dir_strict(
+    workspace_root: &Path,
+    candidate_dir: &Path,
+    expected_root_id: Option<&VerifiedNodeId>,
+) -> Result<VerifiedWorkspaceDir, String> {
+    let rel = strip_workspace_prefix_lexical(workspace_root, candidate_dir)?;
+    for comp in rel.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err("拒绝包含非常规路径组件的工作区目录".to_string());
+        }
+    }
+
+    let expected_id = expected_root_id
+        .ok_or_else(|| "工作区根目录身份缺失，拒绝执行写入或定位操作".to_string())?;
+    let mut cur = workspace_root.to_path_buf();
+    #[cfg(windows)]
+    let mut pins = Vec::new();
+    #[cfg(unix)]
+    let mut chain_ids = Vec::new();
+
+    #[cfg(windows)]
+    {
+        let (f, root_meta) = open_pinned_windows_dir(&cur)?;
+        if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+            return Err("工作区根目录状态异常".to_string());
+        }
+        let actual_root_id = VerifiedNodeId::from_open_file(&f, &root_meta)?;
+        if &actual_root_id != expected_id {
+            return Err("检测到工作区根目录身份变更，操作已中止".to_string());
+        }
+        pins.push(f);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root_meta =
+            fs::symlink_metadata(&cur).map_err(|_| "工作区根目录不可访问".to_string())?;
+        if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+            return Err("工作区根目录状态异常".to_string());
+        }
+        if &VerifiedNodeId::from_unix_metadata(&root_meta) != expected_id {
+            return Err("检测到工作区根目录身份变更，操作已中止".to_string());
+        }
+        chain_ids.push((root_meta.dev(), root_meta.ino()));
+    }
+
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err("拒绝包含非常规路径组件的工作区目录".to_string());
+        };
+        cur.push(seg);
+        #[cfg(windows)]
+        {
+            let (f, meta) = open_pinned_windows_dir(&cur)?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("拒绝通过符号链接或目录联接访问工作区".to_string());
+            }
+            pins.push(f);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta =
+                fs::symlink_metadata(&cur).map_err(|_| "目标目录不存在或不可访问".to_string())?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("拒绝通过符号链接或目录联接访问工作区".to_string());
+            }
+            chain_ids.push((meta.dev(), meta.ino()));
+        }
+    }
+
+    Ok(VerifiedWorkspaceDir {
+        path: cur,
+        #[cfg(windows)]
+        _pins: pins,
+        #[cfg(unix)]
+        chain_ids,
+    })
+}
+
+fn verify_workspace_entry_strict(
+    workspace_root: &Path,
+    raw_target: &Path,
+    expected_root_id: Option<&VerifiedNodeId>,
+) -> Result<(VerifiedWorkspaceDir, std::path::PathBuf, fs::Metadata), String> {
+    let file_name = raw_target
+        .file_name()
+        .ok_or_else(|| "无效的目标路径".to_string())?;
+    let mut leaf_comps = Path::new(file_name).components();
+    if !matches!((leaf_comps.next(), leaf_comps.next()), (Some(Component::Normal(_)), None)) {
+        return Err("无效的目标文件名组件".to_string());
+    }
+    let parent_raw = raw_target
+        .parent()
+        .ok_or_else(|| "无效的目标父目录".to_string())?;
+    let verified_parent =
+        verify_workspace_dir_strict(workspace_root, parent_raw, expected_root_id)?;
+    let verified_target = verified_parent.path.join(file_name);
+    if verified_target == workspace_root || !verified_target.starts_with(workspace_root) {
+        return Err("拒绝操作工作区根目录或越界路径".to_string());
+    }
+    let meta =
+        fs::symlink_metadata(&verified_target).map_err(|_| "目标文件或目录不存在".to_string())?;
+    if is_symlink_or_reparse(&meta) {
+        return Err("拒绝重命名或删除符号链接及目录联接".to_string());
+    }
+    Ok((verified_parent, verified_target, meta))
+}
+
+fn create_file_exclusive(target: &Path, data: &[u8]) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    let mut file = opts.open(target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "同名文件已存在".to_string()
+        } else {
+            format!("创建文件失败: {e}")
+        }
+    })?;
+    if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(target);
+        return Err(format!("写入新建文件失败: {e}"));
+    }
+    Ok(())
+}
+
+fn are_same_existing_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
+fn rename_entry_no_overwrite(
+    src: &Path,
+    src_meta: &fs::Metadata,
+    dest: &Path,
+) -> Result<(), String> {
+    if src == dest {
+        return Ok(());
+    }
+    let same_underlying = are_same_existing_entry(src, dest);
+    if !same_underlying && fs::symlink_metadata(dest).is_ok() {
+        return Err("目标名称已存在".to_string());
+    }
+    if src_meta.is_file() && !same_underlying {
+        match fs::hard_link(src, dest) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(src) {
+                    let _ = fs::remove_file(dest);
+                    return Err(format!("重命名清理原文件失败: {e}"));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err("目标名称已存在".to_string());
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Unsupported
+                    || matches!(e.raw_os_error(), Some(50 | 45 | 95 | 1)) =>
+            {
+                // FAT32/exFAT/SMB/NAS/cloud filesystems do not support hard links; verify dest still absent and fall back to rename.
+                if fs::symlink_metadata(dest).is_ok() {
+                    return Err("目标名称已存在".to_string());
+                }
+            }
+            Err(e) => {
+                return Err(format!("安全重命名失败: {e}"));
+            }
+        }
+    }
+    fs::rename(src, dest).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "目标名称已存在".to_string()
+        } else {
+            format!("重命名失败: {e}")
+        }
+    })
+}
+
+fn assert_same_node_identity(expected: &fs::Metadata, actual: &fs::Metadata) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if expected.dev() != actual.dev() || expected.ino() != actual.ino() {
+            return Err("检测到目标路径在操作期间发生外部替换，已中止删除".to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if expected.file_attributes() != actual.file_attributes()
+            || expected.creation_time() != actual.creation_time()
+            || expected.file_size() != actual.file_size()
+        {
+            return Err("检测到目标路径在操作期间发生外部替换，已中止删除".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_symlinks_in_subtree(dir: &Path) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("扫描待删除目录失败: {e}"))?;
+    for item in rd {
+        let entry = item.map_err(|e| format!("枚举目录项失败: {e}"))?;
+        let child_path = dir.join(entry.file_name());
+        let child_meta =
+            fs::symlink_metadata(&child_path).map_err(|e| format!("读取子项元数据失败: {e}"))?;
+        if is_symlink_or_reparse(&child_meta) {
+            return Err("目录中包含符号链接或目录联接，已拒绝递归删除".to_string());
+        }
+        if child_meta.is_dir() {
+            ensure_no_symlinks_in_subtree(&child_path)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_document_internal(
+    window_label: &str,
+    path: &Path,
+    asset_registry: &MdAssetRegistry,
+    inherit_workspace_root: bool,
+) -> Result<DocumentPayload, String> {
+    let canonical_path =
+        fs::canonicalize(path).map_err(|e| format!("规范化文件路径失败: {e}"))?;
+    let raw = fs::read(&canonical_path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let byte_len = raw.len();
+    let (content, eol, has_bom) = detect_text_meta(&raw)?;
+    let line_count = content.bytes().filter(|&b| b == b'\n').count() + 1;
+    let mtime_ms = file_mtime_ms(&canonical_path)?;
+    let doc_token = asset_registry.authorize_document(
+        window_label,
+        &canonical_path,
+        inherit_workspace_root,
+        true,
+    )?;
+    let scope = asset_registry.get_doc_scope_by_token(window_label, &doc_token);
+    let workspace_root = scope
+        .as_ref()
+        .map(|s| s.workspace_root.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dir_path = scope
+        .as_ref()
+        .map(|s| s.canonical_dir.to_string_lossy().to_string())
+        .or_else(|| {
+            canonical_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+        })
+        .unwrap_or_default();
+    Ok(DocumentPayload {
+        path: canonical_path.to_string_lossy().to_string(),
+        dir_path,
+        workspace_root,
+        content,
+        eol: eol.to_string(),
+        has_bom,
+        mtime_ms,
+        doc_token,
+        byte_len,
+        line_count,
+    })
+}
+
+#[tauri::command]
+pub fn open_launch_arg_document(
+    app: AppHandle,
+    window: Window,
+    next_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<Option<DocumentPayload>, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let candidate = std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .find(|p| {
+            !p.as_os_str().to_string_lossy().starts_with('-')
+                && p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "txt"))
+                    .unwrap_or(false)
+        });
+    let Some(raw_path) = candidate else {
+        return Ok(None);
+    };
+    let Ok(canonical_target) = fs::canonicalize(&raw_path) else {
+        return Ok(None);
+    };
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if !lifecycle.is_newer_session(window.label(), next_session_id) {
+        return Ok(None);
+    }
+    let doc = load_document_internal(window.label(), &canonical_target, &asset_registry, false)?;
+    lifecycle.reset_for_new_session(window.label(), next_session_id);
+    prefs_mgr.record_recent_best_effort(&app, &canonical_target);
+    Ok(Some(doc))
+}
+
+#[tauri::command]
+pub fn create_document_in_workspace(
+    app: AppHandle,
+    window: Window,
+    parent_dir: String,
+    file_name: String,
+    next_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<DocumentPayload, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let clean_input = validate_single_normal_filename(&file_name)?;
+    let lower = clean_input.to_ascii_lowercase();
+    let final_name = if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        clean_input.to_string()
+    } else {
+        format!("{clean_input}.md")
+    };
+    validate_single_normal_filename(&final_name)?;
+
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if !lifecycle.is_newer_session(window.label(), next_session_id) {
+        return Err("过期的创建请求已忽略".to_string());
+    }
+    let scope = asset_registry
+        .get_scope(window.label())
+        .ok_or_else(|| "请先打开文件夹".to_string())?;
+    let verified_parent = verify_workspace_dir_strict(
+        &scope.workspace_root,
+        Path::new(&parent_dir),
+        scope.workspace_root_id.as_ref(),
+    )?;
+    let target_path = verified_parent.path.join(&final_name);
+    let stem = final_name
+        .strip_suffix(".markdown")
+        .or_else(|| final_name.strip_suffix(".MD"))
+        .or_else(|| final_name.strip_suffix(".md"))
+        .unwrap_or(&final_name);
+    let initial_content = format!("# {stem}\n\n");
+    verified_parent.reverify_chain(&scope.workspace_root)?;
+    create_file_exclusive(&target_path, initial_content.as_bytes())?;
+
+    let doc = load_document_internal(window.label(), &target_path, &asset_registry, true)?;
+    lifecycle.reset_for_new_session(window.label(), next_session_id);
+    prefs_mgr.record_recent_best_effort(&app, &target_path);
+    Ok(doc)
+}
+
+#[tauri::command]
+pub async fn pick_and_copy_local_image(
+    app: AppHandle,
+    window: Window,
+    expected_doc_token: String,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<Option<String>, String> {
+    license_mgr.ensure_allowed(&app)?;
+    if asset_registry
+        .get_doc_scope_by_token(window.label(), &expected_doc_token)
+        .is_none()
+    {
+        return Err("请先保存当前文档再插入本地图片".to_string());
+    }
+
+    let picked = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"])
+        .pick_file()
+        .await;
+    let Some(handle) = picked else {
+        return Ok(None);
+    };
+    let src_bytes = fs::read(handle.path()).map_err(|e| format!("读取所选图片失败: {e}"))?;
+    let ext = handle
+        .path()
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let clean_ext = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" => ext.as_str(),
+        _ => "png",
+    };
+
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    let scope = asset_registry
+        .get_doc_scope_by_token(window.label(), &expected_doc_token)
+        .ok_or_else(|| "目标文档标签页已关闭或已变更，已取消图片写入".to_string())?;
+
+    let assets_dir = scope.canonical_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("创建 assets 目录失败: {e}"))?;
+    let assets_meta =
+        fs::symlink_metadata(&assets_dir).map_err(|e| format!("校验 assets 目录失败: {e}"))?;
+    if is_symlink_or_reparse(&assets_meta) {
+        return Err("拒绝向符号链接 assets 目录写入图片".to_string());
+    }
+    let canonical_assets =
+        fs::canonicalize(&assets_dir).map_err(|e| format!("校验 assets 目录失败: {e}"))?;
+    if !canonical_assets.starts_with(&scope.canonical_dir) {
+        return Err("拒绝向越界符号链接 assets 目录写入图片".to_string());
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let filename = format!("img-{now_ms}-{seq}.{clean_ext}");
+    write_bytes_atomic(&canonical_assets.join(&filename), &src_bytes)?;
+    Ok(Some(format!("./assets/{filename}")))
+}
+
+#[tauri::command]
+pub fn create_folder_in_workspace(
+    app: AppHandle,
+    window: Window,
+    parent_dir: String,
+    folder_name: String,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<String, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let clean_folder = validate_single_normal_filename(&folder_name)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    let scope = asset_registry
+        .get_scope(window.label())
+        .ok_or_else(|| "请先打开文件夹".to_string())?;
+    let verified_parent = verify_workspace_dir_strict(
+        &scope.workspace_root,
+        Path::new(&parent_dir),
+        scope.workspace_root_id.as_ref(),
+    )?;
+    let target_dir = verified_parent.path.join(clean_folder);
+    verified_parent.reverify_chain(&scope.workspace_root)?;
+    fs::create_dir(&target_dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "同名目录或文件已存在".to_string()
+        } else {
+            format!("创建文件夹失败: {e}")
+        }
+    })?;
+    Ok(target_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn rename_workspace_entry(
+    app: AppHandle,
+    window: Window,
+    target_path: String,
+    new_name: String,
+    expected_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<RenameEntryResult, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let clean_new = validate_single_normal_filename(&new_name)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if lifecycle.current_session_id(window.label()) != expected_session_id {
+        return Err("当前文档会话已变更，请重试重命名".to_string());
+    }
+    let scope = asset_registry
+        .get_scope(window.label())
+        .ok_or_else(|| "请先打开文件夹".to_string())?;
+    let (verified_parent, verified_target, target_meta) = verify_workspace_entry_strict(
+        &scope.workspace_root,
+        Path::new(&target_path),
+        scope.workspace_root_id.as_ref(),
+    )?;
+    let final_name = if target_meta.is_file()
+        && !clean_new.contains('.')
+        && verified_target
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md"))
+            .unwrap_or(false)
+    {
+        format!("{clean_new}.md")
+    } else {
+        clean_new.to_string()
+    };
+    validate_single_normal_filename(&final_name)?;
+    let dest = verified_parent.path.join(&final_name);
+    verified_parent.reverify_chain(&scope.workspace_root)?;
+    let pre_meta =
+        fs::symlink_metadata(&verified_target).map_err(|_| "目标文件或目录不存在".to_string())?;
+    assert_same_node_identity(&target_meta, &pre_meta)?;
+    rename_entry_no_overwrite(&verified_target, &target_meta, &dest)?;
+
+    let (renamed_tabs, promoted_active_path) =
+        asset_registry.remap_open_docs_on_rename(window.label(), &verified_target, &dest)?;
+
+    let (recent_files, warning) = match prefs_mgr.rewrite_recent_prefix(
+        &app,
+        &verified_target,
+        &dest,
+        promoted_active_path.as_deref(),
+    ) {
+        Ok(list) => (Some(list), None),
+        Err(e) => (None, Some(format!("已重命名，但同步最近文件记录失败: {e}"))),
+    };
+
+    Ok(RenameEntryResult {
+        new_path: dest.to_string_lossy().to_string(),
+        renamed_tabs,
+        recent_files,
+        warning,
+    })
+}
+
+#[tauri::command]
+pub fn delete_workspace_entry(
+    app: AppHandle,
+    window: Window,
+    target_path: String,
+    expected_session_id: u64,
+    next_session_id_if_active: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<DeleteEntryResult, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if lifecycle.current_session_id(window.label()) != expected_session_id
+        || !lifecycle.is_newer_session(window.label(), next_session_id_if_active)
+    {
+        return Err("当前文档会话已变更，请重试删除".to_string());
+    }
+    let scope = asset_registry
+        .get_scope(window.label())
+        .ok_or_else(|| "请先打开文件夹".to_string())?;
+    let (verified_parent, verified_target, target_meta) = verify_workspace_entry_strict(
+        &scope.workspace_root,
+        Path::new(&target_path),
+        scope.workspace_root_id.as_ref(),
+    )?;
+
+    if target_meta.is_dir() {
+        ensure_no_symlinks_in_subtree(&verified_target)?;
+    }
+
+    verified_parent.reverify_chain(&scope.workspace_root)?;
+    let pre_meta =
+        fs::symlink_metadata(&verified_target).map_err(|_| "待删除目标已不存在".to_string())?;
+    if is_symlink_or_reparse(&pre_meta) {
+        return Err("拒绝删除符号链接或目录联接".to_string());
+    }
+    assert_same_node_identity(&target_meta, &pre_meta)?;
+
+    let tracked_open_tabs: Vec<(String, std::path::PathBuf, bool)> = asset_registry
+        .collect_open_docs_under(window.label(), &verified_target)
+        .into_iter()
+        .map(|(tok, p)| {
+            let existed = fs::symlink_metadata(&p).is_ok();
+            (tok, p, existed)
+        })
+        .collect();
+
+    let del_res = if pre_meta.is_dir() {
+        fs::remove_dir_all(&verified_target).map_err(|e| format!("删除文件夹失败: {e}"))
+    } else {
+        fs::remove_file(&verified_target).map_err(|e| format!("删除文件失败: {e}"))
+    };
+
+    let deleted_doc_tokens: Vec<String> = tracked_open_tabs
+        .into_iter()
+        .filter_map(|(tok, p, existed_before)| {
+            if del_res.is_ok() {
+                Some(tok)
+            } else if existed_before
+                && matches!(
+                    fs::symlink_metadata(&p),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                Some(tok)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let deleted_active = asset_registry.purge_deleted_tokens(window.label(), &deleted_doc_tokens);
+    if deleted_active {
+        lifecycle.reset_for_new_session(window.label(), next_session_id_if_active);
+    }
+
+    let (recent_files, prefs_err) =
+        match prefs_mgr.remove_recent_under(&app, &verified_target, del_res.is_err()) {
+            Ok(list) => (Some(list), None),
+            Err(pe) => (None, Some(format!("同步最近文件记录失败: {pe}"))),
+        };
+
+    let error = match (del_res.err(), prefs_err) {
+        (Some(de), Some(pe)) => Some(format!("{de}（{pe}）")),
+        (Some(de), None) => Some(de),
+        (None, Some(pe)) => Some(pe),
+        (None, None) => None,
+    };
+
+    Ok(DeleteEntryResult {
+        deleted_active,
+        deleted_doc_tokens,
+        recent_files,
+        error,
+    })
+}
+
+#[tauri::command]
+pub fn activate_open_tab(
+    window: Window,
+    next_session_id: u64,
+    doc_token: Option<String>,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+) -> Result<(), String> {
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if !lifecycle.is_newer_session(window.label(), next_session_id) {
+        return Err("过期的标签页切换请求已忽略".to_string());
+    }
+    asset_registry.activate_tab_token(window.label(), doc_token.as_deref())?;
+    lifecycle.reset_for_new_session(window.label(), next_session_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn release_closed_tab(
+    window: Window,
+    doc_token: String,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+) -> Result<(), String> {
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    asset_registry.release_tab_token(window.label(), &doc_token);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reset_document_scope(
+    window: Window,
+    next_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+) -> Result<(), String> {
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if !lifecycle.is_newer_session(window.label(), next_session_id) {
+        return Err("过期的会话重置请求已忽略".to_string());
+    }
+    asset_registry.clear_document_keep_workspace(window.label());
+    lifecycle.reset_for_new_session(window.label(), next_session_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pick_and_open_folder(
+    app: AppHandle,
+    window: Window,
+    expected_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<Option<String>, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let mut dialog = rfd::AsyncFileDialog::new().set_parent(&window);
+    if let Some(cur_ws) = asset_registry
+        .get_scope(window.label())
+        .map(|s| s.workspace_root)
+    {
+        #[cfg(windows)]
+        let clean_dir = PathBuf::from(strip_windows_verbatim_prefix(&cur_ws));
+        #[cfg(not(windows))]
+        let clean_dir = cur_ws;
+        dialog = dialog.set_directory(&clean_dir);
+    }
+    let Some(picked) = dialog.pick_folder().await else {
+        return Ok(None);
+    };
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if lifecycle.current_session_id(window.label()) != expected_session_id {
+        return Ok(None);
+    }
+    let folder = asset_registry.authorize_workspace_folder(window.label(), picked.path())?;
+    Ok(Some(folder))
+}
+
+#[tauri::command]
+pub async fn pick_and_read_document(
+    app: AppHandle,
+    window: Window,
+    next_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<Option<DocumentPayload>, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let picked = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
+        .pick_file()
+        .await;
+    let Some(handle) = picked else {
+        return Ok(None);
+    };
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if !lifecycle.is_newer_session(window.label(), next_session_id) {
+        return Ok(None);
+    }
+    let doc = load_document_internal(window.label(), handle.path(), &asset_registry, false)?;
+    lifecycle.reset_for_new_session(window.label(), next_session_id);
+    prefs_mgr.record_recent_best_effort(&app, handle.path());
+    Ok(Some(doc))
+}
+
+#[tauri::command]
+pub fn read_document_by_path(
+    app: AppHandle,
+    window: Window,
+    path: String,
+    next_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<DocumentPayload, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if !lifecycle.is_newer_session(window.label(), next_session_id) {
+        return Err("过期的文档切换请求已忽略".to_string());
+    }
+    let scope = asset_registry
+        .get_scope(window.label())
+        .ok_or_else(|| "尚未通过打开对话框授权工作区目录".to_string())?;
+    let canonical_target = fs::canonicalize(&path).map_err(|_| "文件不存在".to_string())?;
+    if !canonical_target.starts_with(&scope.workspace_root) || !canonical_target.is_file() {
+        return Err("拒绝读取当前工作区目录之外的文件".to_string());
+    }
+    let doc = load_document_internal(window.label(), &canonical_target, &asset_registry, true)?;
+    lifecycle.reset_for_new_session(window.label(), next_session_id);
+    prefs_mgr.record_recent_best_effort(&app, &canonical_target);
+    Ok(doc)
+}
+
+#[tauri::command]
+pub fn peek_current_document(
+    app: AppHandle,
+    window: Window,
+    expected_doc_token: String,
+    asset_registry: State<'_, MdAssetRegistry>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<DocumentPayload, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let scope = asset_registry
+        .get_doc_scope_by_token(window.label(), &expected_doc_token)
+        .ok_or_else(|| "当前文档尚未关联本地文件或已关闭".to_string())?;
+    let path = scope
+        .canonical_doc_path
+        .ok_or_else(|| "当前文档尚未保存".to_string())?;
+    let raw = fs::read(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let byte_len = raw.len();
+    let (content, eol, has_bom) = detect_text_meta(&raw)?;
+    let line_count = content.bytes().filter(|&b| b == b'\n').count() + 1;
+    let mtime_ms = file_mtime_ms(&path)?;
+    Ok(DocumentPayload {
+        path: path.to_string_lossy().to_string(),
+        dir_path: scope.canonical_dir.to_string_lossy().to_string(),
+        workspace_root: scope.workspace_root.to_string_lossy().to_string(),
+        content,
+        eol: eol.to_string(),
+        has_bom,
+        mtime_ms,
+        doc_token: expected_doc_token,
+        byte_len,
+        line_count,
+    })
+}
+
+#[tauri::command]
+pub fn check_external_change(
+    window: Window,
+    expected_doc_token: String,
+    expected_mtime_ms: u64,
+    asset_registry: State<'_, MdAssetRegistry>,
+) -> ExternalCheckResult {
+    let Some(scope) = asset_registry.get_doc_scope_by_token(window.label(), &expected_doc_token)
+    else {
+        return ExternalCheckResult {
+            exists: false,
+            changed: false,
+            current_mtime_ms: None,
+        };
+    };
+    let Some(p) = scope.canonical_doc_path else {
+        return ExternalCheckResult {
+            exists: false,
+            changed: false,
+            current_mtime_ms: None,
+        };
+    };
+    if matches!(
+        fs::symlink_metadata(&p),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return ExternalCheckResult {
+            exists: false,
+            changed: true,
+            current_mtime_ms: None,
+        };
+    }
+    match file_mtime_ms(&p) {
+        Ok(cur) => ExternalCheckResult {
+            exists: true,
+            changed: cur != expected_mtime_ms,
+            current_mtime_ms: Some(cur),
+        },
+        Err(_) => ExternalCheckResult {
+            exists: true,
+            changed: false,
+            current_mtime_ms: None,
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn save_document_atomic(
+    app: AppHandle,
+    window: Window,
+    args: SaveDocumentArgs,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<SaveResultPayload, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let empty_save = || SaveResultPayload {
+        saved: false,
+        path: None,
+        dir_path: None,
+        workspace_root: None,
+        mtime_ms: None,
+        doc_token: None,
+        saved_revision: None,
+    };
+
+    let matched_doc_scope = if let Some(ref tok) = args.expected_doc_token {
+        let Some(s) = asset_registry.get_doc_scope_by_token(window.label(), tok) else {
+            return Ok(empty_save());
+        };
+        Some(s)
+    } else {
+        if lifecycle.current_session_id(window.label()) != args.session_id {
+            return Ok(empty_save());
+        }
+        None
+    };
+
+    let default_save_dir = matched_doc_scope
+        .as_ref()
+        .map(|s| s.workspace_root.clone())
+        .or_else(|| asset_registry.get_scope(window.label()).map(|s| s.workspace_root));
+
+    let authorized_existing = if args.save_as {
+        None
+    } else {
+        matched_doc_scope.and_then(|s| s.canonical_doc_path)
+    };
+
+    let is_in_place_save = authorized_existing.is_some();
+    let target_path = if let Some(existing) = authorized_existing {
+        existing
+    } else {
+        let fallback_name = if args.suggested_name.trim().is_empty() {
+            "Untitled.md".to_string()
+        } else if args.suggested_name.ends_with(".md") || args.suggested_name.ends_with(".markdown")
+        {
+            args.suggested_name.clone()
+        } else {
+            format!("{}.md", args.suggested_name.trim())
+        };
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_parent(&window)
+            .set_file_name(&fallback_name)
+            .add_filter("Markdown", &["md", "markdown"]);
+        if let Some(dir) = &default_save_dir {
+            #[cfg(windows)]
+            let clean_dir = PathBuf::from(strip_windows_verbatim_prefix(dir));
+            #[cfg(not(windows))]
+            let clean_dir = dir.clone();
+            dialog = dialog.set_directory(&clean_dir);
+        }
+        let picked = dialog.save_file().await;
+        match picked {
+            Some(h) => h.path().to_path_buf(),
+            None => return Ok(empty_save()),
+        }
+    };
+
+    let bytes = encode_text_with_meta(&args.content, &args.eol, args.has_bom);
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+
+    if let Some(ref tok) = args.expected_doc_token {
+        if asset_registry
+            .get_doc_scope_by_token(window.label(), tok)
+            .is_none()
+        {
+            return Ok(empty_save());
+        }
+    } else if lifecycle.current_session_id(window.label()) != args.session_id {
+        return Ok(empty_save());
+    }
+
+    let mut created_probe = false;
+    if !is_in_place_save {
+        if let Ok(existing_canonical) = fs::canonicalize(&target_path) {
+            if asset_registry.has_other_open_doc_at_path(
+                window.label(),
+                &existing_canonical,
+                args.expected_doc_token.as_deref(),
+            ) {
+                return Err(
+                    "目标文件已在另一标签页中打开，请先关闭或切换到该标签页再保存".to_string(),
+                );
+            }
+        } else {
+            let mut probe_opts = OpenOptions::new();
+            probe_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                probe_opts.mode(0o600);
+            }
+            let probe_file = probe_opts
+                .open(&target_path)
+                .map_err(|e| format!("创建目标文件失败: {e}"))?;
+            drop(probe_file);
+            created_probe = true;
+            let probe_canonical = match fs::canonicalize(&target_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Err(rm_err) = fs::remove_file(&target_path) {
+                        return Err(format!(
+                            "规范化目标路径失败: {e}（且清理占位文件失败: {rm_err}）"
+                        ));
+                    }
+                    return Err(format!("规范化目标路径失败: {e}"));
+                }
+            };
+            if asset_registry.has_other_open_doc_at_path(
+                window.label(),
+                &probe_canonical,
+                args.expected_doc_token.as_deref(),
+            ) {
+                if let Err(rm_err) = fs::remove_file(&probe_canonical) {
+                    return Err(format!(
+                        "目标文件已在另一标签页中打开，且清理新建占位文件失败: {rm_err}"
+                    ));
+                }
+                return Err(
+                    "目标文件已在另一标签页中打开，请先关闭或切换到该标签页再保存".to_string(),
+                );
+            }
+        }
+    }
+
+    if let Err(write_err) = write_bytes_atomic(&target_path, &bytes) {
+        if created_probe {
+            if let Err(rm_err) = fs::remove_file(&target_path) {
+                return Err(format!("{write_err}（且清理新建占位文件失败: {rm_err}）"));
+            }
+        }
+        return Err(write_err);
+    }
+    let canonical_saved =
+        fs::canonicalize(&target_path).map_err(|e| format!("规范化保存路径失败: {e}"))?;
+    let mtime_ms = file_mtime_ms(&canonical_saved)?;
+    if lifecycle.current_session_id(window.label()) == args.session_id {
+        let _ = lifecycle.record_saved_revision(window.label(), args.session_id, args.revision);
+    }
+
+    let doc_token = if is_in_place_save {
+        args.expected_doc_token.unwrap_or_default()
+    } else {
+        let promote = match args.expected_doc_token.as_deref() {
+            Some(old_tok) => asset_registry.is_active_token(window.label(), old_tok),
+            None => lifecycle.current_session_id(window.label()) == args.session_id,
+        };
+        let new_tok =
+            asset_registry.authorize_document(window.label(), &canonical_saved, true, promote)?;
+        if let Some(ref old_tok) = args.expected_doc_token {
+            if old_tok != &new_tok {
+                asset_registry.release_tab_token(window.label(), old_tok);
+            }
+        }
+        new_tok
+    };
+    let saved_scope = asset_registry.get_doc_scope_by_token(window.label(), &doc_token);
+    let workspace_root = saved_scope
+        .as_ref()
+        .map(|s| s.workspace_root.to_string_lossy().to_string());
+    prefs_mgr.record_recent_best_effort(&app, &canonical_saved);
+    let dir_path = saved_scope
+        .as_ref()
+        .map(|s| s.canonical_dir.to_string_lossy().to_string())
+        .or_else(|| {
+            canonical_saved
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+        });
+
+    Ok(SaveResultPayload {
+        saved: true,
+        path: Some(canonical_saved.to_string_lossy().to_string()),
+        dir_path,
+        workspace_root,
+        mtime_ms: Some(mtime_ms),
+        doc_token: Some(doc_token),
+        saved_revision: Some(args.revision),
+    })
+}
+
+#[tauri::command]
+pub fn save_pasted_image(
+    app: AppHandle,
+    window: Window,
+    expected_doc_token: String,
+    file_ext: String,
+    bytes_base64: String,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<String, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let clean_ext = match file_ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        "gif" => "gif",
+        "webp" => "webp",
+        "bmp" => "bmp",
+        "avif" => "avif",
+        _ => "png",
+    };
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_base64.trim())
+        .map_err(|e| format!("解码剪贴板图片失败: {e}"))?;
+
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    let scope = asset_registry
+        .get_doc_scope_by_token(window.label(), &expected_doc_token)
+        .ok_or_else(|| "目标活动文档已关闭或已变更，已取消图片写入".to_string())?;
+    let canonical_doc_dir = &scope.canonical_dir;
+
+    let assets_dir = canonical_doc_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("创建 assets 目录失败: {e}"))?;
+    let assets_meta =
+        fs::symlink_metadata(&assets_dir).map_err(|e| format!("校验 assets 目录失败: {e}"))?;
+    if is_symlink_or_reparse(&assets_meta) {
+        return Err("拒绝向符号链接 assets 目录写入图片".to_string());
+    }
+    let canonical_assets =
+        fs::canonicalize(&assets_dir).map_err(|e| format!("校验 assets 目录失败: {e}"))?;
+    if !canonical_assets.starts_with(canonical_doc_dir) {
+        return Err("拒绝向越界符号链接 assets 目录写入图片".to_string());
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let filename = format!("img-{now_ms}-{seq}.{clean_ext}");
+    let full_target = canonical_assets.join(&filename);
+    write_bytes_atomic(&full_target, &raw_bytes)?;
+
+    Ok(format!("./assets/{filename}"))
+}
+
+#[tauri::command]
+pub fn list_workspace_dir(
+    app: AppHandle,
+    window: Window,
+    dir_path: String,
+    asset_registry: State<'_, MdAssetRegistry>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<Vec<DirEntryItem>, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let scope = asset_registry
+        .get_scope(window.label())
+        .ok_or_else(|| "尚未打开本地文档目录".to_string())?;
+    let canonical_dir = fs::canonicalize(&dir_path).map_err(|_| "目录不存在".to_string())?;
+    if !canonical_dir.starts_with(&scope.workspace_root) || !canonical_dir.is_dir() {
+        return Err("拒绝列出授权工作区之外的目录".to_string());
+    }
+
+    let mut items = Vec::new();
+    let entries = fs::read_dir(&canonical_dir).map_err(|e| format!("读取目录失败: {e}"))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            items.push(DirEntryItem {
+                name,
+                path: path.to_string_lossy().to_string(),
+                is_dir: true,
+            });
+        } else if ft.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "md" | "markdown" | "mdown" | "txt") {
+                items.push(DirEntryItem {
+                    name,
+                    path: path.to_string_lossy().to_string(),
+                    is_dir: false,
+                });
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(items)
+}
+
+#[tauri::command]
+pub fn resolve_export_images_base64(
+    app: AppHandle,
+    window: Window,
+    expected_doc_token: Option<String>,
+    rel_paths: Vec<String>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    license_mgr: State<'_, LicenseManager>,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if license_mgr.ensure_allowed(&app).is_err() {
+        return out;
+    }
+    let scope = if let Some(ref tok) = expected_doc_token {
+        asset_registry.get_doc_scope_by_token(window.label(), tok)
+    } else {
+        asset_registry.get_scope(window.label())
+    };
+    let Some(scope) = scope else {
+        return out;
+    };
+    if scope.doc_token.is_none() {
+        return out;
+    }
+    for raw in rel_paths {
+        if let Some(uri) = try_read_authorized_data_uri(&scope.canonical_dir, &raw) {
+            out.insert(raw, uri);
+        }
+    }
+    out
+}
+
+fn try_read_authorized_data_uri(canonical_base: &Path, raw_src: &str) -> Option<String> {
+    if raw_src.starts_with("http://")
+        || raw_src.starts_with("https://")
+        || raw_src.starts_with("data:")
+        || raw_src.starts_with('/')
+        || raw_src.starts_with('\\')
+    {
+        return None;
+    }
+    let clean_raw = raw_src.split(&['?', '#'][..]).next().unwrap_or(raw_src);
+    let decoded = percent_encoding::percent_decode_str(clean_raw)
+        .decode_utf8()
+        .ok()?;
+    if decoded.contains('\0') || decoded.starts_with('/') || decoded.starts_with('\\') {
+        return None;
+    }
+    let rel = Path::new(decoded.as_ref());
+    let mut candidate = canonical_base.to_path_buf();
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                candidate.push(seg);
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+    let canonical_target = fs::canonicalize(&candidate).ok()?;
+    if !canonical_target.starts_with(canonical_base) || !canonical_target.is_file() {
+        return None;
+    }
+    let mime = infer_safe_image_mime(&canonical_target)?;
+    let bytes = fs::read(&canonical_target).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+#[tauri::command]
+pub async fn export_standalone_html(
+    app: AppHandle,
+    window: Window,
+    suggested_name: String,
+    html_body: String,
+    theme_css: String,
+    builtin_theme: String,
+    title: String,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<Option<String>, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let default_file = if suggested_name.trim().is_empty() {
+        "Document.html".to_string()
+    } else {
+        format!(
+            "{}.html",
+            suggested_name
+                .trim_end_matches(".md")
+                .trim_end_matches(".markdown")
+        )
+    };
+    let picked = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_file_name(&default_file)
+        .add_filter("HTML", &["html"])
+        .save_file()
+        .await;
+    let Some(target) = picked else {
+        return Ok(None);
+    };
+    let safe_theme = match builtin_theme.as_str() {
+        "newsprint" => "newsprint",
+        "vue" => "vue",
+        "lapis" => "lapis",
+        "night" => "night",
+        "nord" => "nord",
+        _ => "github",
+    };
+    let escaped_title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let safe_css = crate::commands::prefs::sanitize_export_stylesheet(&theme_css);
+    let full_doc = format!(
+        "<!doctype html>\n<html lang=\"zh-CN\" class=\"exported-doc\" data-theme=\"{safe_theme}\">\n<head>\n<meta charset=\"UTF-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n<title>{escaped_title}</title>\n<style>\n{safe_css}\n</style>\n</head>\n<body class=\"exported-paper\">\n<main class=\"paper-column\">\n<div class=\"typora-prosemirror\">\n{html_body}\n</div>\n</main>\n</body>\n</html>\n"
+    );
+    write_bytes_atomic(target.path(), full_doc.as_bytes())?;
+    Ok(Some(target.path().to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub fn release_dropped_batch(
+    window: Window,
+    batch_id: u64,
+    dropped_allowlist: State<'_, DroppedPathAllowlist>,
+) {
+    dropped_allowlist.release_batch(window.label(), batch_id);
+}
+
+#[tauri::command]
+pub fn open_dropped_document(
+    app: AppHandle,
+    window: Window,
+    batch_id: u64,
+    path: String,
+    next_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    dropped_allowlist: State<'_, DroppedPathAllowlist>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<DocumentPayload, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if !lifecycle.is_newer_session(window.label(), next_session_id) {
+        return Err("过期的拖放打开请求已忽略".to_string());
+    }
+    let (canonical_target, expected_id) = dropped_allowlist
+        .take_document(window.label(), batch_id, &path)
+        .ok_or_else(|| "拒绝读取未经系统拖放授权的文件路径".to_string())?;
+    let _ = verify_full_path_chain_no_symlinks(&canonical_target)?;
+    let (mut file, fh_meta) = open_file_nofollow(&canonical_target)?;
+    let actual_id = VerifiedNodeId::from_open_file(&file, &fh_meta)?;
+    if actual_id != expected_id {
+        return Err("检测到拖放文件在打开期间发生外部替换，已中止读取".to_string());
+    }
+
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|e| format!("读取拖放文件失败: {e}"))?;
+    let byte_len = raw.len();
+    let (content, eol, has_bom) = detect_text_meta(&raw)?;
+    let line_count = content.bytes().filter(|&b| b == b'\n').count() + 1;
+    let modified = fh_meta
+        .modified()
+        .map_err(|e| format!("读取文件修改时间失败: {e}"))?;
+    let mtime_ms = modified
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let canonical_dir = canonical_target
+        .parent()
+        .ok_or_else(|| "拖放文档缺少父目录".to_string())?
+        .to_path_buf();
+    let doc_token = asset_registry.authorize_verified_document(
+        window.label(),
+        canonical_target.clone(),
+        canonical_dir.clone(),
+        true,
+        true,
+    )?;
+    let scope = asset_registry.get_doc_scope_by_token(window.label(), &doc_token);
+    let workspace_root = scope
+        .as_ref()
+        .map(|s| s.workspace_root.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dir_path = canonical_dir.to_string_lossy().to_string();
+
+    lifecycle.reset_for_new_session(window.label(), next_session_id);
+    prefs_mgr.record_recent_best_effort(&app, &canonical_target);
+    Ok(DocumentPayload {
+        path: canonical_target.to_string_lossy().to_string(),
+        dir_path,
+        workspace_root,
+        content,
+        eol: eol.to_string(),
+        has_bom,
+        mtime_ms,
+        doc_token,
+        byte_len,
+        line_count,
+    })
+}
+
+#[tauri::command]
+pub fn open_dropped_folder(
+    app: AppHandle,
+    window: Window,
+    batch_id: u64,
+    path: String,
+    expected_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    dropped_allowlist: State<'_, DroppedPathAllowlist>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<Option<String>, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if lifecycle.current_session_id(window.label()) != expected_session_id {
+        return Ok(None);
+    }
+    let (canonical_folder, expected_id) = dropped_allowlist
+        .take_folder(window.label(), batch_id, &path)
+        .ok_or_else(|| "拒绝打开未经系统拖放授权的文件夹".to_string())?;
+    let _ = verify_full_path_chain_no_symlinks(&canonical_folder)?;
+    let actual_dir_id = VerifiedNodeId::from_dir_path_nofollow(&canonical_folder)?;
+    if !actual_dir_id.is_dir || actual_dir_id != expected_id {
+        return Err("检测到拖放文件夹状态变更或被外部替换，已中止授权".to_string());
+    }
+    let folder = asset_registry.authorize_verified_workspace_folder(
+        window.label(),
+        canonical_folder,
+        actual_dir_id,
+    )?;
+    Ok(Some(folder))
+}
+
+#[tauri::command]
+pub fn copy_dropped_image(
+    app: AppHandle,
+    window: Window,
+    batch_id: u64,
+    expected_doc_token: String,
+    image_path: String,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    dropped_allowlist: State<'_, DroppedPathAllowlist>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<String, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    // Validate target tab token FIRST before opening or reading the dropped source image!
+    let scope = asset_registry
+        .get_doc_scope_by_token(window.label(), &expected_doc_token)
+        .ok_or_else(|| "目标文档标签页已关闭或尚未保存，已取消图片写入".to_string())?;
+
+    let (canonical_img, expected_id) = dropped_allowlist
+        .take_image(window.label(), batch_id, &image_path)
+        .ok_or_else(|| "拒绝读取未经系统拖放授权的图片路径".to_string())?;
+    let _ = verify_full_path_chain_no_symlinks(&canonical_img)?;
+    let (mut src_file, fh_meta) = open_file_nofollow(&canonical_img)?;
+    let actual_img_id = VerifiedNodeId::from_open_file(&src_file, &fh_meta)?;
+    if actual_img_id != expected_id {
+        return Err("检测到拖放图片在复制期间发生外部替换，已中止写入".to_string());
+    }
+
+    let ext = canonical_img
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let clean_ext = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" => ext.as_str(),
+        _ => "png",
+    };
+
+    let assets_dir = scope.canonical_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("创建 assets 目录失败: {e}"))?;
+    let assets_meta =
+        fs::symlink_metadata(&assets_dir).map_err(|e| format!("校验 assets 目录失败: {e}"))?;
+    if is_symlink_or_reparse(&assets_meta) {
+        return Err("拒绝向符号链接 assets 目录写入图片".to_string());
+    }
+    let canonical_assets =
+        fs::canonicalize(&assets_dir).map_err(|e| format!("校验 assets 目录失败: {e}"))?;
+    if !canonical_assets.starts_with(&scope.canonical_dir) {
+        return Err("拒绝向越界符号链接 assets 目录写入图片".to_string());
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let filename = format!("img-{now_ms}-{seq}.{clean_ext}");
+    write_reader_atomic(&canonical_assets.join(&filename), &mut src_file)?;
+    Ok(format!("./assets/{filename}"))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(bare) = raw.strip_prefix(r"\\?\") {
+        bare.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+#[tauri::command]
+pub fn reveal_in_file_manager(
+    app: AppHandle,
+    window: Window,
+    target_path: String,
+    asset_registry: State<'_, MdAssetRegistry>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<(), String> {
+    license_mgr.ensure_allowed(&app)?;
+    let scope = asset_registry
+        .get_scope(window.label())
+        .ok_or_else(|| "尚未打开工作区目录或文档".to_string())?;
+    let raw = Path::new(&target_path);
+
+    let (verified_path, is_root_dir, is_dir) = if let Ok(verified_dir) = verify_workspace_dir_strict(
+        &scope.workspace_root,
+        raw,
+        scope.workspace_root_id.as_ref(),
+    ) {
+        let is_root = verified_dir.path == scope.workspace_root;
+        (verified_dir.path, is_root, true)
+    } else if let Ok((_parent, verified_entry, meta)) = verify_workspace_entry_strict(
+        &scope.workspace_root,
+        raw,
+        scope.workspace_root_id.as_ref(),
+    ) {
+        (verified_entry, false, meta.is_dir())
+    } else {
+            let meta = verify_full_path_chain_no_symlinks(raw)?;
+            if raw.is_absolute() && asset_registry.has_exact_open_doc_at_path(window.label(), raw) {
+                (raw.to_path_buf(), false, meta.is_dir())
+            } else {
+                return Err("拒绝在文件管理器中打开工作区之外的未授权路径".to_string());
+            }
+        };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let plain = strip_windows_verbatim_prefix(&verified_path);
+        if plain.contains('"') || plain.chars().any(|c| c.is_control()) {
+            return Err("拒绝包含非法字符的资源管理器路径".to_string());
+        }
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if is_root_dir {
+            cmd.arg(&plain);
+        } else {
+            cmd.raw_arg(format!("/select,\"{plain}\""));
+        }
+        cmd.spawn()
+            .map_err(|e| format!("打开 Windows 资源管理器失败: {e}"))?;
+        let _ = is_dir;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if is_root_dir {
+            cmd.arg(&verified_path);
+        } else {
+            cmd.arg("-R").arg(&verified_path);
+        }
+        cmd.spawn().map_err(|e| format!("打开 Finder 失败: {e}"))?;
+        let _ = is_dir;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = is_root_dir;
+        let open_dir = if is_dir {
+            verified_path.as_path()
+        } else {
+            verified_path.parent().unwrap_or(verified_path.as_path())
+        };
+        std::process::Command::new("xdg-open")
+            .arg(open_dir)
+            .spawn()
+            .map_err(|e| format!("打开系统文件管理器失败: {e}"))?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("仅允许打开 http:// 或 https:// 外部链接".to_string());
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("链接包含非法控制字符或空白字符".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("打开外部浏览器失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开外部浏览器失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开外部浏览器失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    Err("当前平台暂不支持打开外部浏览器".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_crlf_and_bom_metadata_roundtrip() {
+        let raw = b"\xEF\xBB\xBF# Title\r\n\r\nParagraph\r\n";
+        let (norm, eol, bom) = detect_text_meta(raw).unwrap();
+        assert_eq!(norm, "# Title\n\nParagraph\n");
+        assert_eq!(eol, "CRLF");
+        assert!(bom);
+        let encoded = encode_text_with_meta(&norm, eol, bom);
+        assert_eq!(encoded, raw);
+    }
+
+    #[test]
+    fn writes_atomically_and_preserves_unix_permissions() {
+        let dir = std::env::temp_dir().join(format!("typora_lite_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("test.md");
+
+        write_bytes_atomic(&target, b"v1").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        write_bytes_atomic(&target, b"v2-updated").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2-updated");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let count = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(count, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_authorized_data_uri_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join(format!("typora_lite_html_{}", std::process::id()));
+        let assets = dir.join("assets");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("a&b.png"), b"PNG").unwrap();
+        let canonical = fs::canonicalize(&dir).unwrap();
+
+        let uri = try_read_authorized_data_uri(&canonical, "./assets/a&b.png").unwrap();
+        assert_eq!(uri, "data:image/png;base64,UE5H");
+        assert!(try_read_authorized_data_uri(&canonical, "../outside.png").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_single_filename_and_blocks_drive_or_reserved_names() {
+        assert_eq!(
+            validate_single_normal_filename("  DailyLog.md  ").unwrap(),
+            "DailyLog.md"
+        );
+        assert_eq!(
+            validate_single_normal_filename("2026-周报 (v2)").unwrap(),
+            "2026-周报 (v2)"
+        );
+        assert!(validate_single_normal_filename("C:escape.md").is_err());
+        assert!(validate_single_normal_filename("../escape.md").is_err());
+        assert!(validate_single_normal_filename("sub/file.md").is_err());
+        assert!(validate_single_normal_filename(".hidden.md").is_err());
+        assert!(validate_single_normal_filename("trailing.").is_err());
+        assert!(validate_single_normal_filename("CON.md").is_err());
+        assert!(validate_single_normal_filename("COM\u{00B9}.md").is_err());
+        assert!(validate_single_normal_filename("LPT\u{00B2}").is_err());
+        assert!(validate_single_normal_filename("bad\tname.md").is_err());
+    }
+}

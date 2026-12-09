@@ -1,0 +1,45 @@
+{
+  "name": "typora-lite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
+    "tauri": "tauri",
+    "test:unit": "vitest run tests/unit",
+    "test:e2e": "pnpm run build && playwright test",
+    "test": "pnpm run test:unit && pnpm run test:e2e"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.8.0",
+    "@codemirror/lang-markdown": "6.5.3",
+    "@codemirror/language": "^6.11.0",
+    "@codemirror/language-data": "^6.5.1",
+    "@codemirror/state": "^6.5.2",
+    "@codemirror/view": "^6.36.3",
+    "@lezer/highlight": "^1.2.1",
+    "@milkdown/kit": "7.23.1",
+    "@tauri-apps/api": "^2.13.0",
+    "katex": "^0.19.1",
+    "mermaid": "^12.4.1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remark-math": "^6.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/katex": "^0.16.8",
+    "@types/node": "^22.13.0",
+    "@types/react": "18.3.18",
+    "@types/react-dom": "18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.7"
+  }
+}

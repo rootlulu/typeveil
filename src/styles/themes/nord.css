@@ -1,0 +1,60 @@
+html[data-theme='nord'] {
+  --paper-bg: #2e3440;
+  --chrome-bg: #242933;
+  --sidebar-bg: #282e39;
+  --sidebar-border: #3b4252;
+  --tab-divider: rgba(216, 222, 233, 0.08);
+  --input-bg: rgba(216, 222, 233, 0.065);
+  --hover-bg: rgba(216, 222, 233, 0.08);
+  --active-tint: rgba(136, 192, 208, 0.15);
+  --text-primary: #eceff4;
+  --text-secondary: #d8dee9;
+  --text-muted: #9aa5b8;
+  --accent-color: #88c0d0;
+  --caret-color: #88c0d0;
+  --selection-bg: rgba(136, 192, 208, 0.24);
+  --border-subtle: #434c5e;
+  --table-stripe-bg: #353c4a;
+  --code-bg: #262b35;
+  --inline-code-bg: rgba(136, 192, 208, 0.15);
+  --quote-border: #81a1c1;
+  --quote-text: #c2cad8;
+  --popover-bg: #323946;
+  --popover-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  --scrollbar-thumb: rgba(216, 222, 233, 0.18);
+  --scrollbar-thumb-hover: rgba(216, 222, 233, 0.34);
+  --font-ui: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Microsoft YaHei UI', sans-serif;
+  --font-body: 'Open Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Segoe UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
+  --code-font-size: 0.85em;
+  --code-token-heading: #88c0d0;
+  --code-token-keyword: #81a1c1;
+  --code-token-string: #a3be8c;
+  --code-token-number: #b48ead;
+  --code-token-func: #8fbcbb;
+  --code-token-type: #ebcb8b;
+  --code-token-comment: #8b96ab;
+}
+
+/* Signature Nord Frost heading tint (screen only so @media print uses dark ink) */
+@media screen {
+  html[data-theme='nord'] .typora-prosemirror h1,
+  html[data-theme='nord'] .typora-prosemirror h2 {
+    color: #e5e9f0;
+    border-bottom-color: #434c5e;
+  }
+
+  html[data-theme='nord'] .typora-prosemirror blockquote.typora-callout-tip {
+    border-left-color: #a3be8c;
+    background-color: rgba(163, 190, 140, 0.1);
+  }
+}
+
+html[data-theme='nord'] .theme-pill.active,
+html[data-theme='nord'] .license-primary-btn,
+html[data-theme='nord'] .typora-link-popover-btn {
+  color: #1f242e;
+  font-weight: 600;
+}

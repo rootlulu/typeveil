@@ -1,0 +1,40 @@
+html[data-theme='github'],
+:root {
+  --paper-bg: #ffffff;
+  --chrome-bg: #f3f4f6;
+  --sidebar-bg: #fafafa;
+  --sidebar-border: #eaecef;
+  --tab-divider: rgba(31, 35, 40, 0.08);
+  --input-bg: rgba(31, 35, 40, 0.04);
+  --hover-bg: rgba(31, 35, 40, 0.055);
+  --active-tint: rgba(9, 105, 218, 0.085);
+  --text-primary: #24292f;
+  --text-secondary: #57606a;
+  --text-muted: #656d76;
+  --accent-color: #0969da;
+  --caret-color: #24292f;
+  --selection-bg: rgba(9, 105, 218, 0.15);
+  --border-subtle: #e1e4e8;
+  --table-stripe-bg: #f8f9fa;
+  --code-bg: #f8f8f8;
+  --inline-code-bg: rgba(175, 184, 193, 0.22);
+  --quote-border: #dfe2e5;
+  --quote-text: #656d76;
+  --popover-bg: #ffffff;
+  --popover-shadow: 0 8px 24px rgba(31, 35, 40, 0.12), 0 1px 3px rgba(31, 35, 40, 0.06);
+  --scrollbar-thumb: rgba(31, 35, 40, 0.14);
+  --scrollbar-thumb-hover: rgba(31, 35, 40, 0.3);
+  --font-ui: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Microsoft YaHei UI', sans-serif;
+  --font-body: 'Open Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', 'Menlo', monospace;
+  --code-font-size: 0.85em;
+  --code-token-heading: #0550ae;
+  --code-token-keyword: #cf222e;
+  --code-token-string: #0a3069;
+  --code-token-number: #0550ae;
+  --code-token-func: #8250df;
+  --code-token-type: #953800;
+  --code-token-comment: #6e7781;
+}

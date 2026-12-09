@@ -1,0 +1,136 @@
+/* Standalone Exported HTML & Multi-page WebView Print Protection */
+html.exported-doc,
+body.exported-paper {
+  overflow-y: auto !important;
+  overflow-x: hidden;
+  height: auto !important;
+  min-height: 100%;
+}
+
+@media print {
+  /* Force light ink-friendly paper variables even if user prints while in Night/Nord mode */
+  html,
+  html[data-theme='night'],
+  html[data-theme='nord'],
+  html[data-theme='github'],
+  html[data-theme='newsprint'],
+  html[data-theme='vue'],
+  html[data-theme='lapis'] {
+    --paper-bg: #ffffff !important;
+    --sidebar-border: #ebedf0 !important;
+    --text-primary: #1f2328 !important;
+    --text-secondary: #59636e !important;
+    --text-muted: #8c959f !important;
+    --accent-color: #0969da !important;
+    --border-subtle: #d0d7de !important;
+    --quote-border: #d0d7de !important;
+    --quote-text: #59636e !important;
+    --code-bg: #f6f8fa !important;
+    --inline-code-bg: rgba(175, 184, 193, 0.2) !important;
+    --table-stripe-bg: #f6f8fa !important;
+  }
+
+  /* Release 100vh viewport lock so WKWebView / WebView2 prints ALL pages instead of clipping page 1 */
+  html,
+  body,
+  #root,
+  .app-shell,
+  .workspace-body,
+  .center-editor-pane,
+  .editor-scroll-viewport {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    display: block !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .titlebar,
+  .flat-menu-dropdown,
+  .open-tabs-bar,
+  .sidebar,
+  .folder-drawer,
+  .statusbar,
+  .find-replace-bar,
+  .typora-context-menu,
+  .modal-backdrop,
+  .typora-table-toolbar,
+  .typora-heading-picker,
+  .typora-image-editor-bar,
+  .typora-link-popover,
+  .typora-math-block-editor,
+  .typora-math-inline-input,
+  .typora-codeblock-toptools,
+  .typora-codeblock-footer,
+  .typora-codeblock:not(.typora-codeblock-mermaid) .typora-codeblock-cm,
+  .typora-codeblock-mermaid .typora-codeblock-cm,
+  .typora-codeblock-mermaid .typora-codeblock-print-only {
+    display: none !important;
+  }
+
+  /* When static print staging is active, hide live workspace and print rendered semantic staging */
+  .app-shell.has-print-staging .workspace-body {
+    display: none !important;
+  }
+
+  .app-shell.has-print-staging .print-staging {
+    display: block !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .paper-column {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Ensure Focus Mode never fades paragraphs or mid-transition frames on printed PDF pages */
+  .paper-column.focus-mode-enabled .typora-prosemirror > *,
+  .paper-column.focus-mode-enabled .typora-source-host .cm-line {
+    opacity: 1 !important;
+    transition: none !important;
+  }
+
+  .paper-column.typewriter-mode-enabled {
+    padding-bottom: 0 !important;
+  }
+
+  .typora-codeblock:not(.typora-codeblock-mermaid) .typora-codeblock-print-only {
+    display: block !important;
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .typora-mermaid-preview {
+    display: flex !important;
+  }
+
+  .typora-prosemirror .typora-active-heading::before,
+  .typora-prosemirror .typora-active-mark::before,
+  .typora-prosemirror .typora-active-mark::after {
+    content: none !important;
+    display: none !important;
+  }
+
+  tr,
+  blockquote,
+  img {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  h1,
+  h2,
+  h3 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+}

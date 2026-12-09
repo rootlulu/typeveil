@@ -1,0 +1,62 @@
+html[data-theme='vue'] {
+  --paper-bg: #ffffff;
+  --chrome-bg: #f1f5f3;
+  --sidebar-bg: #f7faf8;
+  --sidebar-border: #e3ece7;
+  --tab-divider: rgba(44, 62, 80, 0.08);
+  --input-bg: rgba(44, 62, 80, 0.045);
+  --hover-bg: rgba(66, 185, 131, 0.08);
+  --active-tint: rgba(66, 185, 131, 0.13);
+  --text-primary: #34495e;
+  --text-secondary: #51667a;
+  --text-muted: #607386;
+  --accent-color: #1c784f;
+  --caret-color: #42b983;
+  --selection-bg: rgba(66, 185, 131, 0.2);
+  --border-subtle: #dce6e1;
+  --table-stripe-bg: #f4faf7;
+  --code-bg: #f8f9fa;
+  --inline-code-bg: #f3f5f4;
+  --quote-border: #42b983;
+  --quote-text: #5a6f82;
+  --popover-bg: #ffffff;
+  --popover-shadow: 0 8px 24px rgba(44, 62, 80, 0.11), 0 1px 3px rgba(44, 62, 80, 0.06);
+  --scrollbar-thumb: rgba(44, 62, 80, 0.15);
+  --scrollbar-thumb-hover: rgba(44, 62, 80, 0.32);
+  --font-ui: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Microsoft YaHei UI', sans-serif;
+  --font-body: 'Source Sans 3', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Roboto Mono', 'Cascadia Code', 'Consolas', monospace;
+  --code-font-size: 0.85em;
+  --code-token-heading: #2f9e6b;
+  --code-token-keyword: #d63200;
+  --code-token-string: #2c8f62;
+  --code-token-number: #a85500;
+  --code-token-func: #2973b7;
+  --code-token-type: #7c3aed;
+  --code-token-comment: #768899;
+}
+
+/* Signature Typora Vue theme document accents */
+html[data-theme='vue'] .typora-prosemirror h1 {
+  border-bottom-color: rgba(66, 185, 131, 0.35);
+}
+
+html[data-theme='vue'] .typora-prosemirror h2 {
+  border-bottom-color: #e3ece7;
+}
+
+html[data-theme='vue'] .typora-prosemirror code {
+  color: #c84b00;
+}
+
+html[data-theme='vue'] .typora-prosemirror pre code {
+  color: inherit;
+}
+
+html[data-theme='vue'] .typora-prosemirror blockquote:not(.typora-callout) {
+  background-color: #f3fbf7;
+  padding: 0.55em 1em;
+  border-radius: 0 6px 6px 0;
+}

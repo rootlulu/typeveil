@@ -1,0 +1,1412 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+
+export interface DocumentPayload {
+  path: string;
+  dirPath: string;
+  workspaceRoot: string;
+  content: string;
+  eol: 'LF' | 'CRLF';
+  hasBom: boolean;
+  mtimeMs: number;
+  docToken: string;
+  byteLen: number;
+  lineCount: number;
+}
+
+export interface SaveResultPayload {
+  saved: boolean;
+  path: string | null;
+  dirPath: string | null;
+  workspaceRoot: string | null;
+  mtimeMs: number | null;
+  docToken: string | null;
+  savedRevision: number | null;
+}
+
+export interface ExternalCheckResult {
+  exists: boolean;
+  changed: boolean;
+  currentMtimeMs: number | null;
+}
+
+export interface DirEntryItem {
+  name: string;
+  path: string;
+  isDir: boolean;
+}
+
+export interface SaveDocumentArgs {
+  sessionId: number;
+  expectedDocToken: string | null;
+  saveAs: boolean;
+  fallbackPath: string | null;
+  suggestedName: string;
+  content: string;
+  eol: 'LF' | 'CRLF';
+  hasBom: boolean;
+  revision: number;
+}
+
+export interface UserPreferences {
+  recentFiles: string[];
+  theme: string;
+  sidebarOpen?: boolean;
+  sidebarWidth?: number;
+  autoSave?: boolean;
+  zoomPercent?: number;
+}
+
+export interface RenamedTabPayload {
+  oldDocToken: string;
+  newPath: string;
+  newDirPath: string;
+  newDocToken: string;
+}
+
+export interface RenameEntryResult {
+  newPath: string;
+  renamedTabs: RenamedTabPayload[];
+  recentFiles: string[] | null;
+  warning: string | null;
+}
+
+export interface DeleteEntryResult {
+  deletedActive: boolean;
+  deletedDocTokens: string[];
+  recentFiles: string[] | null;
+  error: string | null;
+}
+
+export interface CustomThemeItem {
+  id: string;
+  label: string;
+  fileName: string;
+}
+
+export interface NativeFileDropPayload {
+  batchId: number;
+  folders: string[];
+  documents: string[];
+  images: string[];
+}
+
+export interface LicenseStatusPayload {
+  status: 'activated' | 'trial' | 'expired';
+  allowed: boolean;
+  machineCode: string;
+  trialDaysLeft: number;
+  licenseId: string | null;
+  expireDate: string | null;
+  reason: string | null;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+}
+
+export function isWindowsPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Win/i.test(navigator.platform || navigator.userAgent);
+}
+
+function stripCssComments(input: string): string {
+  let out = '';
+  let i = 0;
+  let quote = '';
+  while (i < input.length) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < input.length) {
+        out += ch + input[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < input.length && !(input[i] === '*' && input[i + 1] === '/')) {
+        i++;
+      }
+      i = Math.min(input.length, i + 2);
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function hasUnquotedBackslash(input: string): boolean {
+  let quote = '';
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '\\') return true;
+  }
+  return false;
+}
+
+function isSafeInlineCssUrl(rawInner: string): boolean {
+  const trimmed = rawInner.trim();
+  const unquoted =
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+  if (!unquoted || unquoted.includes('\\')) return false;
+  if (unquoted.startsWith('#')) return true;
+  const lower = unquoted.toLowerCase();
+  return (
+    lower.startsWith('data:font/') ||
+    lower.startsWith('data:application/font') ||
+    lower.startsWith('data:application/x-font') ||
+    lower.startsWith('data:image/')
+  );
+}
+
+function filterCssImportsAndUrls(input: string): string {
+  let out = '';
+  let i = 0;
+  let quote = '';
+  const isIdentChar = (c: string | undefined) => Boolean(c && /[A-Za-z0-9_-]/.test(c));
+
+  while (i < input.length) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < input.length) {
+        out += ch + input[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (
+      ch === '@' &&
+      input.slice(i, i + 7).toLowerCase() === '@import' &&
+      !isIdentChar(input[i + 7])
+    ) {
+      i += 7;
+      let innerQ = '';
+      let braceDepth = 0;
+      while (i < input.length) {
+        const c = input[i];
+        if (innerQ) {
+          if (c === '\\') {
+            i += 2;
+            continue;
+          }
+          if (c === innerQ) innerQ = '';
+          i++;
+          continue;
+        }
+        if (c === "'" || c === '"') {
+          innerQ = c;
+          i++;
+          continue;
+        }
+        if (c === '{') {
+          braceDepth++;
+        } else if (c === '}') {
+          if (braceDepth <= 1) {
+            i++;
+            break;
+          }
+          braceDepth--;
+        } else if (c === ';' && braceDepth === 0) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    const lowerRest = input.slice(i, i + 18).toLowerCase();
+    const imgSetLen =
+      !isIdentChar(input[i - 1]) && lowerRest.startsWith('image-set') && !isIdentChar(input[i + 9])
+        ? 9
+        : !isIdentChar(input[i - 1]) &&
+            lowerRest.startsWith('-webkit-image-set') &&
+            !isIdentChar(input[i + 17])
+          ? 17
+          : 0;
+    if (imgSetLen > 0) {
+      let j = i + imgSetLen;
+      while (j < input.length && /\s/.test(input[j])) j++;
+      if (input[j] === '(') {
+        let k = j + 1;
+        let depth = 1;
+        let uq = '';
+        while (k < input.length && depth > 0) {
+          const c = input[k];
+          if (uq) {
+            if (c === '\\') {
+              k += 2;
+              continue;
+            }
+            if (c === uq) uq = '';
+            k++;
+            continue;
+          }
+          if (c === "'" || c === '"') uq = c;
+          else if (c === '(') depth++;
+          else if (c === ')') depth--;
+          k++;
+        }
+        out += 'none';
+        i = Math.min(input.length, k);
+        continue;
+      }
+    }
+
+    if (
+      (ch === 'u' || ch === 'U') &&
+      !isIdentChar(input[i - 1]) &&
+      input.slice(i, i + 3).toLowerCase() === 'url'
+    ) {
+      let j = i + 3;
+      while (j < input.length && /\s/.test(input[j])) j++;
+      if (input[j] === '(') {
+        const argStart = j + 1;
+        let k = argStart;
+        let uq = '';
+        while (k < input.length) {
+          const c = input[k];
+          if (uq) {
+            if (c === '\\') {
+              k += 2;
+              continue;
+            }
+            if (c === uq) uq = '';
+            k++;
+            continue;
+          }
+          if (c === "'" || c === '"') {
+            uq = c;
+            k++;
+            continue;
+          }
+          if (c === ')') break;
+          k++;
+        }
+        const rawInner = input.slice(argStart, k);
+        if (k < input.length && isSafeInlineCssUrl(rawInner)) {
+          out += input.slice(i, k + 1);
+        } else {
+          out += 'url("about:blank")';
+        }
+        i = Math.min(input.length, k + 1);
+        continue;
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Token-aware CSS validator & sanitizer enforced identically on custom themes and exports.
+ * Throws if unquoted CSS backslash escapes attempt to obfuscate `@import` / `url()`.
+ */
+export function sanitizeCustomCssStrict(raw: string): string {
+  const withoutComments = stripCssComments(raw);
+  if (hasUnquotedBackslash(withoutComments)) {
+    throw new Error('拒绝包含非引号转义序列的自定义 CSS 主题');
+  }
+  const filtered = filterCssImportsAndUrls(withoutComments);
+  return filtered.replace(/<\/style/gi, '/* style-close-blocked */');
+}
+
+export function sanitizeExportStylesheetText(raw: string): string {
+  const withoutComments = stripCssComments(raw);
+  const filtered = filterCssImportsAndUrls(withoutComments);
+  return filtered.replace(/<\/style/gi, '/* style-close-blocked */');
+}
+
+export function resolveMdAssetUrl(rawSrc: string, docToken: string | null): string {
+  if (!rawSrc) return '';
+  if (
+    rawSrc.startsWith('http://') ||
+    rawSrc.startsWith('https://') ||
+    rawSrc.startsWith('data:') ||
+    rawSrc.startsWith('blob:')
+  ) {
+    return rawSrc;
+  }
+  if (!isTauriRuntime()) {
+    return mockAssetMap.get(rawSrc) ?? rawSrc;
+  }
+  if (!docToken) return rawSrc;
+  const noQuery = rawSrc.split(/[?#]/, 1)[0];
+  const cleaned = noQuery.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!cleaned || cleaned.startsWith('/') || cleaned.split('/').includes('..')) {
+    return '';
+  }
+  const encodedPath = cleaned
+    .split('/')
+    .map((seg) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(seg));
+      } catch {
+        return encodeURIComponent(seg);
+      }
+    })
+    .join('/');
+  if (isWindowsPlatform()) {
+    return `http://mdasset.localhost/${docToken}/${encodedPath}`;
+  }
+  return `mdasset://localhost/${docToken}/${encodedPath}`;
+}
+
+const mockFiles = new Map<
+  string,
+  { content: string; eol: 'LF' | 'CRLF'; hasBom: boolean; mtimeMs: number }
+>([
+  [
+    '/workspace/Welcome.md',
+    {
+      content: `# Typora Lite\n\n安静、纯粹、低内存的跨平台 Markdown 写作空间。\n`,
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 1700000000000,
+    },
+  ],
+  [
+    '/workspace/Notes.md',
+    {
+      content: `# 读书笔记\n\n> 少即是多，克制方能长久。\n\n- [x] 完成三方会审收敛\n- [ ] 开始沉浸式写作\n`,
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 1700000005000,
+    },
+  ],
+]);
+const mockCustomThemes = new Map<string, string>();
+const mockAssetMap = new Map<string, string>();
+const mockExtraDirs = new Set<string>();
+export interface CloseCheckEventPayload {
+  handshakeId: number;
+  quitWholeApp: boolean;
+}
+
+let mockRecentFiles: string[] = ['/workspace/Notes.md'];
+let mockPersistedTheme = 'github';
+let mockUiPrefs = {
+  sidebarOpen: true,
+  sidebarWidth: 256,
+  autoSave: false,
+  zoomPercent: 100,
+};
+let mockBackendSessionId = 1;
+let mockActiveDocToken: string | null = null;
+const mockOpenDocs = new Map<string, string>();
+let mockAssetCounter = 1;
+let mockHandshakeCounter = 1;
+let lastMockClosePrecheck: {
+  handshakeId: number;
+  sessionId: number;
+  revision: number;
+  savedRevision: number;
+  isDirty: boolean;
+  quitWholeApp: boolean;
+} | null = null;
+
+function recordMockRecent(path: string): void {
+  mockRecentFiles = [path, ...mockRecentFiles.filter((p) => p !== path)].slice(0, 10);
+}
+
+declare global {
+  interface Window {
+    __TYPORA_LITE_TEST_HOOKS__?: {
+      putMockFile: (path: string, content: string, eol?: 'LF' | 'CRLF', hasBom?: boolean) => void;
+      deleteMockFile: (path: string) => void;
+      getMockFile: (
+        path: string,
+      ) => { content: string; eol: 'LF' | 'CRLF'; hasBom: boolean; mtimeMs: number } | undefined;
+      putMockCustomTheme: (fileName: string, cssContent: string) => void;
+      emitMenuAction: (actionId: string) => void;
+      simulateNativeCloseRequest: (
+        quitWholeApp?: boolean,
+      ) => Promise<{ isDirty: boolean; revision: number } | null>;
+      simulateNativeFileDrop: (payload: Omit<NativeFileDropPayload, 'batchId'>) => void;
+    };
+  }
+}
+
+const mockMenuListeners = new Set<(actionId: string) => void>();
+const mockCloseCheckListeners = new Set<(payload: CloseCheckEventPayload) => void>();
+const mockShowCloseConfirmListeners = new Set<(quitWholeApp: boolean) => void>();
+const mockNativeDropListeners = new Set<(payload: NativeFileDropPayload) => void>();
+let mockWindowClosePending = false;
+let mockForceClosedCount = 0;
+const mockDroppedBatches = new Map<
+  number,
+  { folders: Set<string>; documents: Set<string>; images: Set<string> }
+>();
+let mockDropBatchSeq = 1;
+
+if (typeof window !== 'undefined' && !isTauriRuntime()) {
+  window.__TYPORA_LITE_TEST_HOOKS__ = {
+    putMockFile(path, content, eol = 'LF', hasBom = false) {
+      mockFiles.set(path, { content, eol, hasBom, mtimeMs: Date.now() });
+    },
+    deleteMockFile(path) {
+      mockFiles.delete(path);
+    },
+    getMockFile(path) {
+      return mockFiles.get(path);
+    },
+    putMockCustomTheme(fileName, cssContent) {
+      mockCustomThemes.set(fileName, cssContent);
+    },
+    emitMenuAction(actionId) {
+      for (const fn of mockMenuListeners) fn(actionId);
+    },
+    async simulateNativeCloseRequest(quitWholeApp = false) {
+      lastMockClosePrecheck = null;
+      const handshakeId = mockHandshakeCounter++;
+      for (const fn of mockCloseCheckListeners) fn({ handshakeId, quitWholeApp });
+      for (let i = 0; i < 25 && !lastMockClosePrecheck; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const captured = lastMockClosePrecheck as {
+        handshakeId: number;
+        isDirty: boolean;
+        revision: number;
+      } | null;
+      return captured && captured.handshakeId === handshakeId
+        ? { isDirty: captured.isDirty, revision: captured.revision }
+        : null;
+    },
+    simulateNativeFileDrop(payload) {
+      const batchId = mockDropBatchSeq++;
+      mockDroppedBatches.set(batchId, {
+        folders: new Set(payload.folders),
+        documents: new Set(payload.documents),
+        images: new Set(payload.images),
+      });
+      const fullPayload: NativeFileDropPayload = { batchId, ...payload };
+      for (const fn of mockNativeDropListeners) fn(fullPayload);
+    },
+  };
+}
+
+export const desktopApi = {
+  async resetDocumentScope(nextSessionId: number): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('reset_document_scope', { nextSessionId });
+      return;
+    }
+    mockBackendSessionId = nextSessionId;
+    mockActiveDocToken = null;
+  },
+
+  async activateOpenTab(nextSessionId: number, docToken: string | null): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('activate_open_tab', { nextSessionId, docToken });
+      return;
+    }
+    if (nextSessionId <= mockBackendSessionId) {
+      throw new Error('过期的标签页切换请求已忽略');
+    }
+    if (docToken !== null && !mockOpenDocs.has(docToken)) {
+      throw new Error('目标标签页文档授权不存在或已失效');
+    }
+    mockActiveDocToken = docToken;
+    mockBackendSessionId = nextSessionId;
+  },
+
+  async releaseClosedTab(docToken: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('release_closed_tab', { docToken });
+      return;
+    }
+    mockOpenDocs.delete(docToken);
+    if (mockActiveDocToken === docToken) {
+      mockActiveDocToken = null;
+    }
+  },
+
+  async openLaunchArgDocument(nextSessionId: number): Promise<DocumentPayload | null> {
+    if (isTauriRuntime()) {
+      return invoke<DocumentPayload | null>('open_launch_arg_document', { nextSessionId });
+    }
+    return null;
+  },
+
+  async createDocumentInWorkspace(
+    parentDir: string,
+    fileName: string,
+    nextSessionId: number,
+  ): Promise<DocumentPayload> {
+    if (isTauriRuntime()) {
+      return invoke<DocumentPayload>('create_document_in_workspace', {
+        parentDir,
+        fileName,
+        nextSessionId,
+      });
+    }
+    const clean = fileName.trim();
+    const finalName = clean.toLowerCase().endsWith('.md') ? clean : `${clean}.md`;
+    const fullPath = `${parentDir.replace(/\/+$/, '')}/${finalName}`;
+    if (mockFiles.has(fullPath)) throw new Error('同名文件已存在');
+    const stem = finalName.replace(/\.md$/i, '');
+    const content = `# ${stem}\n\n`;
+    const mtimeMs = Date.now();
+    const docToken = `mock-token-${mockAssetCounter++}-${encodeURIComponent(fullPath)}`;
+    mockFiles.set(fullPath, { content, eol: 'LF', hasBom: false, mtimeMs });
+    mockBackendSessionId = nextSessionId;
+    mockOpenDocs.set(docToken, fullPath);
+    mockActiveDocToken = docToken;
+    recordMockRecent(fullPath);
+    return {
+      path: fullPath,
+      dirPath: parentDir,
+      workspaceRoot: '/workspace',
+      content,
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs,
+      docToken,
+      byteLen: new TextEncoder().encode(content).length,
+      lineCount: 3,
+    };
+  },
+
+  async createFolderInWorkspace(parentDir: string, folderName: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('create_folder_in_workspace', { parentDir, folderName });
+    }
+    const target = `${parentDir.replace(/\/+$/, '')}/${folderName.trim()}`;
+    mockExtraDirs.add(target);
+    return target;
+  },
+
+  async renameWorkspaceEntry(
+    targetPath: string,
+    newName: string,
+    expectedSessionId: number,
+  ): Promise<RenameEntryResult> {
+    if (isTauriRuntime()) {
+      return invoke<RenameEntryResult>('rename_workspace_entry', {
+        targetPath,
+        newName,
+        expectedSessionId,
+      });
+    }
+    if (expectedSessionId !== mockBackendSessionId) {
+      throw new Error('当前文档会话已变更，请重试重命名');
+    }
+    const clean = newName.trim();
+    const lastSlash = targetPath.lastIndexOf('/');
+    const parent = lastSlash > 0 ? targetPath.slice(0, lastSlash) : '/workspace';
+    const isFile = mockFiles.has(targetPath);
+    const finalName = !clean.includes('.') && isFile && targetPath.endsWith('.md') ? `${clean}.md` : clean;
+    const dest = `${parent}/${finalName}`;
+    if (dest !== targetPath && (mockFiles.has(dest) || mockExtraDirs.has(dest))) {
+      throw new Error('目标名称已存在');
+    }
+    if (isFile) {
+      const existing = mockFiles.get(targetPath)!;
+      mockFiles.delete(targetPath);
+      mockFiles.set(dest, { ...existing, mtimeMs: Date.now() });
+    } else {
+      for (const [k, v] of Array.from(mockFiles.entries())) {
+        if (k.startsWith(`${targetPath}/`)) {
+          mockFiles.delete(k);
+          mockFiles.set(`${dest}${k.slice(targetPath.length)}`, v);
+        }
+      }
+      for (const d of Array.from(mockExtraDirs)) {
+        if (d === targetPath || d.startsWith(`${targetPath}/`)) {
+          mockExtraDirs.delete(d);
+          mockExtraDirs.add(`${dest}${d.slice(targetPath.length)}`);
+        }
+      }
+    }
+    mockRecentFiles = mockRecentFiles.map((p) => {
+      if (p === targetPath) return dest;
+      if (p.startsWith(`${targetPath}/`)) return `${dest}${p.slice(targetPath.length)}`;
+      return p;
+    });
+    const renamedTabs: RenamedTabPayload[] = [];
+    for (const [oldTok, openPath] of Array.from(mockOpenDocs.entries())) {
+      let nextPath: string | null = null;
+      if (openPath === targetPath) {
+        nextPath = dest;
+      } else if (openPath.startsWith(`${targetPath}/`)) {
+        nextPath = `${dest}${openPath.slice(targetPath.length)}`;
+      }
+      if (nextPath) {
+        const nextSlash = nextPath.lastIndexOf('/');
+        const nextDir = nextSlash > 0 ? nextPath.slice(0, nextSlash) : '/workspace';
+        const newTok = `mock-token-${mockAssetCounter++}-${encodeURIComponent(nextPath)}`;
+        mockOpenDocs.delete(oldTok);
+        mockOpenDocs.set(newTok, nextPath);
+        if (mockActiveDocToken === oldTok) {
+          mockActiveDocToken = newTok;
+          recordMockRecent(nextPath);
+        }
+        renamedTabs.push({
+          oldDocToken: oldTok,
+          newPath: nextPath,
+          newDirPath: nextDir,
+          newDocToken: newTok,
+        });
+      }
+    }
+    return {
+      newPath: dest,
+      renamedTabs,
+      recentFiles: [...mockRecentFiles],
+      warning: null,
+    };
+  },
+
+  async deleteWorkspaceEntry(
+    targetPath: string,
+    expectedSessionId: number,
+    nextSessionIdIfActive: number,
+  ): Promise<DeleteEntryResult> {
+    if (isTauriRuntime()) {
+      return invoke<DeleteEntryResult>('delete_workspace_entry', {
+        targetPath,
+        expectedSessionId,
+        nextSessionIdIfActive,
+      });
+    }
+    if (expectedSessionId !== mockBackendSessionId || nextSessionIdIfActive <= mockBackendSessionId) {
+      throw new Error('当前文档会话已变更，请重试删除');
+    }
+    const deletedDocTokens: string[] = [];
+    let deletedActive = false;
+    for (const [tok, openPath] of Array.from(mockOpenDocs.entries())) {
+      if (openPath === targetPath || openPath.startsWith(`${targetPath}/`)) {
+        deletedDocTokens.push(tok);
+        mockOpenDocs.delete(tok);
+        if (mockActiveDocToken === tok) {
+          mockActiveDocToken = null;
+          deletedActive = true;
+        }
+      }
+    }
+    for (const k of Array.from(mockFiles.keys())) {
+      if (k === targetPath || k.startsWith(`${targetPath}/`)) {
+        mockFiles.delete(k);
+        mockRecentFiles = mockRecentFiles.filter((p) => p !== k);
+      }
+    }
+    for (const d of Array.from(mockExtraDirs)) {
+      if (d === targetPath || d.startsWith(`${targetPath}/`)) {
+        mockExtraDirs.delete(d);
+      }
+    }
+    if (deletedActive) {
+      mockBackendSessionId = nextSessionIdIfActive;
+    }
+    return {
+      deletedActive,
+      deletedDocTokens,
+      recentFiles: [...mockRecentFiles],
+      error: null,
+    };
+  },
+
+  async pickAndCopyLocalImage(expectedDocToken: string): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>('pick_and_copy_local_image', { expectedDocToken });
+    }
+    if (!expectedDocToken) return null;
+    const relPath = `./assets/img-mock-${mockAssetCounter++}.png`;
+    mockAssetMap.set(
+      relPath,
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    );
+    return relPath;
+  },
+
+  async pickAndOpenFolder(expectedSessionId: number): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>('pick_and_open_folder', { expectedSessionId });
+    }
+    if (expectedSessionId !== mockBackendSessionId) return null;
+    return '/workspace';
+  },
+
+  async pickAndReadDocument(nextSessionId: number): Promise<DocumentPayload | null> {
+    if (isTauriRuntime()) {
+      return invoke<DocumentPayload | null>('pick_and_read_document', { nextSessionId });
+    }
+    const first = mockFiles.get('/workspace/Notes.md');
+    if (!first) return null;
+    const docToken = `mock-token-notes-${mockAssetCounter++}`;
+    mockBackendSessionId = nextSessionId;
+    mockOpenDocs.set(docToken, '/workspace/Notes.md');
+    mockActiveDocToken = docToken;
+    recordMockRecent('/workspace/Notes.md');
+    return {
+      path: '/workspace/Notes.md',
+      dirPath: '/workspace',
+      workspaceRoot: '/workspace',
+      content: first.content,
+      eol: first.eol,
+      hasBom: first.hasBom,
+      mtimeMs: first.mtimeMs,
+      docToken,
+      byteLen: new TextEncoder().encode(first.content).length,
+      lineCount: first.content.split('\n').length,
+    };
+  },
+
+  async readDocumentByPath(path: string, nextSessionId: number): Promise<DocumentPayload> {
+    if (isTauriRuntime()) {
+      return invoke<DocumentPayload>('read_document_by_path', { path, nextSessionId });
+    }
+    const rec = mockFiles.get(path);
+    if (!rec) throw new Error('文件不存在');
+    const docToken = `mock-token-${mockAssetCounter++}-${encodeURIComponent(path)}`;
+    mockBackendSessionId = nextSessionId;
+    mockOpenDocs.set(docToken, path);
+    mockActiveDocToken = docToken;
+    recordMockRecent(path);
+    const lastSlash = path.lastIndexOf('/');
+    const dir = lastSlash > 0 ? path.slice(0, lastSlash) : '/';
+    return {
+      path,
+      dirPath: dir,
+      workspaceRoot: '/workspace',
+      content: rec.content,
+      eol: rec.eol,
+      hasBom: rec.hasBom,
+      mtimeMs: rec.mtimeMs,
+      docToken,
+      byteLen: new TextEncoder().encode(rec.content).length,
+      lineCount: rec.content.split('\n').length,
+    };
+  },
+
+  async openRecentDocument(path: string, nextSessionId: number): Promise<DocumentPayload> {
+    if (isTauriRuntime()) {
+      return invoke<DocumentPayload>('open_recent_document', { path, nextSessionId });
+    }
+    if (!mockRecentFiles.includes(path)) {
+      throw new Error('路径目标已变更或不在最近文件白名单中，请通过打开对话框重新授权');
+    }
+    const rec = mockFiles.get(path);
+    if (!rec) {
+      mockRecentFiles = mockRecentFiles.filter((p) => p !== path);
+      throw new Error('该文件已被移动或删除，已从最近打开列表中移除');
+    }
+    const docToken = `mock-token-${mockAssetCounter++}-${encodeURIComponent(path)}`;
+    mockBackendSessionId = nextSessionId;
+    mockOpenDocs.set(docToken, path);
+    mockActiveDocToken = docToken;
+    recordMockRecent(path);
+    const lastSlash = path.lastIndexOf('/');
+    const dir = lastSlash > 0 ? path.slice(0, lastSlash) : '/';
+    return {
+      path,
+      dirPath: dir,
+      workspaceRoot: dir,
+      content: rec.content,
+      eol: rec.eol,
+      hasBom: rec.hasBom,
+      mtimeMs: rec.mtimeMs,
+      docToken,
+      byteLen: new TextEncoder().encode(rec.content).length,
+      lineCount: rec.content.split('\n').length,
+    };
+  },
+
+  async peekCurrentDocument(
+    expectedDocToken: string,
+    fallbackPath: string,
+  ): Promise<DocumentPayload> {
+    if (isTauriRuntime()) {
+      return invoke<DocumentPayload>('peek_current_document', { expectedDocToken });
+    }
+    const rec = mockFiles.get(fallbackPath);
+    if (!rec) throw new Error('文件不存在');
+    const lastSlash = fallbackPath.lastIndexOf('/');
+    const dir = lastSlash > 0 ? fallbackPath.slice(0, lastSlash) : '/';
+    return {
+      path: fallbackPath,
+      dirPath: dir,
+      workspaceRoot: dir,
+      content: rec.content,
+      eol: rec.eol,
+      hasBom: rec.hasBom,
+      mtimeMs: rec.mtimeMs,
+      docToken: expectedDocToken,
+      byteLen: new TextEncoder().encode(rec.content).length,
+      lineCount: rec.content.split('\n').length,
+    };
+  },
+
+  async checkExternalChange(
+    expectedDocToken: string,
+    expectedMtimeMs: number,
+    fallbackPath: string | null,
+  ): Promise<ExternalCheckResult> {
+    if (isTauriRuntime()) {
+      return invoke<ExternalCheckResult>('check_external_change', {
+        expectedDocToken,
+        expectedMtimeMs,
+      });
+    }
+    if (!fallbackPath) return { exists: false, changed: false, currentMtimeMs: null };
+    const rec = mockFiles.get(fallbackPath);
+    if (!rec) return { exists: false, changed: true, currentMtimeMs: null };
+    return { exists: true, changed: rec.mtimeMs !== expectedMtimeMs, currentMtimeMs: rec.mtimeMs };
+  },
+
+  async saveDocumentAtomic(args: SaveDocumentArgs): Promise<SaveResultPayload> {
+    if (isTauriRuntime()) {
+      return invoke<SaveResultPayload>('save_document_atomic', {
+        args: {
+          sessionId: args.sessionId,
+          expectedDocToken: args.expectedDocToken,
+          saveAs: args.saveAs,
+          suggestedName: args.suggestedName,
+          content: args.content,
+          eol: args.eol,
+          hasBom: args.hasBom,
+          revision: args.revision,
+        },
+      });
+    }
+    // Mirror Rust multi-tab save verification: existing token must exist in mockOpenDocs; new Untitled save checks sessionId.
+    if (args.expectedDocToken) {
+      if (!mockOpenDocs.has(args.expectedDocToken)) {
+        return {
+          saved: false,
+          path: null,
+          dirPath: null,
+          workspaceRoot: null,
+          mtimeMs: null,
+          docToken: null,
+          savedRevision: null,
+        };
+      }
+    } else if (args.sessionId !== mockBackendSessionId) {
+      return {
+        saved: false,
+        path: null,
+        dirPath: null,
+        workspaceRoot: null,
+        mtimeMs: null,
+        docToken: null,
+        savedRevision: null,
+      };
+    }
+    const isInPlace = Boolean(!args.saveAs && args.fallbackPath && args.expectedDocToken);
+    const targetPath =
+      (!args.saveAs && args.fallbackPath) || `/workspace/${args.suggestedName || 'Untitled.md'}`;
+    if (!isInPlace) {
+      for (const [tok, openPath] of mockOpenDocs.entries()) {
+        if (tok !== args.expectedDocToken && openPath === targetPath) {
+          throw new Error('目标文件已在另一标签页中打开，请先关闭或切换到该标签页再保存');
+        }
+      }
+    }
+    const mtimeMs = Date.now();
+    mockFiles.set(targetPath, {
+      content: args.content,
+      eol: args.eol,
+      hasBom: args.hasBom,
+      mtimeMs,
+    });
+    const wasActive = args.expectedDocToken
+      ? mockActiveDocToken === args.expectedDocToken
+      : args.sessionId === mockBackendSessionId;
+    const finalTok =
+      !args.saveAs && args.expectedDocToken
+        ? args.expectedDocToken
+        : `mock-token-${mockAssetCounter++}-${encodeURIComponent(targetPath)}`;
+    if (args.saveAs && args.expectedDocToken && args.expectedDocToken !== finalTok) {
+      mockOpenDocs.delete(args.expectedDocToken);
+    }
+    mockOpenDocs.set(finalTok, targetPath);
+    if (wasActive) {
+      mockActiveDocToken = finalTok;
+    }
+    recordMockRecent(targetPath);
+    const lastSlash = targetPath.lastIndexOf('/');
+    const dir = lastSlash > 0 ? targetPath.slice(0, lastSlash) : '/workspace';
+    return {
+      saved: true,
+      path: targetPath,
+      dirPath: dir,
+      workspaceRoot: dir,
+      mtimeMs,
+      docToken: finalTok,
+      savedRevision: args.revision,
+    };
+  },
+
+  async savePastedImage(
+    expectedDocToken: string,
+    fileExt: string,
+    bytesBase64: string,
+  ): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('save_pasted_image', { expectedDocToken, fileExt, bytesBase64 });
+    }
+    const cleanExt = fileExt.replace(/^\./, '') || 'png';
+    const relPath = `./assets/img-mock-${mockAssetCounter++}.${cleanExt}`;
+    mockAssetMap.set(relPath, `data:image/${cleanExt};base64,${bytesBase64}`);
+    return relPath;
+  },
+
+  async listWorkspaceDir(dirPath: string): Promise<DirEntryItem[]> {
+    if (isTauriRuntime()) {
+      return invoke<DirEntryItem[]>('list_workspace_dir', { dirPath });
+    }
+    const seenDirs = new Set<string>();
+    const entries: DirEntryItem[] = [];
+    for (const d of mockExtraDirs) {
+      if (d.startsWith(`${dirPath}/`)) {
+        const rest = d.slice(dirPath.length + 1);
+        if (!rest.includes('/') && !seenDirs.has(d)) {
+          seenDirs.add(d);
+          entries.push({ name: rest, path: d, isDir: true });
+        }
+      }
+    }
+    for (const p of mockFiles.keys()) {
+      if (p.startsWith(`${dirPath}/`)) {
+        const rest = p.slice(dirPath.length + 1);
+        const slashIdx = rest.indexOf('/');
+        if (slashIdx === -1) {
+          entries.push({ name: rest, path: p, isDir: false });
+        } else {
+          const subName = rest.slice(0, slashIdx);
+          const subPath = `${dirPath}/${subName}`;
+          if (!seenDirs.has(subPath)) {
+            seenDirs.add(subPath);
+            entries.push({ name: subName, path: subPath, isDir: true });
+          }
+        }
+      }
+    }
+    return entries.sort((a, b) =>
+      a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1,
+    );
+  },
+
+  async resolveExportImagesBase64(
+    relPaths: string[],
+    expectedDocToken: string | null = null,
+  ): Promise<Record<string, string>> {
+    if (relPaths.length === 0) return {};
+    if (isTauriRuntime()) {
+      return invoke<Record<string, string>>('resolve_export_images_base64', {
+        expectedDocToken,
+        relPaths,
+      });
+    }
+    const out: Record<string, string> = {};
+    for (const rel of relPaths) {
+      const uri = mockAssetMap.get(rel);
+      if (uri) out[rel] = uri;
+    }
+    return out;
+  },
+
+  async exportStandaloneHtml(params: {
+    suggestedName: string;
+    htmlBody: string;
+    themeCss: string;
+    builtinTheme: string;
+    title: string;
+  }): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>('export_standalone_html', params);
+    }
+    const safeTheme = ['newsprint', 'vue', 'lapis', 'night', 'nord'].includes(params.builtinTheme)
+      ? params.builtinTheme
+      : 'github';
+    const safeCss = sanitizeExportStylesheetText(params.themeCss);
+    const outPath = `/workspace/${params.suggestedName.replace(/\.md$/i, '') || 'Document'}.html`;
+    mockFiles.set(outPath, {
+      content: `<!doctype html><html lang="zh-CN" class="exported-doc" data-theme="${safeTheme}"><head><style>${safeCss}</style></head><body class="exported-paper"><main class="paper-column"><div class="typora-prosemirror">${params.htmlBody}</div></main></body></html>`,
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: Date.now(),
+    });
+    return outPath;
+  },
+
+  async loadUserPreferences(): Promise<UserPreferences> {
+    if (isTauriRuntime()) {
+      return invoke<UserPreferences>('load_user_preferences');
+    }
+    const savedTheme =
+      (typeof localStorage !== 'undefined' && localStorage.getItem('typora-lite:theme')) ||
+      mockPersistedTheme;
+    return {
+      recentFiles: [...mockRecentFiles],
+      theme: savedTheme,
+      ...mockUiPrefs,
+    };
+  },
+
+  async persistUiPreferences(params: {
+    sidebarOpen: boolean;
+    sidebarWidth: number;
+    autoSave: boolean;
+    zoomPercent: number;
+  }): Promise<void> {
+    mockUiPrefs = { ...params };
+    if (isTauriRuntime()) {
+      await invoke('persist_ui_preferences', params);
+    }
+  },
+
+  async persistThemePreference(theme: string): Promise<void> {
+    mockPersistedTheme = theme;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('typora-lite:theme', theme);
+      } catch {
+        // Ignore storage write errors.
+      }
+    }
+    if (isTauriRuntime()) {
+      await invoke('persist_theme_preference', { theme });
+    }
+  },
+
+  async clearRecentFiles(): Promise<string[]> {
+    if (isTauriRuntime()) {
+      return invoke<string[]>('clear_recent_files');
+    }
+    mockRecentFiles = [];
+    return [];
+  },
+
+  async listCustomThemes(): Promise<CustomThemeItem[]> {
+    if (isTauriRuntime()) {
+      return invoke<CustomThemeItem[]>('list_custom_themes');
+    }
+    return Array.from(mockCustomThemes.keys()).map((fileName) => ({
+      id: `custom:${fileName}`,
+      label: fileName.replace(/\.css$/i, ''),
+      fileName,
+    }));
+  },
+
+  async readCustomThemeCss(fileName: string): Promise<string> {
+    const raw = isTauriRuntime()
+      ? await invoke<string>('read_custom_theme_css', { fileName })
+      : mockCustomThemes.get(fileName);
+    if (raw === undefined) throw new Error('自定义主题文件不存在');
+    // Enforce token-level CSS validation on client as well before installing into DOM.
+    return sanitizeCustomCssStrict(raw);
+  },
+
+  async getThemesFolderPath(): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('get_themes_folder_path');
+    }
+    return '~/.config/app.typoralite.desktop/themes';
+  },
+
+  async popupAppMenu(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('popup_app_menu');
+    }
+  },
+
+  async syncDirtyState(params: {
+    sessionId: number;
+    revision: number;
+    savedRevision: number;
+    isDirty: boolean;
+    title: string;
+  }): Promise<void> {
+    if (typeof document !== 'undefined') {
+      document.title = params.title;
+    }
+    if (isTauriRuntime()) {
+      await invoke('sync_dirty_state', params);
+    }
+  },
+
+  async finishClosePrecheck(params: {
+    handshakeId: number;
+    sessionId: number;
+    revision: number;
+    savedRevision: number;
+    isDirty: boolean;
+    quitWholeApp: boolean;
+  }): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('finish_close_precheck', params);
+    } else {
+      lastMockClosePrecheck = params;
+      if (mockWindowClosePending) {
+        mockWindowClosePending = false;
+        if (params.isDirty) {
+          for (const fn of mockShowCloseConfirmListeners) fn(params.quitWholeApp);
+        } else {
+          mockForceClosedCount += 1;
+          (window as unknown as { __TYPORA_MOCK_FORCE_CLOSED__?: number }).__TYPORA_MOCK_FORCE_CLOSED__ =
+            mockForceClosedCount;
+        }
+      }
+    }
+  },
+
+  async cancelClosePrompt(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('cancel_close_prompt');
+    } else {
+      mockWindowClosePending = false;
+    }
+  },
+
+  async confirmForceClose(quitWholeApp: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('confirm_force_close', { quitWholeApp });
+    } else {
+      mockWindowClosePending = false;
+      mockForceClosedCount += 1;
+      (window as unknown as { __TYPORA_MOCK_FORCE_CLOSED__?: number }).__TYPORA_MOCK_FORCE_CLOSED__ =
+        mockForceClosedCount;
+    }
+  },
+
+  async onMenuAction(handler: (actionId: string) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<string>('app://menu-action', (ev) => handler(ev.payload));
+    }
+    mockMenuListeners.add(handler);
+    return () => {
+      mockMenuListeners.delete(handler);
+    };
+  },
+
+  async onCloseCheckRequest(
+    handler: (payload: CloseCheckEventPayload) => void,
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<CloseCheckEventPayload>('app://request-close-check', (ev) =>
+        handler(ev.payload),
+      );
+    }
+    mockCloseCheckListeners.add(handler);
+    return () => {
+      mockCloseCheckListeners.delete(handler);
+    };
+  },
+
+  async onShowCloseConfirm(handler: (quitWholeApp: boolean) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<boolean>('app://show-close-confirm', (ev) => handler(ev.payload));
+    }
+    mockShowCloseConfirmListeners.add(handler);
+    return () => {
+      mockShowCloseConfirmListeners.delete(handler);
+    };
+  },
+
+  async onSaveAndCloseRequest(handler: (quitWholeApp: boolean) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<boolean>('app://save-and-close', (ev) => handler(ev.payload));
+    }
+    return () => {};
+  },
+
+  async onNativeFileDrop(handler: (payload: NativeFileDropPayload) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<NativeFileDropPayload>('app://native-file-drop', (ev) => handler(ev.payload));
+    }
+    mockNativeDropListeners.add(handler);
+    return () => {
+      mockNativeDropListeners.delete(handler);
+    };
+  },
+
+  async onDragHover(handler: (hovering: boolean) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<boolean>('app://drag-hover', (ev) => handler(ev.payload));
+    }
+    return () => {};
+  },
+
+  async openDroppedDocument(
+    batchId: number,
+    path: string,
+    nextSessionId: number,
+  ): Promise<DocumentPayload> {
+    if (isTauriRuntime()) {
+      return invoke<DocumentPayload>('open_dropped_document', { batchId, path, nextSessionId });
+    }
+    const batch = mockDroppedBatches.get(batchId);
+    if (!batch || !batch.documents.delete(path)) {
+      throw new Error('拒绝读取未经系统拖放授权的文件路径');
+    }
+    return this.readDocumentByPath(path, nextSessionId);
+  },
+
+  async openDroppedFolder(
+    batchId: number,
+    path: string,
+    expectedSessionId: number,
+  ): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>('open_dropped_folder', { batchId, path, expectedSessionId });
+    }
+    if (expectedSessionId !== mockBackendSessionId) return null;
+    const batch = mockDroppedBatches.get(batchId);
+    if (!batch || !batch.folders.delete(path)) {
+      throw new Error('拒绝打开未经系统拖放授权的文件夹');
+    }
+    return path;
+  },
+
+  async copyDroppedImage(
+    batchId: number,
+    expectedDocToken: string,
+    imagePath: string,
+  ): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('copy_dropped_image', { batchId, expectedDocToken, imagePath });
+    }
+    const batch = mockDroppedBatches.get(batchId);
+    if (!batch || !batch.images.delete(imagePath)) {
+      throw new Error('拒绝读取未经系统拖放授权的图片路径');
+    }
+    const relPath = `./assets/img-drop-${mockAssetCounter++}.png`;
+    mockAssetMap.set(
+      relPath,
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    );
+    return relPath;
+  },
+
+  async releaseDroppedBatch(batchId: number): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('release_dropped_batch', { batchId });
+      return;
+    }
+    mockDroppedBatches.delete(batchId);
+  },
+
+  async revealInFileManager(targetPath: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('reveal_in_file_manager', { targetPath });
+    }
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    const trimmed = url.trim();
+    if (!/^https?:\/\/[^\s<>]+$/i.test(trimmed)) return;
+    if (isTauriRuntime()) {
+      await invoke('open_external_url', { url: trimmed });
+      return;
+    }
+    window.open(trimmed, '_blank', 'noopener,noreferrer');
+  },
+
+  async getLicenseStatus(): Promise<LicenseStatusPayload> {
+    if (isTauriRuntime()) {
+      return invoke<LicenseStatusPayload>('get_license_status');
+    }
+    const w = window as unknown as { __TYPORA_MOCK_LICENSE__?: LicenseStatusPayload };
+    if (w.__TYPORA_MOCK_LICENSE__) {
+      return { ...w.__TYPORA_MOCK_LICENSE__ };
+    }
+    return {
+      status: 'trial',
+      allowed: true,
+      machineCode: 'DEMO-8A4F-2C1E-9B07',
+      trialDaysLeft: 7,
+      licenseId: null,
+      expireDate: null,
+      reason: null,
+    };
+  },
+
+  async activateLicense(code: string): Promise<LicenseStatusPayload> {
+    if (isTauriRuntime()) {
+      return invoke<LicenseStatusPayload>('activate_license', { code });
+    }
+    const cleaned = code.replace(/\s+/g, '');
+    if (cleaned === 'TL1-MOCK-VALID-ACTIVATE') {
+      const activated: LicenseStatusPayload = {
+        status: 'activated',
+        allowed: true,
+        machineCode: 'DEMO-8A4F-2C1E-9B07',
+        trialDaysLeft: 0,
+        licenseId: 'DEMO0001',
+        expireDate: '永久授权',
+        reason: null,
+      };
+      (window as unknown as { __TYPORA_MOCK_LICENSE__?: LicenseStatusPayload }).__TYPORA_MOCK_LICENSE__ =
+        activated;
+      return activated;
+    }
+    throw new Error('激活码无效，或与当前电脑的机器码不匹配');
+  },
+
+  async windowMinimize(): Promise<void> {
+    if (isTauriRuntime()) await getCurrentWindow().minimize();
+  },
+
+  async windowToggleMaximize(): Promise<void> {
+    if (isTauriRuntime()) await getCurrentWindow().toggleMaximize();
+  },
+
+  async windowClose(): Promise<void> {
+    if (isTauriRuntime()) {
+      await getCurrentWindow().close();
+      return;
+    }
+    mockWindowClosePending = true;
+    const handshakeId = mockHandshakeCounter++;
+    for (const fn of mockCloseCheckListeners) fn({ handshakeId, quitWholeApp: false });
+  },
+};

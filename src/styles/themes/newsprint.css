@@ -1,0 +1,38 @@
+html[data-theme='newsprint'] {
+  --paper-bg: #f3f2ee;
+  --chrome-bg: #e7e4dc;
+  --sidebar-bg: #eeece6;
+  --sidebar-border: #dcd8ce;
+  --tab-divider: rgba(31, 9, 9, 0.09);
+  --input-bg: rgba(31, 9, 9, 0.045);
+  --hover-bg: rgba(31, 9, 9, 0.06);
+  --active-tint: rgba(107, 45, 31, 0.095);
+  --text-primary: #1f0909;
+  --text-secondary: #544d46;
+  --text-muted: #6c645b;
+  --accent-color: #7c3523;
+  --caret-color: #1f0909;
+  --selection-bg: rgba(107, 45, 31, 0.16);
+  --border-subtle: #d5d0c5;
+  --table-stripe-bg: #eceae3;
+  --code-bg: #eae7df;
+  --inline-code-bg: rgba(84, 77, 70, 0.12);
+  --quote-border: #c5bfb2;
+  --quote-text: #5c544c;
+  --popover-bg: #f8f7f3;
+  --popover-shadow: 0 8px 24px rgba(31, 9, 9, 0.12), 0 1px 3px rgba(31, 9, 9, 0.06);
+  --scrollbar-thumb: rgba(31, 9, 9, 0.16);
+  --scrollbar-thumb-hover: rgba(31, 9, 9, 0.34);
+  --font-ui: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Microsoft YaHei UI', sans-serif;
+  --font-body: 'PT Serif', 'Georgia', 'Songti SC', 'STSong', 'SimSun', 'Noto Serif CJK SC', serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
+  --code-font-size: 0.84em;
+  --code-token-heading: #6b2d1f;
+  --code-token-keyword: #8a2be2;
+  --code-token-string: #2e5930;
+  --code-token-number: #7c3f00;
+  --code-token-func: #1d4e89;
+  --code-token-type: #7f4f24;
+  --code-token-comment: #7d756b;
+}
