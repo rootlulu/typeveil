@@ -20,6 +20,9 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         MenuItem::with_id(app, "file.export_pdf", "导出 / 打印 PDF…", true, Some("CmdOrCtrl+P"))?;
     let file_export_html =
         MenuItem::with_id(app, "file.export_html", "导出单文件 HTML…", true, None::<&str>)?;
+    #[cfg(target_os = "macos")]
+    let app_quit = MenuItem::with_id(app, "app.quit", "退出", true, None::<&str>)?;
+    #[cfg(not(target_os = "macos"))]
     let app_quit = MenuItem::with_id(app, "app.quit", "退出", true, Some("CmdOrCtrl+Q"))?;
 
     let file_menu = SubmenuBuilder::new(app, "文件")
@@ -212,16 +215,25 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
 
     #[cfg(target_os = "macos")]
     {
+        let app_license = MenuItem::with_id(
+            app,
+            "help.license",
+            "输入激活码 / 授权信息…",
+            true,
+            None::<&str>,
+        )?;
+        let app_menu_quit =
+            MenuItem::with_id(app, "app.quit", "退出 Typora Lite", true, Some("CmdOrCtrl+Q"))?;
         let app_menu = SubmenuBuilder::new(app, "Typora Lite")
             .item(&PredefinedMenuItem::about(app, Some("关于 Typora Lite"), None)?)
             .separator()
-            .item(&help_license)
+            .item(&app_license)
             .separator()
             .item(&PredefinedMenuItem::hide(app, Some("隐藏 Typora Lite"))?)
             .item(&PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?)
             .item(&PredefinedMenuItem::show_all(app, Some("全部显示"))?)
             .separator()
-            .item(&app_quit)
+            .item(&app_menu_quit)
             .build()?;
         return Menu::with_items(
             app,

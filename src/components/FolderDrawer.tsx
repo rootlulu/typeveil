@@ -470,15 +470,17 @@ export function FolderDrawer({
                         e.stopPropagation();
                         const target = entry.path;
                         const normT = normalizeFsPathForMatch(target);
-                        void onDeleteEntry(target, entry.isDir).then(() => {
-                          setExpandedDirs((prev) => {
-                            const next = new Set<string>();
-                            for (const d of prev) {
-                              const nd = normalizeFsPathForMatch(d);
-                              if (nd !== normT && !nd.startsWith(`${normT}/`)) next.add(d);
-                            }
-                            return next;
-                          });
+                        void onDeleteEntry(target, entry.isDir).then((ok) => {
+                          if (ok) {
+                            setExpandedDirs((prev) => {
+                              const next = new Set<string>();
+                              for (const d of prev) {
+                                const nd = normalizeFsPathForMatch(d);
+                                if (nd !== normT && !nd.startsWith(`${normT}/`)) next.add(d);
+                              }
+                              return next;
+                            });
+                          }
                           void refreshExpandedTree();
                         });
                       }}
@@ -693,16 +695,18 @@ export function FolderDrawer({
                   const p = treeMenu.targetPath;
                   const isD = treeMenu.isDir;
                   setTreeMenu(null);
-                  void onDeleteEntry(p, isD).then(() => {
-                    const normT = normalizeFsPathForMatch(p);
-                    setExpandedDirs((prev) => {
-                      const next = new Set<string>();
-                      for (const d of prev) {
-                        const nd = normalizeFsPathForMatch(d);
-                        if (nd !== normT && !nd.startsWith(`${normT}/`)) next.add(d);
-                      }
-                      return next;
-                    });
+                  void onDeleteEntry(p, isD).then((ok) => {
+                    if (ok) {
+                      const normT = normalizeFsPathForMatch(p);
+                      setExpandedDirs((prev) => {
+                        const next = new Set<string>();
+                        for (const d of prev) {
+                          const nd = normalizeFsPathForMatch(d);
+                          if (nd !== normT && !nd.startsWith(`${normT}/`)) next.add(d);
+                        }
+                        return next;
+                      });
+                    }
                     void refreshExpandedTree();
                   });
                 }}

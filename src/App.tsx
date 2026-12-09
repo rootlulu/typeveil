@@ -10,6 +10,7 @@ import {
   sanitizeExportStylesheetText,
   type UserPreferences,
 } from './bridge/tauri-api';
+import { AppDialogModal, type AppDialogRequest } from './components/AppDialogModal';
 import { CloseConfirmModal } from './components/CloseConfirmModal';
 import { ContextMenu } from './components/ContextMenu';
 import { FindReplaceBar } from './components/FindReplaceBar';
@@ -142,6 +143,57 @@ export function App() {
     quitWholeApp: boolean;
     saving: boolean;
   }>({ open: false, quitWholeApp: false, saving: false });
+  const [activeDialog, setActiveDialog] = useState<AppDialogRequest | null>(null);
+  const activeDialogRef = useRef<{
+    request: AppDialogRequest;
+    resolve: (confirmed: boolean) => void;
+  } | null>(null);
+  const dialogQueueRef = useRef<
+    Array<{ request: AppDialogRequest; resolve: (confirmed: boolean) => void }>
+  >([]);
+
+  const openDialog = useCallback((request: AppDialogRequest): Promise<boolean> => {
+    return new Promise<boolean>((resolve) => {
+      const entry = { request, resolve };
+      if (activeDialogRef.current === null) {
+        activeDialogRef.current = entry;
+        setActiveDialog(request);
+      } else {
+        dialogQueueRef.current.push(entry);
+      }
+    });
+  }, []);
+
+  const resolveActiveDialog = useCallback((confirmed: boolean) => {
+    const cur = activeDialogRef.current;
+    if (!cur) return;
+    const next = dialogQueueRef.current.shift() ?? null;
+    activeDialogRef.current = next;
+    setActiveDialog(next ? next.request : null);
+    cur.resolve(confirmed);
+  }, []);
+
+  const showConfirm = useCallback(
+    (
+      message: string,
+      opts?: { title?: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean },
+    ): Promise<boolean> =>
+      openDialog({
+        kind: 'confirm',
+        title: opts?.title ?? '请确认',
+        message,
+        confirmLabel: opts?.confirmLabel,
+        cancelLabel: opts?.cancelLabel,
+        danger: opts?.danger,
+      }),
+    [openDialog],
+  );
+
+  const showAlert = useCallback(
+    (message: string, title = '提示'): Promise<void> =>
+      openDialog({ kind: 'alert', title, message }).then(() => undefined),
+    [openDialog],
+  );
   const [dragHovering, setDragHovering] = useState(false);
   const closingTabIdsRef = useRef<Set<string>>(new Set());
   const externalCheckInFlightRef = useRef(false);
@@ -401,10 +453,10 @@ export function App() {
             setDocSessionKey((k) => k + 1);
           }
         } catch (err) {
-          window.alert(err instanceof Error ? err.message : String(err));
+          await showAlert(err instanceof Error ? err.message : String(err));
         }
       }),
-    [enqueueTabOp, store],
+    [enqueueTabOp, showAlert, store],
   );
 
   const handleCloseTab = useCallback(
@@ -418,7 +470,11 @@ export function App() {
         const label = getTabDisplayLabel(tab, store.getState().tabs);
         if (
           tab.isDirty &&
-          !window.confirm(`文档 “${label}” 有未保存修改，确定放弃更改并关闭标签页吗？`)
+          !(await showConfirm(`文档 “${label}” 有未保存修改，确定放弃更改并关闭标签页吗？`, {
+            title: '关闭标签页',
+            confirmLabel: '放弃并关闭',
+            danger: true,
+          }))
         ) {
           return;
         }
@@ -452,12 +508,12 @@ export function App() {
             await desktopApi.releaseClosedTab(closedTok).catch(() => {});
           }
         } catch (err) {
-          window.alert(err instanceof Error ? err.message : String(err));
+          await showAlert(err instanceof Error ? err.message : String(err));
         } finally {
           closingTabIdsRef.current.delete(tabId);
         }
       }),
-    [enqueueTabOp, store],
+    [enqueueTabOp, showAlert, showConfirm, store],
   );
 
   const performSave = useCallback(
@@ -525,7 +581,13 @@ export function App() {
               const msg = ext.exists
                 ? `文件 “${displayLabelAtSave}” 已被外部程序修改，是否仍用当前编辑内容覆盖保存？`
                 : `磁盘上的原文件 “${displayLabelAtSave}” 已被删除，是否重新创建并保存？`;
-              if (!window.confirm(msg)) {
+              if (
+                !(await showConfirm(msg, {
+                  title: '保存确认',
+                  confirmLabel: ext.exists ? '覆盖保存' : '重新保存',
+                  danger: ext.exists,
+                }))
+              ) {
                 return false;
               }
             }
@@ -574,7 +636,7 @@ export function App() {
           if (silent) {
             showTransientNotice(`自动保存失败：${message}`);
           } else {
-            window.alert(message);
+            await showAlert(message);
           }
           return false;
         }
@@ -582,7 +644,7 @@ export function App() {
       saveChainRef.current = nextOp;
       return nextOp;
     },
-    [store, showTransientNotice],
+    [showAlert, showConfirm, store, showTransientNotice],
   );
 
   // Auto-Save: when enabled and editing an already-saved active tab, save quietly after 2s idle.
@@ -633,11 +695,11 @@ export function App() {
           }
           setDocSessionKey((k) => k + 1);
         } catch (err) {
-          window.alert(err instanceof Error ? err.message : String(err));
+          await showAlert(err instanceof Error ? err.message : String(err));
         }
       });
     },
-    [enqueueTabOp, handleSelectTab, store],
+    [enqueueTabOp, handleSelectTab, showAlert, store],
   );
 
   const handleOpenRecentPath = useCallback(
@@ -679,11 +741,11 @@ export function App() {
         } catch (err) {
           const prefs = await desktopApi.loadUserPreferences();
           store.setRecentFiles(prefs.recentFiles);
-          window.alert(err instanceof Error ? err.message : String(err));
+          await showAlert(err instanceof Error ? err.message : String(err));
         }
       });
     },
-    [enqueueTabOp, handleSelectTab, store],
+    [enqueueTabOp, handleSelectTab, showAlert, store],
   );
 
   const handleCreateNoteInDir = useCallback(
@@ -705,11 +767,11 @@ export function App() {
           showTransientNotice(`已创建 ${getDisplayFileName(doc.path)}`);
           return true;
         } catch (err) {
-          window.alert(err instanceof Error ? err.message : String(err));
+          await showAlert(err instanceof Error ? err.message : String(err));
           return false;
         }
       }),
-    [enqueueTabOp, showTransientNotice, store],
+    [enqueueTabOp, showAlert, showTransientNotice, store],
   );
 
   const handleCreateFolderInDir = useCallback(
@@ -719,11 +781,11 @@ export function App() {
         showTransientNotice(`已创建文件夹 ${folderName.trim()}`);
         return true;
       } catch (err) {
-        window.alert(err instanceof Error ? err.message : String(err));
+        await showAlert(err instanceof Error ? err.message : String(err));
         return false;
       }
     },
-    [showTransientNotice],
+    [showAlert, showTransientNotice],
   );
 
   const handleRenameEntry = useCallback(
@@ -744,11 +806,11 @@ export function App() {
           showTransientNotice(res.warning ?? '已重命名');
           return true;
         } catch (err) {
-          window.alert(err instanceof Error ? err.message : String(err));
+          await showAlert(err instanceof Error ? err.message : String(err));
           return false;
         }
       }),
-    [enqueueTabOp, showTransientNotice, store],
+    [enqueueTabOp, showAlert, showTransientNotice, store],
   );
 
   const handleDeleteEntry = useCallback(
@@ -764,9 +826,14 @@ export function App() {
                 .join('\n')}`
             : '';
         if (
-          !window.confirm(
+          !(await showConfirm(
             `确定要永久删除${isDir ? '文件夹' : '文档'} “${display}” 吗？${dirtyWarning}`,
-          )
+            {
+              title: `删除${isDir ? '文件夹' : '文档'}`,
+              confirmLabel: '永久删除',
+              danger: true,
+            },
+          ))
         ) {
           return false;
         }
@@ -797,17 +864,17 @@ export function App() {
             }
           }
           if (res.error) {
-            window.alert(res.error);
+            await showAlert(res.error);
             return false;
           }
           showTransientNotice('已删除');
           return true;
         } catch (err) {
-          window.alert(err instanceof Error ? err.message : String(err));
+          await showAlert(err instanceof Error ? err.message : String(err));
           return false;
         }
       }),
-    [enqueueTabOp, showTransientNotice, store],
+    [enqueueTabOp, showAlert, showConfirm, showTransientNotice, store],
   );
 
   const handlePasteImageFile = useCallback(
@@ -852,10 +919,10 @@ export function App() {
           inserted ? `图片已存入 ${relPath}` : `图片已存入 ${relPath}（请手动插入引用）`,
         );
       } catch (err) {
-        window.alert(err instanceof Error ? err.message : String(err));
+        await showAlert(err instanceof Error ? err.message : String(err));
       }
     },
-    [performSave, showTransientNotice, store],
+    [performSave, showAlert, showTransientNotice, store],
   );
 
   const handlePickAndInsertImage = useCallback(async () => {
@@ -890,9 +957,9 @@ export function App() {
         inserted ? `图片已插入 (${relPath})` : `图片已存入 ${relPath}（请手动插入引用）`,
       );
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : String(err));
+      await showAlert(err instanceof Error ? err.message : String(err));
     }
-  }, [performSave, showTransientNotice, store]);
+  }, [performSave, showAlert, showTransientNotice, store]);
 
   const handleCopyAsRichHtml = useCallback(async () => {
     if (!editorRef.current) return;
@@ -993,7 +1060,7 @@ export function App() {
                 setDocSessionKey((k) => k + 1);
               }
             } catch (err) {
-              window.alert(err instanceof Error ? err.message : String(err));
+              await showAlert(err instanceof Error ? err.message : String(err));
             }
           });
           break;
@@ -1007,7 +1074,7 @@ export function App() {
               persistUiPrefsNow();
             }
           } catch (err) {
-            window.alert(err instanceof Error ? err.message : String(err));
+            await showAlert(err instanceof Error ? err.message : String(err));
           }
           break;
         }
@@ -1054,7 +1121,7 @@ export function App() {
               showTransientNotice('已导出 HTML');
             }
           } catch (err) {
-            window.alert(err instanceof Error ? err.message : String(err));
+            await showAlert(err instanceof Error ? err.message : String(err));
           }
           break;
         }
@@ -1234,16 +1301,20 @@ export function App() {
       openFindBar,
       performSave,
       persistUiPrefsNow,
+      showAlert,
       showTransientNotice,
       store,
     ],
   );
 
-  const handleRevealInFileManager = useCallback((targetPath: string) => {
-    void desktopApi.revealInFileManager(targetPath).catch((err) => {
-      window.alert(err instanceof Error ? err.message : String(err));
-    });
-  }, []);
+  const handleRevealInFileManager = useCallback(
+    (targetPath: string) => {
+      void desktopApi.revealInFileManager(targetPath).catch((err) => {
+        void showAlert(err instanceof Error ? err.message : String(err));
+      });
+    },
+    [showAlert],
+  );
 
   const handleNativeFileDrop = useCallback(
     (payload: NativeFileDropPayload) => {
@@ -1264,7 +1335,7 @@ export function App() {
                 showTransientNotice(`已打开文件夹 ${getDisplayFileName(folder)}`);
               }
             } catch (err) {
-              window.alert(err instanceof Error ? err.message : String(err));
+              await showAlert(err instanceof Error ? err.message : String(err));
             }
           }
 
@@ -1299,7 +1370,7 @@ export function App() {
               lastOpenedDocTabId = store.getState().activeTabId;
               setDocSessionKey((k) => k + 1);
             } catch (err) {
-              window.alert(err instanceof Error ? err.message : String(err));
+              await showAlert(err instanceof Error ? err.message : String(err));
             }
           }
 
@@ -1348,7 +1419,7 @@ export function App() {
                   );
                 }
               } catch (err) {
-                window.alert(err instanceof Error ? err.message : String(err));
+                await showAlert(err instanceof Error ? err.message : String(err));
               }
             }
           }
@@ -1357,7 +1428,7 @@ export function App() {
         }
       });
     },
-    [enqueueTabOp, showTransientNotice, store],
+    [enqueueTabOp, showAlert, showTransientNotice, store],
   );
 
   const handleMenuActionRef = useRef(handleMenuAction);
@@ -1573,7 +1644,8 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (licenseLocked || closeConfirm.open || shortcutsOpen || licenseModalOpen) return;
+      if (licenseLocked || closeConfirm.open || activeDialog !== null || shortcutsOpen || licenseModalOpen)
+        return;
       if (e.defaultPrevented) return;
       if (e.key === 'F1') {
         e.preventDefault();
@@ -1735,6 +1807,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeDialog,
     closeConfirm.open,
     handleMenuAction,
     handleSelectTab,
@@ -1810,7 +1883,11 @@ export function App() {
             showTransientNotice('已同步外部文件更新');
           }
         } else if (
-          window.confirm('文件在外部已被修改，是否丢弃当前未保存内容并重新加载磁盘版本？')
+          await showConfirm('文件在外部已被修改，是否丢弃当前未保存内容并重新加载磁盘版本？', {
+            title: '外部修改冲突',
+            confirmLabel: '丢弃并重新加载',
+            danger: true,
+          })
         ) {
           await editorRef.current?.waitUntilSettledAndSync();
           const confirmedSnap = store.getState();
@@ -1847,7 +1924,7 @@ export function App() {
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [showTransientNotice, store]);
+  }, [showConfirm, showTransientNotice, store]);
 
   return (
     <div
@@ -1894,7 +1971,7 @@ export function App() {
             .clearRecentFiles()
             .then((empty) => store.setRecentFiles(empty))
             .catch((err) => {
-              window.alert(err instanceof Error ? err.message : String(err));
+              void showAlert(err instanceof Error ? err.message : String(err));
             });
         }}
         onSelectTheme={applyAndPersistUserTheme}
@@ -1988,6 +2065,8 @@ export function App() {
           })();
         }}
       />
+
+      <AppDialogModal request={activeDialog} onResolve={resolveActiveDialog} />
 
       <LicenseModal
         open={licenseLocked || licenseModalOpen}

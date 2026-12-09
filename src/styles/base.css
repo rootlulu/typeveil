@@ -228,6 +228,16 @@ body,
   max-width: min(340px, calc(100vw - 660px));
 }
 
+.titlebar-mac .titlebar-app-caption {
+  max-width: min(340px, calc(100vw - 780px));
+}
+
+@media (max-width: 900px) {
+  .titlebar-mac .titlebar-app-caption {
+    display: none;
+  }
+}
+
 @media (max-width: 820px) {
   .titlebar-app-caption {
     display: none;
@@ -2728,6 +2738,7 @@ html[data-theme='nord'] .typora-image-bar-btn.danger {
   font-size: 13px;
   line-height: 1.5;
   color: var(--text-secondary);
+  white-space: pre-line;
 }
 
 .close-confirm-actions {

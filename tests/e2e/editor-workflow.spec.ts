@@ -853,4 +853,60 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.locator('.typora-prosemirror code', { hasText: 'code' }).first()).toHaveText('code');
     await expect(page.locator('.typora-prosemirror')).toContainText('普通字');
   });
+
+  test('renders full in-window top menubar with Cmd shortcuts and license activation entry on macOS', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'MacIntel',
+        configurable: true,
+      });
+    });
+    await page.goto('/');
+
+    await expect(page.getByTestId('titlebar')).toHaveClass(/titlebar-mac/);
+    await expect(page.getByTestId('flat-menubar')).toBeVisible();
+
+    await page.getByTestId('menubar-file').click();
+    await expect(page.getByTestId('dropdown-file')).toContainText('Cmd+N');
+
+    await page.getByTestId('menubar-help').click();
+    await page.getByTestId('dropdown-help').getByRole('menuitem', { name: /输入激活码/ }).click();
+    await expect(page.getByTestId('license-dialog')).toBeVisible();
+  });
+
+  test('deletes folder via right-side trash button using in-app confirm modal', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+
+    await page.keyboard.press('Control+Shift+O');
+    await expect(page.getByTestId('file-tree')).toBeVisible();
+
+    await page.getByTestId('sidebar-new-folder-btn').click();
+    await page.getByTestId('sidebar-create-input').fill('draft');
+    await page.getByTestId('sidebar-create-input').press('Enter');
+
+    const draftRow = page.getByTestId('file-tree').locator('.file-entry-row', { hasText: 'draft' });
+    await expect(draftRow).toBeVisible();
+
+    // Hover & click trash icon -> opens in-app confirm modal (does NOT rely on window.confirm)
+    await draftRow.hover();
+    await page.getByRole('button', { name: '删除 draft' }).click();
+    await expect(page.getByTestId('app-dialog-modal')).toBeVisible();
+    await expect(page.getByTestId('app-dialog-modal')).toContainText('draft');
+
+    // Cancel keeps the folder intact
+    await page.getByTestId('app-dialog-cancel').click();
+    await expect(page.getByTestId('app-dialog-modal')).toHaveCount(0);
+    await expect(draftRow).toBeVisible();
+
+    // Confirm permanently deletes the folder and refreshes tree
+    await draftRow.hover();
+    await page.getByRole('button', { name: '删除 draft' }).click();
+    await expect(page.getByTestId('app-dialog-modal')).toBeVisible();
+    await page.getByTestId('app-dialog-confirm').click();
+    await expect(page.getByTestId('app-dialog-modal')).toHaveCount(0);
+    await expect(draftRow).toHaveCount(0);
+  });
 });

@@ -49,6 +49,7 @@ export function TitleBar({
   onMenuAction,
 }: TitleBarProps) {
   const isMac = isMacPlatform();
+  const mod = isMac ? 'Cmd+' : 'Ctrl+';
   const [openMenu, setOpenMenu] = useState<TopMenuKey | null>(null);
   const menuBarRef = useRef<HTMLDivElement | null>(null);
 
@@ -82,15 +83,15 @@ export function TitleBar({
     switch (key) {
       case 'file': {
         const list: MenuEntry[] = [
-          { kind: 'item', id: 'file.new', label: '新建标签页', shortcut: 'Ctrl+N' },
-          { kind: 'item', id: 'file.open', label: '打开文件…', shortcut: 'Ctrl+O' },
-          { kind: 'item', id: 'file.open_folder', label: '打开文件夹…', shortcut: 'Ctrl+Shift+O' },
+          { kind: 'item', id: 'file.new', label: '新建标签页', shortcut: `${mod}N` },
+          { kind: 'item', id: 'file.open', label: '打开文件…', shortcut: `${mod}O` },
+          { kind: 'item', id: 'file.open_folder', label: '打开文件夹…', shortcut: `${mod}Shift+O` },
           { kind: 'sep' },
-          { kind: 'item', id: 'file.save', label: '保存', shortcut: 'Ctrl+S' },
-          { kind: 'item', id: 'file.save_as', label: '另存为…', shortcut: 'Ctrl+Shift+S' },
+          { kind: 'item', id: 'file.save', label: '保存', shortcut: `${mod}S` },
+          { kind: 'item', id: 'file.save_as', label: '另存为…', shortcut: `${mod}Shift+S` },
           { kind: 'item', id: 'file.toggle_autosave', label: '自动保存', checked: autoSave },
           { kind: 'sep' },
-          { kind: 'item', id: 'file.export_pdf', label: '导出 / 打印 PDF…', shortcut: 'Ctrl+P' },
+          { kind: 'item', id: 'file.export_pdf', label: '导出 / 打印 PDF…', shortcut: `${mod}P` },
           { kind: 'item', id: 'file.export_html', label: '导出单文件 HTML…' },
         ];
         if (recentFiles.length > 0) {
@@ -116,11 +117,11 @@ export function TitleBar({
         }
         list.push(
           { kind: 'sep' },
-          { kind: 'item', id: 'file.close_tab', label: '关闭当前标签页', shortcut: 'Ctrl+W' },
+          { kind: 'item', id: 'file.close_tab', label: '关闭当前标签页', shortcut: `${mod}W` },
           {
             kind: 'item',
             label: '退出',
-            shortcut: 'Ctrl+Q',
+            shortcut: `${mod}Q`,
             onClick: () => {
               setOpenMenu(null);
               void desktopApi.windowClose();
@@ -131,46 +132,46 @@ export function TitleBar({
       }
       case 'edit':
         return [
-          { kind: 'item', id: 'edit.undo', label: '撤销', shortcut: 'Ctrl+Z' },
-          { kind: 'item', id: 'edit.redo', label: '重做', shortcut: 'Ctrl+Shift+Z' },
+          { kind: 'item', id: 'edit.undo', label: '撤销', shortcut: `${mod}Z` },
+          { kind: 'item', id: 'edit.redo', label: '重做', shortcut: `${mod}Shift+Z` },
           { kind: 'sep' },
-          { kind: 'item', id: 'edit.copy_html', label: '复制为富文本 HTML', shortcut: 'Ctrl+Shift+C' },
+          { kind: 'item', id: 'edit.copy_html', label: '复制为富文本 HTML', shortcut: `${mod}Shift+C` },
           { kind: 'sep' },
-          { kind: 'item', id: 'edit.find', label: '查找…', shortcut: 'Ctrl+F' },
-          { kind: 'item', id: 'edit.replace', label: '替换…', shortcut: 'Ctrl+H' },
+          { kind: 'item', id: 'edit.find', label: '查找…', shortcut: `${mod}F` },
+          { kind: 'item', id: 'edit.replace', label: '替换…', shortcut: isMac ? 'Cmd+Alt+F' : 'Ctrl+H' },
         ];
       case 'para':
         return [
-          { kind: 'item', id: 'para.h1', label: '一级标题', shortcut: 'Ctrl+1' },
-          { kind: 'item', id: 'para.h2', label: '二级标题', shortcut: 'Ctrl+2' },
-          { kind: 'item', id: 'para.h3', label: '三级标题', shortcut: 'Ctrl+3' },
-          { kind: 'item', id: 'para.h4', label: '四级标题', shortcut: 'Ctrl+4' },
-          { kind: 'item', id: 'para.h5', label: '五级标题', shortcut: 'Ctrl+5' },
-          { kind: 'item', id: 'para.h6', label: '六级标题', shortcut: 'Ctrl+6' },
-          { kind: 'item', id: 'para.paragraph', label: '普通段落', shortcut: 'Ctrl+0' },
+          { kind: 'item', id: 'para.h1', label: '一级标题', shortcut: `${mod}1` },
+          { kind: 'item', id: 'para.h2', label: '二级标题', shortcut: `${mod}2` },
+          { kind: 'item', id: 'para.h3', label: '三级标题', shortcut: `${mod}3` },
+          { kind: 'item', id: 'para.h4', label: '四级标题', shortcut: `${mod}4` },
+          { kind: 'item', id: 'para.h5', label: '五级标题', shortcut: `${mod}5` },
+          { kind: 'item', id: 'para.h6', label: '六级标题', shortcut: `${mod}6` },
+          { kind: 'item', id: 'para.paragraph', label: '普通段落', shortcut: `${mod}0` },
           { kind: 'sep' },
-          { kind: 'item', id: 'para.table', label: '插入表格', shortcut: 'Ctrl+T' },
-          { kind: 'item', id: 'para.codeblock', label: '围栏代码块', shortcut: 'Ctrl+Shift+K' },
-          { kind: 'item', id: 'para.mathblock', label: '数学公式块', shortcut: 'Ctrl+Shift+M' },
-          { kind: 'item', id: 'para.quote', label: '引用块', shortcut: 'Ctrl+Shift+Q' },
+          { kind: 'item', id: 'para.table', label: '插入表格', shortcut: `${mod}T` },
+          { kind: 'item', id: 'para.codeblock', label: '围栏代码块', shortcut: `${mod}Shift+K` },
+          { kind: 'item', id: 'para.mathblock', label: '数学公式块', shortcut: `${mod}Shift+M` },
+          { kind: 'item', id: 'para.quote', label: '引用块', shortcut: `${mod}Shift+Q` },
           { kind: 'sep' },
-          { kind: 'item', id: 'para.ul', label: '无序列表', shortcut: 'Ctrl+Shift+]' },
-          { kind: 'item', id: 'para.ol', label: '有序列表', shortcut: 'Ctrl+Shift+[' },
-          { kind: 'item', id: 'para.task', label: '任务列表', shortcut: 'Ctrl+Shift+X' },
+          { kind: 'item', id: 'para.ul', label: '无序列表', shortcut: `${mod}Shift+]` },
+          { kind: 'item', id: 'para.ol', label: '有序列表', shortcut: `${mod}Shift+[` },
+          { kind: 'item', id: 'para.task', label: '任务列表', shortcut: `${mod}Shift+X` },
           { kind: 'sep' },
           { kind: 'item', id: 'para.hr', label: '水平分割线' },
         ];
       case 'fmt':
         return [
-          { kind: 'item', id: 'fmt.bold', label: '加粗', shortcut: 'Ctrl+B' },
-          { kind: 'item', id: 'fmt.italic', label: '斜体', shortcut: 'Ctrl+I' },
+          { kind: 'item', id: 'fmt.bold', label: '加粗', shortcut: `${mod}B` },
+          { kind: 'item', id: 'fmt.italic', label: '斜体', shortcut: `${mod}I` },
           { kind: 'item', id: 'fmt.strike', label: '删除线', shortcut: 'Alt+Shift+5' },
-          { kind: 'item', id: 'fmt.code', label: '行内代码', shortcut: 'Ctrl+`' },
+          { kind: 'item', id: 'fmt.code', label: '行内代码', shortcut: `${mod}\`` },
           { kind: 'sep' },
-          { kind: 'item', id: 'fmt.link', label: '超链接…', shortcut: 'Ctrl+K' },
-          { kind: 'item', id: 'fmt.image', label: '插入本地图片…', shortcut: 'Ctrl+Shift+I' },
+          { kind: 'item', id: 'fmt.link', label: '超链接…', shortcut: `${mod}K` },
+          { kind: 'item', id: 'fmt.image', label: '插入本地图片…', shortcut: `${mod}Shift+I` },
           { kind: 'sep' },
-          { kind: 'item', id: 'fmt.clear', label: '清除样式', shortcut: 'Ctrl+\\' },
+          { kind: 'item', id: 'fmt.clear', label: '清除样式', shortcut: `${mod}\\` },
         ];
       case 'view':
         return [
@@ -178,14 +179,14 @@ export function TitleBar({
             kind: 'item',
             id: 'view.toggle_sidebar',
             label: '左侧大纲栏',
-            shortcut: 'Ctrl+Shift+L',
+            shortcut: `${mod}Shift+L`,
             checked: sidebarOpen,
           },
           {
             kind: 'item',
             id: 'view.toggle_folder_panel',
             label: '右侧文件夹面板',
-            shortcut: 'Ctrl+Shift+2',
+            shortcut: `${mod}Shift+2`,
             checked: folderPanelOpen,
           },
           { kind: 'sep' },
@@ -193,7 +194,7 @@ export function TitleBar({
             kind: 'item',
             id: 'view.toggle_source',
             label: '源代码模式',
-            shortcut: 'Ctrl+/',
+            shortcut: `${mod}/`,
             checked: mode === 'source',
           },
           {
@@ -211,8 +212,8 @@ export function TitleBar({
             checked: typewriterMode,
           },
           { kind: 'sep' },
-          { kind: 'item', id: 'view.zoom_in', label: '放大字号', shortcut: 'Ctrl+=' },
-          { kind: 'item', id: 'view.zoom_out', label: '缩小字号', shortcut: 'Ctrl+-' },
+          { kind: 'item', id: 'view.zoom_in', label: '放大字号', shortcut: `${mod}=` },
+          { kind: 'item', id: 'view.zoom_out', label: '缩小字号', shortcut: `${mod}-` },
           { kind: 'item', id: 'view.zoom_reset', label: '重置字号 (100%)' },
         ];
       case 'theme': {
@@ -269,7 +270,7 @@ export function TitleBar({
       className={`titlebar ${isMac ? 'titlebar-mac' : 'titlebar-win'}`}
       data-testid="titlebar"
     >
-      {!isMac && !locked && (
+      {!locked && (
         <div
           ref={menuBarRef}
           className="flat-menubar"
