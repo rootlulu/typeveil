@@ -14,6 +14,7 @@ import {
   codeBlockSchema,
   commonmark,
   createCodeBlockCommand,
+  htmlSchema,
   imageSchema,
   insertHrCommand,
   insertImageCommand,
@@ -39,6 +40,8 @@ import { desktopApi, resolveMdAssetUrl } from '../bridge/tauri-api';
 import { COMMON_EDITOR_CONTENT_ATTRS } from './cm6-theme';
 import { CodeBlockCm6NodeView } from './codeblock-cm6-nodeview';
 import { HeadingLevelPicker } from './heading-picker';
+import { SafeHtmlNodeView } from './html-nodeview';
+import { sanitizeHtmlImageSrc, unwrapHtmlNodesForExport } from './html-sanitizer';
 import type { ImeAndInputGuard } from './ime-guard';
 import { SafeImageNodeView } from './image-nodeview';
 import { InlineLinkPopover } from './link-popover';
@@ -103,6 +106,7 @@ export interface MilkdownHeadlessCallbacks {
   onUserMarkdownChange: (markdown: string) => void;
   onActiveHeadingChange: (headingIdx: number) => void;
   onPasteImageFile: (file: File) => void;
+  onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
 }
 
 export class MilkdownHeadlessController {
@@ -115,6 +119,7 @@ export class MilkdownHeadlessController {
   private mountEl: HTMLElement;
   private callbacks: MilkdownHeadlessCallbacks;
   private destroyed = false;
+  private created = false;
   private readyForMutations = false;
   private pendingDocSync = false;
   private initialCanonicalMd = '';
@@ -152,6 +157,20 @@ export class MilkdownHeadlessController {
     const safeImageViewPlugin = $view(
       imageSchema.node,
       () => (node, view, getPos) => new SafeImageNodeView(node, view, getPos, this.callbacks.getDocToken),
+    );
+
+    const safeHtmlViewPlugin = $view(
+      htmlSchema.node,
+      () => (node, view, getPos) =>
+        new SafeHtmlNodeView(
+          node,
+          view,
+          getPos,
+          this.callbacks.getDocToken,
+          this.callbacks.imeGuard,
+          this.mathDrafts,
+          this.callbacks.onDraftDirtyChange,
+        ),
     );
 
     const [mathInlineView, mathBlockView] = createMathViewPlugins(
@@ -767,6 +786,7 @@ export class MilkdownHeadlessController {
       .use(trailing)
       .use(codeBlockViewPlugin)
       .use(safeImageViewPlugin)
+      .use(safeHtmlViewPlugin)
       .use(mathInlineView)
       .use(mathBlockView)
       .use(liveSyntaxRevealPlugin)
@@ -776,15 +796,9 @@ export class MilkdownHeadlessController {
 
     this.editor = editor;
     await editor.create();
+    this.created = true;
     if (this.destroyed) {
-      this.editor = null;
-      try {
-        await editor.destroy();
-      } catch {
-        // Ignore teardown errors.
-      }
-      this.proseHost?.remove();
-      this.proseHost = null;
+      await this.destroy();
       return;
     }
 
@@ -796,7 +810,9 @@ export class MilkdownHeadlessController {
       }
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
-        target?.closest('.typora-codeblock, .typora-math-block, .typora-math-inline, .typora-link-popover')
+        target?.closest(
+          '.typora-codeblock, .typora-math-block, .typora-math-inline, .typora-link-popover, .typora-html-node',
+        )
       ) {
         return;
       }
@@ -919,9 +935,16 @@ export class MilkdownHeadlessController {
     });
   }
 
+  private getMarkdownHeadingElements(): HTMLElement[] {
+    if (!this.proseHost) return [];
+    return Array.from(this.proseHost.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).filter(
+      (el) => !el.closest('[data-typora-html-node]'),
+    );
+  }
+
   scrollToHeadingIndex(headingIdx: number): void {
-    const headings = this.proseHost?.querySelectorAll('h1, h2, h3, h4, h5, h6');
-    const target = headings?.[headingIdx];
+    const headings = this.getMarkdownHeadingElements();
+    const target = headings[headingIdx];
     if (target instanceof HTMLElement) {
       target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
@@ -951,7 +974,7 @@ export class MilkdownHeadlessController {
     const viewport = this.mountEl.parentElement;
     if (!viewport) return;
     const vpTop = viewport.getBoundingClientRect().top + 96;
-    const headings = this.proseHost.querySelectorAll('h1, h2, h3, h4, h5, h6');
+    const headings = this.getMarkdownHeadingElements();
     let activeIdx = 0;
     for (let i = 0; i < headings.length; i++) {
       if (headings[i].getBoundingClientRect().top <= vpTop) {
@@ -1153,7 +1176,9 @@ export class MilkdownHeadlessController {
 
   refreshImages(): void {
     if (!this.editor || this.destroyed || !this.proseHost) return;
-    const imgs = this.proseHost.querySelectorAll<HTMLImageElement>('img.typora-image[data-raw-src]');
+    const imgs = this.proseHost.querySelectorAll<HTMLImageElement>(
+      'img.typora-image[data-raw-src], [data-typora-html-preview] img[data-raw-src]',
+    );
     imgs.forEach((img) => {
       const raw = img.getAttribute('data-raw-src') || '';
       if (raw) {
@@ -1187,6 +1212,8 @@ export class MilkdownHeadlessController {
     clone.querySelectorAll('.typora-image-editor-bar, .typora-image-broken').forEach((el) => {
       el.remove();
     });
+
+    unwrapHtmlNodesForExport(clone);
 
     // Render Mermaid blocks in deterministic light ('neutral') SVG, and normal code blocks as static <pre><code>.
     const codeBlocks = Array.from(clone.querySelectorAll<HTMLElement>('.typora-codeblock'));
@@ -1253,10 +1280,13 @@ export class MilkdownHeadlessController {
       const raw = img.getAttribute('data-raw-src') || '';
       img.removeAttribute('data-raw-src');
       if (raw) {
-        const resolved = Object.prototype.hasOwnProperty.call(inlinedMap, raw)
-          ? inlinedMap[raw]
-          : raw;
-        img.setAttribute('src', resolved);
+        if (Object.prototype.hasOwnProperty.call(inlinedMap, raw)) {
+          img.setAttribute('src', inlinedMap[raw]);
+        } else if (sanitizeHtmlImageSrc(raw)) {
+          img.setAttribute('src', raw);
+        } else {
+          img.removeAttribute('src');
+        }
       }
     }
     return clone.innerHTML;
@@ -1270,7 +1300,7 @@ export class MilkdownHeadlessController {
   }
 
   async destroy(): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed && !this.editor && !this.proseHost) return;
     this.destroyed = true;
     this.readyForMutations = false;
     this.pendingDocSync = false;
@@ -1287,16 +1317,36 @@ export class MilkdownHeadlessController {
     this.tableToolbar = null;
     this.headingPicker?.destroy();
     this.headingPicker = null;
-    if (this.editor) {
-      const ed = this.editor;
-      this.editor = null;
-      try {
-        await ed.destroy();
-      } catch {
-        // Ensure DOM host cleanup proceeds even if Milkdown teardown rejects.
+    try {
+      if (this.editor) {
+        const ed = this.editor;
+        this.editor = null;
+        if (!this.created) {
+          // Milkdown 7.23.1 remains in `OnCreate` after a failed `create()` and `ed.destroy()` loops forever;
+          // destroy any partially mounted ProseMirror view synchronously instead.
+          try {
+            ed.action((ctx) => {
+              ctx.get(editorViewCtx)?.destroy();
+            });
+          } catch {
+            // `editorViewCtx` may not be injected yet when create() failed early.
+          }
+        } else {
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            const destroyPromise = ed.destroy().catch(() => {});
+            const timeoutPromise = new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 500);
+            });
+            await Promise.race([destroyPromise, timeoutPromise]);
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+          }
+        }
       }
+    } finally {
+      this.proseHost?.remove();
+      this.proseHost = null;
     }
-    this.proseHost?.remove();
-    this.proseHost = null;
   }
 }

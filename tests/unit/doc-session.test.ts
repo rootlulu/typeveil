@@ -60,6 +60,105 @@ describe('DocSessionStore & Markdown utilities', () => {
     expect(store.getState().hasBom).toBe(true);
   });
 
+  it('falls back a targeted tab to source mode without bumping sessionId or overwriting another active tab notice', () => {
+    const store = new DocSessionStore('# Tab A\n\n<table><tr><td>1</td></tr></table>\n');
+    const tabAId = store.getState().activeTabId;
+    const sidBefore = store.getState().sessionId;
+
+    // Fallback on active tab sets notice and preserves exact markdown cleanly
+    store.switchMode('source', undefined, 1, {
+      targetTabId: tabAId,
+      statusNotice: '富文本渲染失败，已自动切换至源码模式',
+    });
+    expect(store.getState().mode).toBe('source');
+    expect(store.getState().sessionId).toBe(sidBefore);
+    expect(store.getState().isDirty).toBe(false);
+    expect(store.getState().statusNotice).toBe('富文本渲染失败，已自动切换至源码模式');
+
+    // Switch back to rich on Tab A, open Tab B with its own notice, then fire stale fallback for Tab A
+    store.switchMode('rich', undefined, 1, { targetTabId: tabAId });
+    store.createNewTab();
+    store.setStatusNotice('Tab B 正常提示');
+    store.switchMode('source', undefined, 1, {
+      targetTabId: tabAId,
+      statusNotice: '陈旧失败提示不应覆盖 Tab B',
+    });
+    expect(store.getTabById(tabAId)?.mode).toBe('source');
+    expect(store.getState().mode).toBe('rich');
+    expect(store.getState().statusNotice).toBe('Tab B 正常提示');
+  });
+
+  it('restores last workspace folder without overriding existing workspaceDir and respects persisted panel state', () => {
+    const store = new DocSessionStore();
+    store.hydrateUiPreferences({ folderPanelOpen: false, folderPanelWidth: 312 });
+    expect(store.getState().folderPanelWidth).toBe(312);
+
+    store.restoreWorkspaceFolder('/projects/docs', false);
+    expect(store.getState().workspaceDir).toBe('/projects/docs');
+    expect(store.getState().folderPanelOpen).toBe(false);
+
+    // Must not overwrite an already-active workspaceDir
+    store.restoreWorkspaceFolder('/projects/other', true);
+    expect(store.getState().workspaceDir).toBe('/projects/docs');
+    expect(store.getState().folderPanelOpen).toBe(false);
+  });
+
+  it('tracks uncommitted HTML drafts per tab idempotently and keeps isDirty until cleared', () => {
+    const store = new DocSessionStore('# Doc\n');
+    const tabId = store.getState().activeTabId;
+    const tok1 = Symbol('d1');
+    const tok2 = Symbol('d2');
+
+    expect(store.getState().isDirty).toBe(false);
+    expect(store.getState().hasUncommittedDraft).toBe(false);
+
+    store.setTabUncommittedDraft(tabId, tok1, true);
+    store.setTabUncommittedDraft(tabId, tok1, true); // idempotent
+    store.setTabUncommittedDraft(tabId, tok2, true);
+    expect(store.getState().hasUncommittedDraft).toBe(true);
+    expect(store.getState().isDirty).toBe(true);
+    expect(store.getState().anyDirty).toBe(true);
+
+    // Clearing only tok1 still leaves tok2 dirty
+    store.setTabUncommittedDraft(tabId, tok1, false);
+    expect(store.getState().hasUncommittedDraft).toBe(true);
+    expect(store.getState().isDirty).toBe(true);
+
+    // Clearing tok2 restores clean state when markdown matches baseline
+    store.setTabUncommittedDraft(tabId, tok2, false);
+    expect(store.getState().hasUncommittedDraft).toBe(false);
+    expect(store.getState().isDirty).toBe(false);
+
+    // Reopening an already-open tab refreshes tabId and drops old draft tokens (no leaked permanent dirty)
+    store.loadOpenedDocument({
+      path: '/notes/draft.md',
+      dirPath: '/notes',
+      docToken: 'tok-d1',
+      content: '# Saved\n',
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 1000,
+      byteLen: 8,
+      lineCount: 2,
+    });
+    const openedId = store.getState().activeTabId;
+    store.setTabUncommittedDraft(openedId, Symbol('stale'), true);
+    expect(store.getState().isDirty).toBe(true);
+    store.loadOpenedDocument({
+      path: '/notes/draft.md',
+      dirPath: '/notes',
+      docToken: 'tok-d2',
+      content: '# Saved\n',
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 1000,
+      byteLen: 8,
+      lineCount: 2,
+    });
+    expect(store.getState().hasUncommittedDraft).toBe(false);
+    expect(store.getState().isDirty).toBe(false);
+  });
+
   it('clears dirty state when user edits revert back to saved baseline, and keeps dirty if edited during async save', () => {
     const store = new DocSessionStore('# Hello\n');
     store.applyUserEdit('# Hello World\n', 'rich');

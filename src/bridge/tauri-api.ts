@@ -51,9 +51,12 @@ export interface SaveDocumentArgs {
 
 export interface UserPreferences {
   recentFiles: string[];
+  lastWorkspaceDir?: string | null;
   theme: string;
   sidebarOpen?: boolean;
   sidebarWidth?: number;
+  folderPanelOpen?: boolean;
+  folderPanelWidth?: number;
   autoSave?: boolean;
   zoomPercent?: number;
 }
@@ -90,6 +93,13 @@ export interface NativeFileDropPayload {
   folders: string[];
   documents: string[];
   images: string[];
+}
+
+export interface PendingOpenedDocStep {
+  status: 'empty' | 'deferred' | 'opened' | 'failed';
+  document: DocumentPayload | null;
+  error: string | null;
+  hasMore: boolean;
 }
 
 export interface LicenseStatusPayload {
@@ -366,12 +376,7 @@ export function sanitizeExportStylesheetText(raw: string): string {
 
 export function resolveMdAssetUrl(rawSrc: string, docToken: string | null): string {
   if (!rawSrc) return '';
-  if (
-    rawSrc.startsWith('http://') ||
-    rawSrc.startsWith('https://') ||
-    rawSrc.startsWith('data:') ||
-    rawSrc.startsWith('blob:')
-  ) {
+  if (/^(?:https?:|data:|blob:)/i.test(rawSrc)) {
     return rawSrc;
   }
   if (!isTauriRuntime()) {
@@ -432,9 +437,12 @@ export interface CloseCheckEventPayload {
 
 let mockRecentFiles: string[] = ['/workspace/Notes.md'];
 let mockPersistedTheme = 'github';
+let mockLastWorkspaceDir: string | null = null;
 let mockUiPrefs = {
   sidebarOpen: true,
   sidebarWidth: 256,
+  folderPanelOpen: false,
+  folderPanelWidth: 248,
   autoSave: false,
   zoomPercent: 100,
 };
@@ -568,11 +576,11 @@ export const desktopApi = {
     }
   },
 
-  async openLaunchArgDocument(nextSessionId: number): Promise<DocumentPayload | null> {
+  async takePendingOpenedDocument(nextSessionId: number): Promise<PendingOpenedDocStep> {
     if (isTauriRuntime()) {
-      return invoke<DocumentPayload | null>('open_launch_arg_document', { nextSessionId });
+      return invoke<PendingOpenedDocStep>('take_pending_opened_document', { nextSessionId });
     }
-    return null;
+    return { status: 'empty', document: null, error: null, hasMore: false };
   },
 
   async createDocumentInWorkspace(
@@ -771,7 +779,27 @@ export const desktopApi = {
       return invoke<string | null>('pick_and_open_folder', { expectedSessionId });
     }
     if (expectedSessionId !== mockBackendSessionId) return null;
+    mockLastWorkspaceDir = '/workspace';
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('typora-lite:lastWorkspaceDir', '/workspace');
+      } catch {
+        // Ignore storage errors in restricted browser contexts.
+      }
+    }
     return '/workspace';
+  },
+
+  async restoreLastWorkspaceFolder(): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>('restore_last_workspace_folder');
+    }
+    const stored =
+      mockLastWorkspaceDir ??
+      (typeof localStorage !== 'undefined'
+        ? localStorage.getItem('typora-lite:lastWorkspaceDir')
+        : null);
+    return stored || null;
   },
 
   async pickAndReadDocument(nextSessionId: number): Promise<DocumentPayload | null> {
@@ -1085,20 +1113,44 @@ export const desktopApi = {
     const savedTheme =
       (typeof localStorage !== 'undefined' && localStorage.getItem('typora-lite:theme')) ||
       mockPersistedTheme;
+    let persistedUi = mockUiPrefs;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const rawUi = localStorage.getItem('typora-lite:uiPrefs');
+        if (rawUi) persistedUi = { ...mockUiPrefs, ...JSON.parse(rawUi) };
+      } catch {
+        // Ignore corrupt mock localStorage.
+      }
+    }
+    const savedWs =
+      mockLastWorkspaceDir ??
+      (typeof localStorage !== 'undefined'
+        ? localStorage.getItem('typora-lite:lastWorkspaceDir')
+        : null);
     return {
       recentFiles: [...mockRecentFiles],
+      lastWorkspaceDir: savedWs,
       theme: savedTheme,
-      ...mockUiPrefs,
+      ...persistedUi,
     };
   },
 
   async persistUiPreferences(params: {
     sidebarOpen: boolean;
     sidebarWidth: number;
+    folderPanelOpen: boolean;
+    folderPanelWidth: number;
     autoSave: boolean;
     zoomPercent: number;
   }): Promise<void> {
     mockUiPrefs = { ...params };
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('typora-lite:uiPrefs', JSON.stringify(params));
+      } catch {
+        // Ignore storage errors.
+      }
+    }
     if (isTauriRuntime()) {
       await invoke('persist_ui_preferences', params);
     }
@@ -1276,6 +1328,13 @@ export const desktopApi = {
     return () => {};
   },
 
+  async onExternalFilesOpened(handler: () => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<boolean>('app://open-external-files', () => handler());
+    }
+    return () => {};
+  },
+
   async openDroppedDocument(
     batchId: number,
     path: string,
@@ -1303,6 +1362,14 @@ export const desktopApi = {
     const batch = mockDroppedBatches.get(batchId);
     if (!batch || !batch.folders.delete(path)) {
       throw new Error('拒绝打开未经系统拖放授权的文件夹');
+    }
+    mockLastWorkspaceDir = path;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('typora-lite:lastWorkspaceDir', path);
+      } catch {
+        // Ignore storage errors.
+      }
     }
     return path;
   },

@@ -235,9 +235,23 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
             .separator()
             .item(&app_menu_quit)
             .build()?;
+        let window_menu = SubmenuBuilder::new(app, "窗口")
+            .item(&PredefinedMenuItem::minimize(app, Some("最小化"))?)
+            .item(&PredefinedMenuItem::maximize(app, Some("缩放"))?)
+            .separator()
+            .item(&PredefinedMenuItem::fullscreen(app, Some("切换全屏"))?)
+            .build()?;
         return Menu::with_items(
             app,
-            &[&app_menu, &file_menu, &edit_menu, &para_menu, &fmt_menu, &view_menu],
+            &[
+                &app_menu,
+                &file_menu,
+                &edit_menu,
+                &para_menu,
+                &fmt_menu,
+                &view_menu,
+                &window_menu,
+            ],
         );
     }
 

@@ -22,12 +22,18 @@ pub struct PrefsManager {
 pub struct UserPreferences {
     #[serde(default)]
     pub recent_files: Vec<String>,
+    #[serde(default)]
+    pub last_workspace_dir: Option<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_sidebar_open")]
     pub sidebar_open: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u32,
+    #[serde(default)]
+    pub folder_panel_open: bool,
+    #[serde(default = "default_folder_panel_width")]
+    pub folder_panel_width: u32,
     #[serde(default)]
     pub auto_save: bool,
     #[serde(default = "default_zoom_percent")]
@@ -46,6 +52,10 @@ fn default_sidebar_width() -> u32 {
     256
 }
 
+fn default_folder_panel_width() -> u32 {
+    248
+}
+
 fn default_zoom_percent() -> u32 {
     100
 }
@@ -54,9 +64,12 @@ impl Default for UserPreferences {
     fn default() -> Self {
         Self {
             recent_files: Vec::new(),
+            last_workspace_dir: None,
             theme: default_theme(),
             sidebar_open: default_sidebar_open(),
             sidebar_width: default_sidebar_width(),
+            folder_panel_open: false,
+            folder_panel_width: default_folder_panel_width(),
             auto_save: false,
             zoom_percent: default_zoom_percent(),
         }
@@ -203,6 +216,14 @@ impl PrefsManager {
         }
         updated.truncate(MAX_RECENT_FILES);
         prefs.recent_files = updated.clone();
+        if let Some(ref ws) = prefs.last_workspace_dir {
+            let pb = Path::new(ws);
+            if pb == old_base {
+                prefs.last_workspace_dir = Some(new_base.to_string_lossy().to_string());
+            } else if let Ok(rel) = pb.strip_prefix(old_base) {
+                prefs.last_workspace_dir = Some(new_base.join(rel).to_string_lossy().to_string());
+            }
+        }
         Self::write_unlocked(&prefs_path, &prefs)?;
         Ok(updated)
     }
@@ -234,6 +255,23 @@ impl PrefsManager {
             }
         });
         let out = prefs.recent_files.clone();
+        if let Some(ref ws) = prefs.last_workspace_dir {
+            let pb = Path::new(ws);
+            let matched = pb == target_base || pb.starts_with(target_base);
+            if matched {
+                let should_clear = if only_if_missing {
+                    matches!(
+                        fs::symlink_metadata(pb),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                    )
+                } else {
+                    true
+                };
+                if should_clear {
+                    prefs.last_workspace_dir = None;
+                }
+            }
+        }
         Self::write_unlocked(&prefs_path, &prefs)?;
         Ok(out)
     }
@@ -267,6 +305,8 @@ impl PrefsManager {
         app: &AppHandle,
         sidebar_open: bool,
         sidebar_width: u32,
+        folder_panel_open: bool,
+        folder_panel_width: u32,
         auto_save: bool,
         zoom_percent: u32,
     ) {
@@ -278,10 +318,52 @@ impl PrefsManager {
         };
         let mut prefs = Self::read_unlocked(&prefs_path);
         prefs.sidebar_open = sidebar_open;
-        prefs.sidebar_width = sidebar_width.clamp(200, 480);
+        prefs.sidebar_width = sidebar_width.clamp(150, 460);
+        prefs.folder_panel_open = folder_panel_open;
+        prefs.folder_panel_width = folder_panel_width.clamp(150, 440);
         prefs.auto_save = auto_save;
         prefs.zoom_percent = zoom_percent.clamp(80, 160);
         let _ = Self::write_unlocked(&prefs_path, &prefs);
+    }
+
+    pub fn get_last_workspace_dir(&self, app: &AppHandle) -> Option<String> {
+        let Ok(_g) = self.lock.lock() else {
+            return None;
+        };
+        let Ok(prefs_path) = resolve_prefs_file(app) else {
+            return None;
+        };
+        Self::read_unlocked(&prefs_path).last_workspace_dir
+    }
+
+    pub fn save_last_workspace_dir(&self, app: &AppHandle, dir_path: &Path) -> Result<(), String> {
+        let canonical = fs::canonicalize(dir_path)
+            .map_err(|e| format!("规范化工作区路径失败: {e}"))?;
+        if !canonical.is_dir() {
+            return Err("目标路径不是有效目录".to_string());
+        }
+        let _g = self
+            .lock
+            .lock()
+            .map_err(|_| "偏好存储锁异常".to_string())?;
+        let prefs_path = resolve_prefs_file(app)?;
+        let mut prefs = Self::read_unlocked(&prefs_path);
+        prefs.last_workspace_dir = Some(canonical.to_string_lossy().to_string());
+        Self::write_unlocked(&prefs_path, &prefs)
+    }
+
+    pub fn clear_last_workspace_dir(&self, app: &AppHandle) {
+        let Ok(_g) = self.lock.lock() else {
+            return;
+        };
+        let Ok(prefs_path) = resolve_prefs_file(app) else {
+            return;
+        };
+        let mut prefs = Self::read_unlocked(&prefs_path);
+        if prefs.last_workspace_dir.is_some() {
+            prefs.last_workspace_dir = None;
+            let _ = Self::write_unlocked(&prefs_path, &prefs);
+        }
     }
 
     pub fn is_exact_authorized_recent(&self, app: &AppHandle, canonical_str: &str) -> bool {
@@ -656,11 +738,21 @@ pub fn persist_ui_preferences(
     app: AppHandle,
     sidebar_open: bool,
     sidebar_width: u32,
+    folder_panel_open: bool,
+    folder_panel_width: u32,
     auto_save: bool,
     zoom_percent: u32,
     prefs_mgr: State<'_, PrefsManager>,
 ) {
-    prefs_mgr.save_ui_state(&app, sidebar_open, sidebar_width, auto_save, zoom_percent);
+    prefs_mgr.save_ui_state(
+        &app,
+        sidebar_open,
+        sidebar_width,
+        folder_panel_open,
+        folder_panel_width,
+        auto_save,
+        zoom_percent,
+    );
 }
 
 #[tauri::command]
@@ -787,5 +879,14 @@ mod tests {
 
         // Rejects CSS backslash identifier escape obfuscation
         assert!(sanitize_custom_theme_css("@\\69 mport 'https://evil.example/x.css';").is_err());
+    }
+
+    #[test]
+    fn deserializes_legacy_preferences_with_safe_folder_panel_defaults() {
+        let prefs: UserPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.last_workspace_dir, None);
+        assert!(!prefs.folder_panel_open);
+        assert_eq!(prefs.folder_panel_width, 248);
+        assert_eq!(prefs.sidebar_width, 256);
     }
 }

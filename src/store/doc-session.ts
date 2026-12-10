@@ -45,6 +45,7 @@ export interface OpenDocTab {
   revision: number;
   savedRevision: number;
   isDirty: boolean;
+  hasUncommittedDraft: boolean;
   richMutatedSinceSync: boolean;
   mode: EditorMode;
   anchorLine: number;
@@ -70,6 +71,7 @@ export interface DocSessionState {
   revision: number;
   savedRevision: number;
   isDirty: boolean;
+  hasUncommittedDraft: boolean;
   richMutatedSinceSync: boolean;
   mode: EditorMode;
   anchorLine: number;
@@ -252,6 +254,7 @@ export function getTabDisplayLabel(tab: OpenDocTab, allTabs: OpenDocTab[]): stri
 export class DocSessionStore {
   private state: DocSessionState;
   private listeners = new Set<() => void>();
+  private uncommittedDraftsByTab = new Map<string, Set<symbol>>();
   private tabSeq = 1;
   private untitledSeq = 1;
 
@@ -275,6 +278,7 @@ export class DocSessionStore {
         revision: 0,
         savedRevision: 0,
         isDirty: false,
+        hasUncommittedDraft: false,
         richMutatedSinceSync: false,
         mode: 'rich',
         anchorLine: 1,
@@ -319,6 +323,7 @@ export class DocSessionStore {
       revision: 0,
       savedRevision: 0,
       isDirty: false,
+      hasUncommittedDraft: false,
       richMutatedSinceSync: false,
       mode: 'rich',
       anchorLine: 1,
@@ -370,6 +375,7 @@ export class DocSessionStore {
       revision: active.revision,
       savedRevision: active.savedRevision,
       isDirty: active.isDirty,
+      hasUncommittedDraft: active.hasUncommittedDraft,
       richMutatedSinceSync: active.richMutatedSinceSync,
       mode: active.mode,
       anchorLine: active.anchorLine,
@@ -446,6 +452,7 @@ export class DocSessionStore {
     const otherTabs = this.state.tabs.filter((t) => t.tabId !== this.state.activeTabId);
     const idx = this.nextAvailableUntitledIndex(otherTabs);
     // Always allocate a brand-new tabId so tearing-down editor instances can never write into the reset tab!
+    this.uncommittedDraftsByTab.delete(this.state.activeTabId);
     const fresh = this.buildEmptyTab('', idx);
     const nextTabs = this.state.tabs.map((t) => (t.tabId === this.state.activeTabId ? fresh : t));
     this.emit(
@@ -505,6 +512,7 @@ export class DocSessionStore {
       };
     }
     const closedTab = this.state.tabs[idx];
+    this.uncommittedDraftsByTab.delete(tabId);
     if (this.state.tabs.length === 1) {
       const nextSessionId = explicitSessionIdIfSwitched ?? this.state.sessionId + 1;
       const fresh = this.buildEmptyTab('', 1);
@@ -582,6 +590,8 @@ export class DocSessionStore {
       const supersededToken =
         existing.docToken && existing.docToken !== doc.docToken ? existing.docToken : null;
       const refreshedTabId = `tab-${this.tabSeq++}`;
+      // Refreshing tabId remounts EditorWorkspace; drop old draft tokens so stale Symbols can never leak.
+      this.uncommittedDraftsByTab.delete(existing.tabId);
       const nextTabs = this.state.tabs.map((t) => {
         if (t.tabId === existing.tabId) {
           return {
@@ -590,6 +600,8 @@ export class DocSessionStore {
             path: doc.path,
             dirPath: doc.dirPath,
             docToken: doc.docToken,
+            hasUncommittedDraft: false,
+            isDirty: t.currentMarkdown !== t.rawBaseline,
           };
         }
         if (t.tabId === this.state.activeTabId && typeof options?.outgoingAnchorLine === 'number') {
@@ -636,6 +648,7 @@ export class DocSessionStore {
       revision: 0,
       savedRevision: 0,
       isDirty: false,
+      hasUncommittedDraft: false,
       richMutatedSinceSync: false,
       mode: forceSource ? 'source' : 'rich',
       anchorLine: 1,
@@ -681,6 +694,7 @@ export class DocSessionStore {
   }): void {
     const forceSource =
       doc.lineCount > LARGE_DOC_LINE_LIMIT || doc.byteLen > LARGE_DOC_BYTE_LIMIT;
+    this.uncommittedDraftsByTab.delete(this.state.activeTabId);
     this.updateActiveTab((tab) => {
       const nextRev = tab.revision + 1;
       return {
@@ -693,12 +707,42 @@ export class DocSessionStore {
         revision: nextRev,
         savedRevision: nextRev,
         isDirty: false,
+        hasUncommittedDraft: false,
         richMutatedSinceSync: false,
         mode: forceSource ? 'source' : tab.mode,
         toc: extractMarkdownToc(doc.content),
         stats: computeWordStats(doc.content),
       };
     });
+  }
+
+  setTabUncommittedDraft(tabId: string, token: symbol, dirty: boolean): void {
+    const target = this.getTabById(tabId);
+    if (!target) return;
+    let set = this.uncommittedDraftsByTab.get(tabId);
+    if (dirty) {
+      if (!set) {
+        set = new Set<symbol>();
+        this.uncommittedDraftsByTab.set(tabId, set);
+      }
+      set.add(token);
+    } else if (set) {
+      set.delete(token);
+      if (set.size === 0) {
+        this.uncommittedDraftsByTab.delete(tabId);
+      }
+    }
+    const nextHasDraft = (this.uncommittedDraftsByTab.get(tabId)?.size ?? 0) > 0;
+    const nextDirty = target.currentMarkdown !== target.rawBaseline || nextHasDraft;
+    if (nextHasDraft === target.hasUncommittedDraft && nextDirty === target.isDirty) {
+      return;
+    }
+    const nextTabs = this.state.tabs.map((tab) =>
+      tab.tabId === tabId
+        ? { ...tab, hasUncommittedDraft: nextHasDraft, isDirty: nextDirty }
+        : tab,
+    );
+    this.emit(this.composeStateWithTabs(this.state, nextTabs, this.state.activeTabId));
   }
 
   applyUserEdit(nextMarkdown: string, fromMode: EditorMode, targetTabId?: string): void {
@@ -710,12 +754,14 @@ export class DocSessionStore {
       const nextRevision = tab.revision + 1;
       const matchesBaseline = nextMarkdown === tab.rawBaseline;
       const savedRevision = matchesBaseline ? nextRevision : tab.savedRevision;
+      const hasDraft = (this.uncommittedDraftsByTab.get(tid)?.size ?? 0) > 0;
       return {
         ...tab,
         currentMarkdown: nextMarkdown,
         revision: nextRevision,
         savedRevision,
-        isDirty: !matchesBaseline,
+        isDirty: !matchesBaseline || hasDraft,
+        hasUncommittedDraft: hasDraft,
         richMutatedSinceSync: fromMode === 'rich' ? !matchesBaseline : tab.richMutatedSinceSync,
         toc: extractMarkdownToc(nextMarkdown),
         stats: computeWordStats(nextMarkdown),
@@ -724,9 +770,17 @@ export class DocSessionStore {
     this.emit(this.composeStateWithTabs(this.state, nextTabs, this.state.activeTabId));
   }
 
-  switchMode(targetMode: EditorMode, serializedFromRich?: string, anchorLine = 1): void {
-    if (targetMode === this.state.mode) return;
-    this.updateActiveTab((tab) => {
+  switchMode(
+    targetMode: EditorMode,
+    serializedFromRich?: string,
+    anchorLine = 1,
+    options?: { targetTabId?: string; statusNotice?: string | null },
+  ): void {
+    const targetTabId = options?.targetTabId ?? this.state.activeTabId;
+    const targetTab = this.getTabById(targetTabId);
+    if (!targetTab || targetMode === targetTab.mode) return;
+    const nextTabs = this.state.tabs.map((tab) => {
+      if (tab.tabId !== targetTabId) return tab;
       let nextMarkdown = tab.currentMarkdown;
       if (
         tab.mode === 'rich' &&
@@ -738,11 +792,13 @@ export class DocSessionStore {
       }
       const matchesBaseline = nextMarkdown === tab.rawBaseline;
       const savedRevision = matchesBaseline ? tab.revision : tab.savedRevision;
+      const hasDraft = (this.uncommittedDraftsByTab.get(targetTabId)?.size ?? 0) > 0;
       return {
         ...tab,
         currentMarkdown: nextMarkdown,
         savedRevision,
-        isDirty: !matchesBaseline,
+        isDirty: !matchesBaseline || hasDraft,
+        hasUncommittedDraft: hasDraft,
         richMutatedSinceSync: false,
         mode: targetMode,
         anchorLine: Math.max(1, anchorLine),
@@ -750,6 +806,11 @@ export class DocSessionStore {
         stats: computeWordStats(nextMarkdown),
       };
     });
+    const extra: Partial<DocSessionState> = {};
+    if (options && 'statusNotice' in options && targetTabId === this.state.activeTabId) {
+      extra.statusNotice = options.statusNotice ?? null;
+    }
+    this.emit(this.composeStateWithTabs({ ...this.state, ...extra }, nextTabs, this.state.activeTabId));
   }
 
   recordSaveSuccess(params: {
@@ -782,6 +843,7 @@ export class DocSessionStore {
       if (tab.tabId !== targetTabId) return tab;
       const matchesSavedContent = tab.currentMarkdown === params.savedSnapshot;
       const effectiveSavedRevision = matchesSavedContent ? tab.revision : params.savedRevision;
+      const hasDraft = (this.uncommittedDraftsByTab.get(targetTabId)?.size ?? 0) > 0;
       return {
         ...tab,
         path: params.path,
@@ -790,7 +852,8 @@ export class DocSessionStore {
         mtimeMs: params.mtimeMs,
         rawBaseline: params.savedSnapshot,
         savedRevision: effectiveSavedRevision,
-        isDirty: !matchesSavedContent,
+        isDirty: !matchesSavedContent || hasDraft,
+        hasUncommittedDraft: hasDraft,
       };
     });
 
@@ -813,6 +876,15 @@ export class DocSessionStore {
       ...this.state,
       workspaceDir: folderPath,
       folderPanelOpen: true,
+    });
+  }
+
+  restoreWorkspaceFolder(folderPath: string, openPanel: boolean): void {
+    if (this.state.workspaceDir) return;
+    this.emit({
+      ...this.state,
+      workspaceDir: folderPath,
+      folderPanelOpen: openPanel,
     });
   }
 
@@ -900,6 +972,8 @@ export class DocSessionStore {
   hydrateUiPreferences(prefs: {
     sidebarOpen?: boolean;
     sidebarWidth?: number;
+    folderPanelOpen?: boolean;
+    folderPanelWidth?: number;
     autoSave?: boolean;
     zoomPercent?: number;
   }): void {
@@ -911,6 +985,14 @@ export class DocSessionStore {
         typeof prefs.sidebarWidth === 'number'
           ? Math.max(150, Math.min(460, prefs.sidebarWidth))
           : this.state.sidebarWidth,
+      folderPanelOpen:
+        typeof prefs.folderPanelOpen === 'boolean'
+          ? prefs.folderPanelOpen
+          : this.state.folderPanelOpen,
+      folderPanelWidth:
+        typeof prefs.folderPanelWidth === 'number'
+          ? Math.max(150, Math.min(440, prefs.folderPanelWidth))
+          : this.state.folderPanelWidth,
       autoSave: typeof prefs.autoSave === 'boolean' ? prefs.autoSave : this.state.autoSave,
       zoomPercent:
         typeof prefs.zoomPercent === 'number'

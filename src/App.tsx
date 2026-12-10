@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   type CustomThemeItem,
-  type DocumentPayload,
   desktopApi,
   isMacPlatform,
   isTauriRuntime,
@@ -113,16 +112,9 @@ export function App() {
     );
     return run;
   }, []);
-  const startupInitRef = useRef<{
-    nextSessionForCli: number;
-    promise: Promise<
-      [
-        PromiseSettledResult<UserPreferences>,
-        PromiseSettledResult<CustomThemeItem[]>,
-        PromiseSettledResult<DocumentPayload | null>,
-      ]
-    >;
-  } | null>(null);
+  const startupInitRef = useRef<
+    Promise<[PromiseSettledResult<UserPreferences>, PromiseSettledResult<CustomThemeItem[]>]> | null
+  >(null);
   const [docSessionKey, setDocSessionKey] = useState(1);
 
   const [findOpen, setFindOpen] = useState(false);
@@ -135,14 +127,24 @@ export function App() {
   const [totalMatches, setTotalMatches] = useState(0);
 
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const shortcutsOpenRef = useRef(false);
+  shortcutsOpenRef.current = shortcutsOpen;
   const [licenseStatus, setLicenseStatus] = useState<LicenseStatusPayload | null>(null);
   const [licenseModalOpen, setLicenseModalOpen] = useState(false);
+  const licenseModalOpenRef = useRef(false);
+  licenseModalOpenRef.current = licenseModalOpen;
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
+  const [externalListenerReady, setExternalListenerReady] = useState(false);
+  const workspaceRestoredRef = useRef(false);
+  const persistedFolderOpenRef = useRef(false);
   const [folderRefreshSeq, setFolderRefreshSeq] = useState(0);
   const [closeConfirm, setCloseConfirm] = useState<{
     open: boolean;
     quitWholeApp: boolean;
     saving: boolean;
   }>({ open: false, quitWholeApp: false, saving: false });
+  const closeConfirmOpenRef = useRef(false);
+  closeConfirmOpenRef.current = closeConfirm.open;
   const [activeDialog, setActiveDialog] = useState<AppDialogRequest | null>(null);
   const activeDialogRef = useRef<{
     request: AppDialogRequest;
@@ -201,6 +203,8 @@ export function App() {
   const licenseLocked = Boolean(licenseStatus && !licenseStatus.allowed);
   const licenseLockedRef = useRef(licenseLocked);
   licenseLockedRef.current = licenseLocked;
+  const licenseAllowedRef = useRef(Boolean(licenseStatus?.allowed));
+  licenseAllowedRef.current = Boolean(licenseStatus?.allowed);
   const [ctxMenu, setCtxMenu] = useState<{ open: boolean; x: number; y: number; inTable: boolean }>({
     open: false,
     x: 0,
@@ -224,6 +228,8 @@ export function App() {
     void desktopApi.persistUiPreferences({
       sidebarOpen: snap.sidebarOpen,
       sidebarWidth: snap.sidebarWidth,
+      folderPanelOpen: snap.folderPanelOpen,
+      folderPanelWidth: snap.folderPanelWidth,
       autoSave: snap.autoSave,
       zoomPercent: snap.zoomPercent,
     });
@@ -257,27 +263,25 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     if (!startupInitRef.current) {
-      const nextSessionForCli = store.getState().sessionId + 1;
-      startupInitRef.current = {
-        nextSessionForCli,
-        promise: Promise.allSettled([
-          desktopApi.loadUserPreferences(),
-          desktopApi.listCustomThemes(),
-          desktopApi.openLaunchArgDocument(nextSessionForCli),
-        ]),
-      };
+      startupInitRef.current = Promise.allSettled([
+        desktopApi.loadUserPreferences(),
+        desktopApi.listCustomThemes(),
+      ]);
     }
-    const { nextSessionForCli, promise } = startupInitRef.current;
-    void promise.then(([prefsRes, themesRes, cliDocRes]) => {
+    void startupInitRef.current.then(([prefsRes, themesRes]) => {
       if (cancelled) return;
       const customList = themesRes.status === 'fulfilled' ? themesRes.value : [];
       store.setCustomThemes(customList);
       if (prefsRes.status === 'fulfilled') {
         const prefs = prefsRes.value;
         store.setRecentFiles(prefs.recentFiles || []);
+        persistedFolderOpenRef.current = Boolean(prefs.folderPanelOpen);
         store.hydrateUiPreferences({
           sidebarOpen: prefs.sidebarOpen,
           sidebarWidth: prefs.sidebarWidth,
+          // Keep drawer closed until workspace restore succeeds; preserve user width immediately.
+          folderPanelOpen: false,
+          folderPanelWidth: prefs.folderPanelWidth,
           autoSave: prefs.autoSave,
           zoomPercent: prefs.zoomPercent,
         });
@@ -289,15 +293,8 @@ export function App() {
           }
         }
       }
-      if (
-        cliDocRes.status === 'fulfilled' &&
-        cliDocRes.value &&
-        store.getState().sessionId < nextSessionForCli
-      ) {
-        store.loadOpenedDocument(cliDocRes.value, { explicitSessionId: nextSessionForCli });
-        setDocSessionKey((k) => k + 1);
-      }
       prefsHydratedRef.current = true;
+      setPrefsLoaded(true);
     });
     return () => {
       cancelled = true;
@@ -462,6 +459,14 @@ export function App() {
   const handleCloseTab = useCallback(
     (tabId: string): Promise<void> =>
       enqueueTabOp(async () => {
+        if (activeDialogRef.current !== null) return;
+        const currentTabs = store.getState().tabs;
+        // Last tab closes the window via the existing graceful close handshake (avoiding double prompts
+        // and never blocking enqueueTabOp while waiting for the close confirm modal).
+        if (currentTabs.length <= 1) {
+          void desktopApi.windowClose();
+          return;
+        }
         if (tabId === store.getState().activeTabId) {
           await editorRef.current?.waitUntilSettledAndSync();
         }
@@ -525,9 +530,25 @@ export function App() {
         store.getState().activeTabId === targetTabId ? store.getState().sessionId : null;
       const nextOp = saveChainRef.current.then(async () => {
         try {
-          const contentSnapshot = editorRef.current
-            ? await editorRef.current.waitUntilSettledAndSync(targetTabId)
-            : store.getTabById(targetTabId)?.currentMarkdown;
+          let contentSnapshot: string | undefined;
+          if (editorRef.current) {
+            if (silent) {
+              // Re-check uncommitted draft inside the save queue (before & after IME settle) so
+              // queued AutoSave never flushes a newly started HTML draft and breaks Esc cancel.
+              if (store.getTabById(targetTabId)?.hasUncommittedDraft) {
+                return false;
+              }
+              await editorRef.current.waitForImeSettled();
+              if (store.getTabById(targetTabId)?.hasUncommittedDraft) {
+                return false;
+              }
+              contentSnapshot = editorRef.current.syncNow(targetTabId);
+            } else {
+              contentSnapshot = await editorRef.current.waitUntilSettledAndSync(targetTabId);
+            }
+          } else {
+            contentSnapshot = store.getTabById(targetTabId)?.currentMarkdown;
+          }
           const tabSnap = store.getTabById(targetTabId);
           if (!tabSnap || typeof contentSnapshot !== 'string') {
             return false;
@@ -648,15 +669,26 @@ export function App() {
   );
 
   // Auto-Save: when enabled and editing an already-saved active tab, save quietly after 2s idle.
+  // Wait while an inline/HTML source draft is actively uncommitted so AutoSave never cancels Esc rollback.
   useEffect(() => {
-    if (!state.autoSave || !state.isDirty || !state.path) return;
+    if (!state.autoSave || !state.isDirty || !state.path || state.hasUncommittedDraft) return;
     const activeId = state.activeTabId;
     const timer = setTimeout(() => {
       if (closingTabIdsRef.current.has(activeId)) return;
+      if (store.getTabById(activeId)?.hasUncommittedDraft) return;
       void performSave(false, true, activeId);
     }, 2000);
     return () => clearTimeout(timer);
-  }, [state.activeTabId, state.autoSave, state.isDirty, state.path, state.revision, performSave]);
+  }, [
+    state.activeTabId,
+    state.autoSave,
+    state.hasUncommittedDraft,
+    state.isDirty,
+    state.path,
+    state.revision,
+    performSave,
+    store,
+  ]);
 
   const handleOpenByPath = useCallback(
     (path: string): Promise<void> => {
@@ -1021,6 +1053,20 @@ export function App() {
 
   const handleMenuAction = useCallback(
     async (actionId: string) => {
+      const inHtmlPreview = Boolean(
+        document.activeElement instanceof HTMLElement &&
+          document.activeElement.closest('[data-typora-html-preview]'),
+      );
+      if (
+        inHtmlPreview &&
+        (actionId === 'edit.undo' ||
+          actionId === 'edit.redo' ||
+          actionId.startsWith('para.') ||
+          actionId.startsWith('fmt.') ||
+          actionId.startsWith('table.'))
+      ) {
+        return;
+      }
       switch (actionId) {
         case 'file.new': {
           await enqueueTabOp(async () => {
@@ -1066,16 +1112,18 @@ export function App() {
           break;
         }
         case 'file.open_folder': {
-          try {
-            const expectedSessionId = store.getState().sessionId;
-            const folder = await desktopApi.pickAndOpenFolder(expectedSessionId);
-            if (folder && store.getState().sessionId === expectedSessionId) {
-              store.openWorkspaceFolder(folder);
-              persistUiPrefsNow();
+          await enqueueTabOp(async () => {
+            try {
+              const expectedSessionId = store.getState().sessionId;
+              const folder = await desktopApi.pickAndOpenFolder(expectedSessionId);
+              if (folder && store.getState().sessionId === expectedSessionId) {
+                store.openWorkspaceFolder(folder);
+                persistUiPrefsNow();
+              }
+            } catch (err) {
+              await showAlert(err instanceof Error ? err.message : String(err));
             }
-          } catch (err) {
-            await showAlert(err instanceof Error ? err.message : String(err));
-          }
+          });
           break;
         }
         case 'file.save':
@@ -1225,12 +1273,14 @@ export function App() {
           break;
         case 'view.show_files':
           store.ensureFilesVisible();
+          persistUiPrefsNow();
           if (!store.getState().workspaceDir) {
             await handleMenuAction('file.open_folder');
           }
           break;
         case 'view.toggle_folder_panel':
           store.toggleFolderPanel();
+          persistUiPrefsNow();
           break;
         case 'view.toggle_sidebar':
           store.toggleSidebar();
@@ -1332,6 +1382,7 @@ export function App() {
               );
               if (folder) {
                 store.openWorkspaceFolder(folder);
+                persistUiPrefsNow();
                 showTransientNotice(`已打开文件夹 ${getDisplayFileName(folder)}`);
               }
             } catch (err) {
@@ -1428,8 +1479,75 @@ export function App() {
         }
       });
     },
-    [enqueueTabOp, showAlert, showTransientNotice, store],
+    [enqueueTabOp, persistUiPrefsNow, showAlert, showTransientNotice, store],
   );
+
+  const drainExternalOpenedFilesBody = useCallback(async (): Promise<void> => {
+    for (let i = 0; i < 64; i++) {
+      if (!licenseAllowedRef.current) break;
+      await editorRef.current?.waitUntilSettledAndSync();
+      const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+      const sessionBefore = store.getState().sessionId;
+      const nextSid = sessionBefore + 1;
+      let step;
+      try {
+        step = await desktopApi.takePendingOpenedDocument(nextSid);
+      } catch (err) {
+        await showAlert(err instanceof Error ? err.message : String(err));
+        break;
+      }
+      if (step.status === 'empty' || step.status === 'deferred') {
+        break;
+      }
+      if (step.status === 'failed') {
+        if (step.error) {
+          await showAlert(step.error);
+        }
+        if (!step.hasMore) break;
+        continue;
+      }
+      if (step.document) {
+        if (store.getState().sessionId !== sessionBefore) {
+          await desktopApi.releaseClosedTab(step.document.docToken).catch(() => {});
+          break;
+        }
+        const { supersededToken } = store.loadOpenedDocument(step.document, {
+          explicitSessionId: nextSid,
+          outgoingAnchorLine: outgoingLine,
+        });
+        if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
+          await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
+        }
+        setDocSessionKey((k) => k + 1);
+      }
+      if (!step.hasMore) break;
+    }
+  }, [showAlert, store]);
+
+  const drainExternalOpenedFiles = useCallback((): Promise<void> => {
+    return enqueueTabOp(() => drainExternalOpenedFilesBody());
+  }, [drainExternalOpenedFilesBody, enqueueTabOp]);
+
+  // Deterministic startup sequence: prefs loaded + license explicitly allowed + external listener attached
+  // -> restore last workspace folder once -> drain queued CLI / macOS RunEvent::Opened files.
+  useEffect(() => {
+    if (!prefsLoaded || !externalListenerReady || !licenseStatus?.allowed) return;
+    void enqueueTabOp(async () => {
+      if (!workspaceRestoredRef.current) {
+        try {
+          const restoredDir = await desktopApi.restoreLastWorkspaceFolder();
+          if (restoredDir) {
+            store.restoreWorkspaceFolder(restoredDir, persistedFolderOpenRef.current);
+          }
+        } catch (err) {
+          console.error('[App] restore last workspace folder failed:', err);
+        } finally {
+          workspaceRestoredRef.current = true;
+        }
+      }
+      await drainExternalOpenedFilesBody();
+    });
+  }, [drainExternalOpenedFilesBody, enqueueTabOp, externalListenerReady, licenseStatus?.allowed, prefsLoaded, store]);
 
   const handleMenuActionRef = useRef(handleMenuAction);
   handleMenuActionRef.current = handleMenuAction;
@@ -1439,6 +1557,8 @@ export function App() {
   handleSelectTabRef.current = handleSelectTab;
   const handleNativeFileDropRef = useRef(handleNativeFileDrop);
   handleNativeFileDropRef.current = handleNativeFileDrop;
+  const drainExternalOpenedFilesRef = useRef(drainExternalOpenedFiles);
+  drainExternalOpenedFilesRef.current = drainExternalOpenedFiles;
 
   useEffect(() => {
     let disposed = false;
@@ -1448,10 +1568,34 @@ export function App() {
     let unlistenSaveClose: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
     let unlistenDragHover: (() => void) | undefined;
+    let unlistenExternalOpen: (() => void) | undefined;
 
     void desktopApi
       .onMenuAction((id) => {
+        if (id === 'file.close_tab') {
+          if (activeDialogRef.current !== null) return;
+          if (shortcutsOpenRef.current) {
+            setShortcutsOpen(false);
+            return;
+          }
+          if (licenseModalOpenRef.current && !licenseLockedRef.current) {
+            setLicenseModalOpen(false);
+            return;
+          }
+          if (licenseLockedRef.current || closeConfirmOpenRef.current) {
+            void desktopApi.windowClose();
+            return;
+          }
+        }
         if (licenseLockedRef.current && id !== 'help.license') return;
+        if (
+          activeDialogRef.current !== null ||
+          closeConfirmOpenRef.current ||
+          shortcutsOpenRef.current ||
+          licenseModalOpenRef.current
+        ) {
+          return;
+        }
         void handleMenuActionRef.current(id);
       })
       .then((fn) => {
@@ -1469,7 +1613,7 @@ export function App() {
               sessionId: snap.sessionId,
               revision: snap.revision,
               savedRevision: snap.savedRevision,
-              isDirty: false,
+              isDirty: snap.anyDirty,
               quitWholeApp,
             });
             return;
@@ -1564,6 +1708,21 @@ export function App() {
         else unlistenDragHover = fn;
       });
 
+    void desktopApi
+      .onExternalFilesOpened(() => {
+        if (!disposed && licenseAllowedRef.current && workspaceRestoredRef.current) {
+          void drainExternalOpenedFilesRef.current();
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlistenExternalOpen = fn;
+        setExternalListenerReady(true);
+      });
+
     return () => {
       disposed = true;
       unlistenMenu?.();
@@ -1572,6 +1731,7 @@ export function App() {
       unlistenSaveClose?.();
       unlistenDrop?.();
       unlistenDragHover?.();
+      unlistenExternalOpen?.();
     };
   }, [store]);
 
@@ -1644,8 +1804,21 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (licenseLocked || closeConfirm.open || activeDialog !== null || shortcutsOpen || licenseModalOpen)
+      if (activeDialog !== null || shortcutsOpen || licenseModalOpen) return;
+      if (closeConfirm.open) {
+        if ((e.metaKey || e.ctrlKey) && (e.key === 'w' || e.key === 'W') && !e.shiftKey && !e.altKey) {
+          e.preventDefault();
+          void desktopApi.windowClose();
+        }
         return;
+      }
+      if (licenseLocked) {
+        if ((e.metaKey || e.ctrlKey) && (e.key === 'w' || e.key === 'W') && !e.shiftKey && !e.altKey) {
+          e.preventDefault();
+          void desktopApi.windowClose();
+        }
+        return;
+      }
       if (e.defaultPrevented) return;
       if (e.key === 'F1') {
         e.preventDefault();
@@ -1659,7 +1832,7 @@ export function App() {
           (activeEl.tagName === 'INPUT' ||
             activeEl.tagName === 'TEXTAREA' ||
             activeEl.closest(
-              '.typora-codeblock, .typora-math-block, .typora-math-inline, .typora-link-popover, .find-replace-bar, .folder-drawer',
+              '.typora-codeblock, .typora-math-block, .typora-math-inline, .typora-html-node, .typora-link-popover, .find-replace-bar, .folder-drawer',
             )),
       );
 
@@ -2073,22 +2246,11 @@ export function App() {
         locked={licenseLocked}
         status={licenseStatus}
         onActivated={(next) => {
-          const wasLocked = licenseLockedRef.current;
+          licenseLockedRef.current = !next.allowed;
+          licenseAllowedRef.current = Boolean(next.allowed);
           setLicenseStatus(next);
           setLicenseModalOpen(false);
           showTransientNotice(`激活成功（编号 ${next.licenseId ?? ''}，${next.expireDate ?? '永久授权'}）`);
-          if (wasLocked) {
-            const retrySid = store.getState().sessionId + 1;
-            void desktopApi
-              .openLaunchArgDocument(retrySid)
-              .then((doc) => {
-                if (doc && store.getState().sessionId < retrySid) {
-                  store.loadOpenedDocument(doc, { explicitSessionId: retrySid });
-                  setDocSessionKey((k) => k + 1);
-                }
-              })
-              .catch(() => {});
-          }
         }}
         onClose={() => setLicenseModalOpen(false)}
       />
@@ -2157,8 +2319,12 @@ export function App() {
           activePath={state.path}
           openTabs={state.tabs}
           refreshSeq={folderRefreshSeq}
-          onClose={() => store.setFolderPanelOpen(false)}
+          onClose={() => {
+            store.setFolderPanelOpen(false);
+            persistUiPrefsNow();
+          }}
           onResizeWidth={(w) => store.setFolderPanelWidth(clampPanelWidth(w, 'right'))}
+          onResizeCommit={persistUiPrefsNow}
           onOpenFilePath={(p) => void handleOpenByPath(p)}
           onCreateNoteInDir={handleCreateNoteInDir}
           onCreateFolderInDir={handleCreateFolderInDir}

@@ -24,6 +24,7 @@ interface FolderDrawerProps {
   refreshSeq?: number;
   onClose: () => void;
   onResizeWidth: (width: number) => void;
+  onResizeCommit?: () => void;
   onOpenFilePath: (path: string) => void;
   onCreateNoteInDir: (parentDir: string, fileName: string) => Promise<boolean>;
   onCreateFolderInDir: (parentDir: string, folderName: string) => Promise<boolean>;
@@ -51,6 +52,7 @@ export function FolderDrawer({
   refreshSeq = 0,
   onClose,
   onResizeWidth,
+  onResizeCommit,
   onOpenFilePath,
   onCreateNoteInDir,
   onCreateFolderInDir,
@@ -325,6 +327,7 @@ export function FolderDrawer({
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      onResizeCommit?.();
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);

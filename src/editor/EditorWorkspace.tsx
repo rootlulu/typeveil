@@ -9,6 +9,7 @@ export interface EditorWorkspaceHandle {
   syncNow: (expectedTabId?: string) => string;
   getCurrentAnchorLine: () => number;
   waitUntilEditorReady: () => Promise<void>;
+  waitForImeSettled: () => Promise<void>;
   waitUntilSettledAndSync: (expectedTabId?: string) => Promise<string>;
   toggleSourceMode: () => Promise<void>;
   getExportHtml: (
@@ -87,6 +88,14 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
       let cancelled = false;
       let localRich: MilkdownHeadlessController | null = null;
       let localSource: SourceCm6Controller | null = null;
+      const mountDraftTokens = new Set<symbol>();
+      const clearMountDraftTokens = () => {
+        if (mountDraftTokens.size === 0) return;
+        for (const tok of Array.from(mountDraftTokens)) {
+          store.setTabUncommittedDraft(ownerTabId, tok, false);
+        }
+        mountDraftTokens.clear();
+      };
 
       const ownerTabId = activeTabId;
 
@@ -114,64 +123,116 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
                 if (cancelled) return;
                 pasteHandlerRef.current(file, ownerTabId);
               },
+              onDraftDirtyChange: (token, dirty) => {
+                if (cancelled) return;
+                if (dirty) mountDraftTokens.add(token);
+                else mountDraftTokens.delete(token);
+                store.setTabUncommittedDraft(ownerTabId, token, dirty);
+              },
             });
             localRich = controller;
             try {
               await controller.init();
-              if (cancelled) {
-                localRich = null;
-                await controller.destroy();
-                return;
-              }
-              richRef.current = controller;
-              mountedTabIdRef.current = ownerTabId;
-              if (searchSpecRef.current?.query) {
-                onSearchStatsRef.current(controller.applySearch(searchSpecRef.current, false));
-              } else {
-                controller.focus();
-              }
-            } catch {
+            } catch (initErr) {
+              console.error('[EditorWorkspace] rich editor create failed:', initErr);
               localRich = null;
-              await controller.destroy();
-            }
-          } else {
-            const controller = new SourceCm6Controller(mountEl, {
-              initialMarkdown: tabSnap.currentMarkdown,
-              anchorLine: tabSnap.anchorLine,
-              imeGuard,
-              isTypewriterEnabled: () => store.getState().typewriterMode,
-              onUserMarkdownChange: (md) => {
-                if (cancelled) return;
-                store.applyUserEdit(md, 'source', ownerTabId);
-              },
-              onActiveLineChange: (line) => {
-                if (cancelled) return;
-                const toc = store.getTabById(ownerTabId)?.toc ?? [];
-                if (toc.length === 0) return;
-                let activeIdx = 0;
-                for (let i = 0; i < toc.length; i++) {
-                  if (toc[i].line <= line) activeIdx = i;
-                  else break;
+              if (richRef.current === controller) richRef.current = null;
+              if (mountedTabIdRef.current === ownerTabId) mountedTabIdRef.current = null;
+              try {
+                await controller.destroy();
+              } catch (destroyErr) {
+                console.error('[EditorWorkspace] rich editor destroy failed:', destroyErr);
+              }
+              clearMountDraftTokens();
+              if (!cancelled) {
+                const latestTab = store.getTabById(ownerTabId);
+                if (latestTab && latestTab.mode === 'rich') {
+                  store.switchMode('source', undefined, latestTab.anchorLine, {
+                    targetTabId: ownerTabId,
+                    statusNotice: '富文本渲染失败，已自动切换至源码模式',
+                  });
                 }
-                store.setActiveHeadingIndex(activeIdx, ownerTabId);
-              },
-              onPasteImageFile: (file) => {
-                if (cancelled) return;
-                pasteHandlerRef.current(file, ownerTabId);
-              },
-            });
-            localSource = controller;
-            sourceRef.current = controller;
+              }
+              return;
+            }
+            if (cancelled) {
+              localRich = null;
+              try {
+                await controller.destroy();
+              } catch (destroyErr) {
+                console.error('[EditorWorkspace] rich editor cancel destroy failed:', destroyErr);
+              }
+              return;
+            }
+            richRef.current = controller;
             mountedTabIdRef.current = ownerTabId;
             if (searchSpecRef.current?.query) {
-              onSearchStatsRef.current(controller.applySearch(searchSpecRef.current, false));
+              try {
+                onSearchStatsRef.current(controller.applySearch(searchSpecRef.current, false));
+              } catch (searchErr) {
+                console.error('[EditorWorkspace] rich editor initial search failed:', searchErr);
+              }
+            } else {
+              try {
+                controller.focus();
+              } catch (focusErr) {
+                console.error('[EditorWorkspace] rich editor focus failed:', focusErr);
+              }
+            }
+          } else {
+            try {
+              const controller = new SourceCm6Controller(mountEl, {
+                initialMarkdown: tabSnap.currentMarkdown,
+                anchorLine: tabSnap.anchorLine,
+                imeGuard,
+                isTypewriterEnabled: () => store.getState().typewriterMode,
+                onUserMarkdownChange: (md) => {
+                  if (cancelled) return;
+                  store.applyUserEdit(md, 'source', ownerTabId);
+                },
+                onActiveLineChange: (line) => {
+                  if (cancelled) return;
+                  const toc = store.getTabById(ownerTabId)?.toc ?? [];
+                  if (toc.length === 0) return;
+                  let activeIdx = 0;
+                  for (let i = 0; i < toc.length; i++) {
+                    if (toc[i].line <= line) activeIdx = i;
+                    else break;
+                  }
+                  store.setActiveHeadingIndex(activeIdx, ownerTabId);
+                },
+                onPasteImageFile: (file) => {
+                  if (cancelled) return;
+                  pasteHandlerRef.current(file, ownerTabId);
+                },
+              });
+              localSource = controller;
+              sourceRef.current = controller;
+              mountedTabIdRef.current = ownerTabId;
+              if (searchSpecRef.current?.query) {
+                try {
+                  onSearchStatsRef.current(controller.applySearch(searchSpecRef.current, false));
+                } catch (searchErr) {
+                  console.error('[EditorWorkspace] source editor initial search failed:', searchErr);
+                }
+              }
+            } catch (sourceErr) {
+              console.error('[EditorWorkspace] source editor create failed:', sourceErr);
+              localSource = null;
+              if (mountedTabIdRef.current === ownerTabId) mountedTabIdRef.current = null;
+              if (!cancelled && store.getState().activeTabId === ownerTabId) {
+                store.setStatusNotice('源码编辑器初始化失败');
+              }
             }
           }
         })
-        .catch(() => {});
+        .catch((lifecycleErr) => {
+          console.error('[EditorWorkspace] lifecycle queue error:', lifecycleErr);
+        });
 
       return () => {
         cancelled = true;
+        clearMountDraftTokens();
         if (mountedTabIdRef.current === ownerTabId) {
           mountedTabIdRef.current = null;
         }
@@ -188,7 +249,9 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
               localRich = null;
             }
           })
-          .catch(() => {});
+          .catch((teardownErr) => {
+            console.error('[EditorWorkspace] lifecycle teardown error:', teardownErr);
+          });
       };
     }, [store, activeTabId, docSessionKey, mode]);
 
@@ -224,6 +287,10 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           await lifecycleQueueRef.current;
         },
 
+        async waitForImeSettled() {
+          await imeGuardRef.current?.waitForSettled();
+        },
+
         async waitUntilSettledAndSync(expectedTabId?: string) {
           await imeGuardRef.current?.waitForSettled();
           return syncNowInternal(expectedTabId);
@@ -237,7 +304,13 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
               const snap = store.getState();
               if (snap.mode === 'rich') {
                 const serialized = snap.richMutatedSinceSync ? effectiveMd : undefined;
-                const approxLine = richRef.current ? richRef.current.getApproxBlockIndex() : 1;
+                const activeHeadingLine = snap.toc[snap.activeHeadingIndex]?.line;
+                const approxLine =
+                  typeof activeHeadingLine === 'number' && activeHeadingLine >= 1
+                    ? activeHeadingLine
+                    : richRef.current
+                      ? richRef.current.getApproxBlockIndex()
+                      : 1;
                 store.switchMode('source', serialized, approxLine);
               } else {
                 const curLine = sourceRef.current ? sourceRef.current.getCurrentLine() : 1;
@@ -365,16 +438,34 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         className="editor-scroll-viewport"
         data-testid="editor-viewport"
         onMouseDown={(e) => {
+          if (e.button !== 0) return;
+          const el = e.currentTarget;
+          const rect = el.getBoundingClientRect();
+          // Never intercept clicks/drags on native vertical or horizontal scrollbar tracks.
+          if (
+            e.clientX >= rect.left + el.clientLeft + el.clientWidth ||
+            e.clientY >= rect.top + el.clientTop + el.clientHeight
+          ) {
+            return;
+          }
           const target = e.target as HTMLElement | null;
           if (!target) return;
           if (
-            target === e.currentTarget ||
+            target === el ||
             target === containerRef.current ||
             target.classList.contains('typora-source-host')
           ) {
             e.preventDefault();
-            if (richRef.current) richRef.current.focus();
-            else if (sourceRef.current) sourceRef.current.focus();
+            if (richRef.current) {
+              richRef.current.focus();
+            } else if (sourceRef.current) {
+              sourceRef.current.placeCursorFromMarginClick(
+                e.clientX,
+                e.clientY,
+                e.shiftKey,
+                true,
+              );
+            }
           }
         }}
       >

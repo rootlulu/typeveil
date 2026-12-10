@@ -413,7 +413,7 @@ class MathInlineNodeView implements NodeView {
   stopEvent(e: Event): boolean {
     if (!this.inputEl) return false;
     if (e instanceof KeyboardEvent && (e.metaKey || e.ctrlKey)) {
-      if (['s', 'S', '/', 'p', 'P', 'f', 'F'].includes(e.key)) return false;
+      if (['s', 'S', '/', 'p', 'P', 'f', 'F', 'w', 'W'].includes(e.key)) return false;
     }
     return true;
   }
@@ -657,7 +657,7 @@ class MathBlockNodeView implements NodeView {
   stopEvent(e: Event): boolean {
     if (!this.editing) return false;
     if (e instanceof KeyboardEvent && (e.metaKey || e.ctrlKey)) {
-      if (['s', 'S', '/', 'p', 'P', 'f', 'F'].includes(e.key)) return false;
+      if (['s', 'S', '/', 'p', 'P', 'f', 'F', 'w', 'W'].includes(e.key)) return false;
     }
     return true;
   }

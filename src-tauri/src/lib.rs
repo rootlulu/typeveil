@@ -12,11 +12,12 @@ pub mod window_setup;
 use commands::fs_atomic::{
     activate_open_tab, check_external_change, copy_dropped_image, create_document_in_workspace,
     create_folder_in_workspace, delete_workspace_entry, export_standalone_html, list_workspace_dir,
-    open_dropped_document, open_dropped_folder, open_launch_arg_document, peek_current_document,
+    open_dropped_document, open_dropped_folder, peek_current_document,
     pick_and_copy_local_image, pick_and_open_folder, pick_and_read_document, read_document_by_path,
     release_closed_tab, release_dropped_batch, rename_workspace_entry, reset_document_scope,
-    resolve_export_images_base64, reveal_in_file_manager, open_external_url, save_document_atomic,
-    save_pasted_image, DroppedPathAllowlist, SingleWindowSaveLock,
+    resolve_export_images_base64, restore_last_workspace_folder, reveal_in_file_manager,
+    open_external_url, save_document_atomic, save_pasted_image, take_pending_opened_document,
+    DroppedPathAllowlist, PendingOpenedFiles, SingleWindowSaveLock,
 };
 use commands::prefs::{
     clear_recent_files, get_themes_folder_path, list_custom_themes, load_user_preferences,
@@ -29,7 +30,7 @@ use protocol::mdasset::{handle_mdasset_request, MdAssetRegistry};
 use tauri::{Emitter, Manager, RunEvent};
 use window_setup::{
     cancel_close_prompt, confirm_force_close, create_main_window, finish_close_precheck,
-    sync_dirty_state, CloseCheckEventPayload, CloseHandshakeStep, WindowLifecycleRegistry,
+    handle_close_request_step, sync_dirty_state, WindowLifecycleRegistry,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -48,6 +49,7 @@ pub fn run() {
         .manage(LicenseManager::default())
         .manage(lifecycle)
         .manage(dropped_allowlist)
+        .manage(PendingOpenedFiles::default())
         .register_uri_scheme_protocol("mdasset", move |ctx, request| {
             handle_mdasset_request(&asset_for_scheme, ctx.webview_label(), request)
         })
@@ -66,7 +68,7 @@ pub fn run() {
             reset_document_scope,
             activate_open_tab,
             release_closed_tab,
-            open_launch_arg_document,
+            take_pending_opened_document,
             open_dropped_document,
             open_dropped_folder,
             copy_dropped_image,
@@ -79,6 +81,7 @@ pub fn run() {
             delete_workspace_entry,
             pick_and_copy_local_image,
             pick_and_open_folder,
+            restore_last_workspace_folder,
             pick_and_read_document,
             read_document_by_path,
             open_recent_document,
@@ -108,34 +111,33 @@ pub fn run() {
         .expect("error while building Typora Lite");
 
     app.run(|app_handle, event| {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let RunEvent::Opened { urls } = event {
+            let file_paths: Vec<std::path::PathBuf> = urls
+                .into_iter()
+                .filter_map(|url| url.to_file_path().ok())
+                .collect();
+            if !file_paths.is_empty() {
+                if let Some(pending) = app_handle.try_state::<PendingOpenedFiles>() {
+                    if pending.enqueue_external_paths(&file_paths) > 0 {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                            let _ = win.emit("app://open-external-files", true);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let RunEvent::ExitRequested { api, code, .. } = event {
             if code.is_none() {
                 if let (Some(lc), Some(win)) = (
                     app_handle.try_state::<WindowLifecycleRegistry>(),
                     app_handle.get_webview_window("main"),
                 ) {
-                    match lc.begin_close_handshake(win.label()) {
-                        CloseHandshakeStep::AllowImmediate => {}
-                        CloseHandshakeStep::RefocusConfirmDialog => {
-                            api.prevent_exit();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                            let _ = win.emit("app://show-close-confirm", true);
-                        }
-                        CloseHandshakeStep::AlreadyInProgress => {
-                            api.prevent_exit();
-                        }
-                        CloseHandshakeStep::AskFrontendFlush(handshake_id) => {
-                            api.prevent_exit();
-                            let payload = CloseCheckEventPayload {
-                                handshake_id,
-                                quit_whole_app: true,
-                            };
-                            if win.emit("app://request-close-check", payload).is_err() {
-                                lc.approve_force_close(win.label());
-                                app_handle.exit(0);
-                            }
-                        }
+                    if !handle_close_request_step(app_handle, &win, &lc, true) {
+                        api.prevent_exit();
                     }
                 }
             }

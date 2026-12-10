@@ -215,6 +215,25 @@ impl MdAssetRegistry {
         inherit_workspace_root: bool,
         promote_active: bool,
     ) -> Result<String, String> {
+        self.authorize_verified_document_with_dir_id(
+            window_label,
+            canonical_doc_path,
+            canonical_dir,
+            None,
+            inherit_workspace_root,
+            promote_active,
+        )
+    }
+
+    pub fn authorize_verified_document_with_dir_id(
+        &self,
+        window_label: &str,
+        canonical_doc_path: PathBuf,
+        canonical_dir: PathBuf,
+        verified_dir_id: Option<VerifiedNodeId>,
+        inherit_workspace_root: bool,
+        promote_active: bool,
+    ) -> Result<String, String> {
         let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let doc_token = format!("doc-{pid:x}-{seq:x}");
@@ -239,7 +258,16 @@ impl MdAssetRegistry {
         };
         let root_changed = entry.workspace_root.as_ref() != Some(&next_ws);
         if root_changed || entry.workspace_root_id.is_none() {
-            let root_id = VerifiedNodeId::from_dir_path_nofollow(&next_ws)?;
+            // Bind handle-verified dir_id directly when the workspace root is the opened doc's parent;
+            // never overwrite an existing ancestor workspace_root_id with a child dir_id.
+            let root_id = if next_ws == canonical_dir {
+                match verified_dir_id {
+                    Some(id) if id.is_dir => id,
+                    _ => VerifiedNodeId::from_dir_path_nofollow(&next_ws)?,
+                }
+            } else {
+                VerifiedNodeId::from_dir_path_nofollow(&next_ws)?
+            };
             entry.workspace_root = Some(next_ws);
             entry.workspace_root_id = Some(root_id);
         }

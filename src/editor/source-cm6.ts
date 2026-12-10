@@ -2,7 +2,7 @@ import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from
 import { markdown } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
 import { EditorState, StateField } from '@codemirror/state';
-import { Decoration, type DecorationSet, EditorView, keymap, lineNumbers } from '@codemirror/view';
+import { Decoration, type DecorationSet, drawSelection, EditorView, keymap, lineNumbers } from '@codemirror/view';
 import { COMMON_EDITOR_CONTENT_ATTRS, minimalCmBaseTheme, typoraSyntaxHighlight } from './cm6-theme';
 import type { ImeAndInputGuard } from './ime-guard';
 import type { RichOrSourceCommand } from './milkdown-headless';
@@ -51,7 +51,10 @@ export class SourceCm6Controller {
   private mountEl: HTMLElement;
   private callbacks: SourceCm6Callbacks;
   private typewriterRaf: number | null = null;
+  private scrollAlignRaf: number | null = null;
+  private suppressScrollSyncUntil = 0;
   private detachKeyListener: (() => void) | null = null;
+  private detachMarginDrag: (() => void) | null = null;
   private destroyed = false;
 
   constructor(mountEl: HTMLElement, callbacks: SourceCm6Callbacks) {
@@ -66,6 +69,7 @@ export class SourceCm6Controller {
       doc: callbacks.initialMarkdown,
       extensions: [
         lineNumbers(),
+        drawSelection(),
         history(),
         EditorView.lineWrapping,
         EditorView.contentAttributes.of(COMMON_EDITOR_CONTENT_ATTRS),
@@ -109,18 +113,31 @@ export class SourceCm6Controller {
       this.scheduleTypewriterScroll();
     };
     const viewport = mountEl.parentElement;
+    const clearProgrammaticLock = () => {
+      this.suppressScrollSyncUntil = 0;
+    };
     const onViewportScroll = () => {
       if (this.destroyed) return;
+      if (Date.now() < this.suppressScrollSyncUntil) return;
       const vp = this.mountEl.parentElement;
       if (!vp) return;
       try {
-        const docOffset = vp.getBoundingClientRect().top + 72 - this.view.documentTop;
+        const docOffset = vp.getBoundingClientRect().top + 36 - this.view.documentTop;
         const block = this.view.lineBlockAtHeight(Math.max(0, docOffset));
         const topLine = this.view.state.doc.lineAt(block.from).number;
         this.callbacks.onActiveLineChange(topLine);
       } catch {
         // Ignore measurement errors during unmount.
       }
+    };
+    // Allow clicking or Shift-clicking inside the line-number gutter to place/extend cursor on that exact line
+    // without native WebKit selection snapping unpredictably across lines.
+    const onGutterMouseDown = (ev: MouseEvent) => {
+      if (ev.button !== 0) return;
+      const target = ev.target instanceof HTMLElement ? ev.target : null;
+      if (!target?.closest('.cm-gutters')) return;
+      ev.preventDefault();
+      this.placeCursorFromMarginClick(ev.clientX, ev.clientY, ev.shiftKey, true);
     };
     const onPaste = (ev: ClipboardEvent) => {
       if (!this.callbacks.onPasteImageFile) return;
@@ -135,16 +152,24 @@ export class SourceCm6Controller {
       }
     };
     wrapper.addEventListener('keyup', onKeyActivity);
+    wrapper.addEventListener('mousedown', onGutterMouseDown, true);
     wrapper.addEventListener('paste', onPaste, true);
     viewport?.addEventListener('scroll', onViewportScroll, { passive: true });
+    viewport?.addEventListener('wheel', clearProgrammaticLock, { passive: true });
+    viewport?.addEventListener('pointerdown', clearProgrammaticLock, { passive: true });
+    viewport?.addEventListener('touchstart', clearProgrammaticLock, { passive: true });
     this.detachKeyListener = () => {
       wrapper.removeEventListener('keyup', onKeyActivity);
+      wrapper.removeEventListener('mousedown', onGutterMouseDown, true);
       wrapper.removeEventListener('paste', onPaste, true);
       viewport?.removeEventListener('scroll', onViewportScroll);
+      viewport?.removeEventListener('wheel', clearProgrammaticLock);
+      viewport?.removeEventListener('pointerdown', clearProgrammaticLock);
+      viewport?.removeEventListener('touchstart', clearProgrammaticLock);
     };
 
     this.scrollToLine(callbacks.anchorLine);
-    this.view.focus();
+    this.focusWithoutScroll();
   }
 
   private scheduleTypewriterScroll(): void {
@@ -195,12 +220,134 @@ export class SourceCm6Controller {
     return this.view.state.doc.lineAt(head).number;
   }
 
+  private focusWithoutScroll(): void {
+    if (this.destroyed) return;
+    const vp = this.mountEl.parentElement;
+    const prevTop = vp ? vp.scrollTop : 0;
+    const prevLeft = vp ? vp.scrollLeft : 0;
+    // Use CodeMirror's `view.focus()` so DOM selection & Safari/WKWebView workarounds run cleanly,
+    // then restore outer viewport scroll in case WebKit scrolled on focus.
+    this.view.focus();
+    if (vp) {
+      if (vp.scrollTop !== prevTop) vp.scrollTop = prevTop;
+      if (vp.scrollLeft !== prevLeft) vp.scrollLeft = prevLeft;
+    }
+  }
+
+  private resolvePosFromClientPoint(clientX: number, clientY: number): number | null {
+    const contentRect = this.view.contentDOM.getBoundingClientRect();
+    if (contentRect.width <= 0 || contentRect.height <= 0) return null;
+    if (clientY < contentRect.top) return 0;
+    if (clientY > contentRect.bottom) return this.view.state.doc.length;
+    const clampedX =
+      clientX <= contentRect.left
+        ? contentRect.left
+        : clientX >= contentRect.right
+          ? contentRect.right
+          : clientX;
+    // `precise = false` resolves directly to the exact wrapped visual line start/end without jumping to logical line boundaries.
+    const pos = this.view.posAtCoords({ x: clampedX, y: clientY }, false);
+    if (pos !== null) {
+      return pos;
+    }
+    const docOffset = Math.max(0, clientY - this.view.documentTop);
+    const block = this.view.lineBlockAtHeight(docOffset);
+    const line = this.view.state.doc.lineAt(block.from);
+    return clientX <= contentRect.left ? line.from : line.to;
+  }
+
+  /**
+   * Maps a click or drag starting in the outer left/right margin, `.paper-column` padding,
+   * or line-number gutter to exact CodeMirror positions without yanking scroll back to the old cursor.
+   */
+  placeCursorFromMarginClick(
+    clientX: number,
+    clientY: number,
+    extendSelection = false,
+    allowDrag = true,
+  ): void {
+    if (this.destroyed) return;
+    this.detachMarginDrag?.();
+    this.detachMarginDrag = null;
+
+    const targetPos = this.resolvePosFromClientPoint(clientX, clientY);
+    if (targetPos !== null) {
+      const anchor = extendSelection ? this.view.state.selection.main.anchor : targetPos;
+      this.suppressScrollSyncUntil = Date.now() + 200;
+      this.view.dispatch({
+        selection: anchor === targetPos ? { anchor } : { anchor, head: targetPos },
+      });
+
+      if (allowDrag) {
+        const onMove = (mv: MouseEvent) => {
+          if (this.destroyed) return;
+          if ((mv.buttons & 1) === 0) {
+            cleanup();
+            return;
+          }
+          const head = this.resolvePosFromClientPoint(mv.clientX, mv.clientY);
+          if (head === null) return;
+          const clampedAnchor = Math.min(anchor, this.view.state.doc.length);
+          this.view.dispatch({
+            selection:
+              clampedAnchor === head
+                ? { anchor: clampedAnchor }
+                : { anchor: clampedAnchor, head },
+          });
+        };
+        const cleanup = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', cleanup);
+          window.removeEventListener('blur', cleanup);
+          if (this.detachMarginDrag === cleanup) {
+            this.detachMarginDrag = null;
+          }
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', cleanup);
+        window.addEventListener('blur', cleanup);
+        this.detachMarginDrag = cleanup;
+      }
+    }
+    this.focusWithoutScroll();
+  }
+
   scrollToLine(lineNumber: number): void {
+    if (this.destroyed) return;
     const clamped = Math.max(1, Math.min(lineNumber, this.view.state.doc.lines));
     const line = this.view.state.doc.line(clamped);
+    this.suppressScrollSyncUntil = Date.now() + 350;
+
+    const alignViewportToLine = () => {
+      if (this.destroyed) return;
+      const vp = this.mountEl.parentElement;
+      if (!vp) return;
+      try {
+        const block = this.view.lineBlockAt(line.from);
+        const vpRect = vp.getBoundingClientRect();
+        const targetScreenY = this.view.documentTop + block.top;
+        const delta = targetScreenY - (vpRect.top + 24);
+        if (Math.abs(delta) > 2) {
+          vp.scrollTop = Math.max(0, vp.scrollTop + delta);
+        }
+      } catch {
+        // Ignore measurement errors during unmount.
+      }
+    };
+
     this.view.dispatch({
       selection: { anchor: line.from },
-      effects: EditorView.scrollIntoView(line.from, { y: 'start' }),
+      effects: EditorView.scrollIntoView(line.from, { y: 'start', yMargin: 24 }),
+    });
+    alignViewportToLine();
+
+    // Second pass after CodeMirror measures newly rendered wrapped lines in the target viewport.
+    if (this.scrollAlignRaf !== null) {
+      cancelAnimationFrame(this.scrollAlignRaf);
+    }
+    this.scrollAlignRaf = requestAnimationFrame(() => {
+      this.scrollAlignRaf = null;
+      alignViewportToLine();
     });
   }
 
@@ -346,8 +493,14 @@ export class SourceCm6Controller {
       cancelAnimationFrame(this.typewriterRaf);
       this.typewriterRaf = null;
     }
+    if (this.scrollAlignRaf !== null) {
+      cancelAnimationFrame(this.scrollAlignRaf);
+      this.scrollAlignRaf = null;
+    }
     this.detachKeyListener?.();
     this.detachKeyListener = null;
+    this.detachMarginDrag?.();
+    this.detachMarginDrag = null;
     this.view.destroy();
     this.wrapper.remove();
   }

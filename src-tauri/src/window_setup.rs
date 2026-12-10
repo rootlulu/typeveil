@@ -3,13 +3,14 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{
     AppHandle, DragDropEvent, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindowBuilder,
     Window, WindowEvent,
 };
 
 static HANDSHAKE_SEQ: AtomicU64 = AtomicU64::new(1);
+const CLOSE_PRECHECK_TIMEOUT_MS: u64 = 1500;
 
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
@@ -18,17 +19,25 @@ pub struct CloseCheckEventPayload {
     pub quit_whole_app: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CloseStage {
+    #[default]
+    Idle,
+    Precheck,
+    WebConfirm,
+    NativeConfirm,
+    Approved,
+}
+
 #[derive(Clone)]
 struct WindowDirtyRecord {
     session_id: u64,
     current_revision: u64,
     saved_revision: u64,
     is_dirty: bool,
-    prompt_open: bool,
-    dialog_open: bool,
+    stage: CloseStage,
     active_handshake_id: u64,
-    handshake_started_at: Option<Instant>,
-    force_close_approved: bool,
+    quit_whole_app: bool,
 }
 
 impl Default for WindowDirtyRecord {
@@ -38,11 +47,9 @@ impl Default for WindowDirtyRecord {
             current_revision: 0,
             saved_revision: 0,
             is_dirty: false,
-            prompt_open: false,
-            dialog_open: false,
+            stage: CloseStage::Idle,
             active_handshake_id: 0,
-            handshake_started_at: None,
-            force_close_approved: false,
+            quit_whole_app: false,
         }
     }
 }
@@ -54,7 +61,7 @@ pub struct WindowLifecycleRegistry {
 
 pub enum CloseHandshakeStep {
     AllowImmediate,
-    RefocusConfirmDialog,
+    RefocusConfirmDialog(bool),
     AlreadyInProgress,
     AskFrontendFlush(u64),
 }
@@ -118,39 +125,58 @@ impl WindowLifecycleRegistry {
         false
     }
 
-    pub fn begin_close_handshake(&self, label: &str) -> CloseHandshakeStep {
+    pub fn begin_close_handshake(&self, label: &str, quit_whole_app: bool) -> CloseHandshakeStep {
         let mut guard = match self.records.lock() {
             Ok(g) => g,
             Err(_) => return CloseHandshakeStep::AlreadyInProgress,
         };
         let rec = guard.entry(label.to_string()).or_default();
-        if rec.force_close_approved {
-            return CloseHandshakeStep::AllowImmediate;
-        }
-        if rec.dialog_open {
-            // In-app confirm modal is already visible; refocus the window and re-emit instead of deadlocking silently.
-            return CloseHandshakeStep::RefocusConfirmDialog;
-        }
-        if rec.prompt_open {
-            // If frontend never answered the close precheck within 1.5s (e.g. crashed/frozen WebView), allow closing instead of trapping the user!
-            let timed_out = rec
-                .handshake_started_at
-                .map(|t| t.elapsed() > Duration::from_millis(1500))
-                .unwrap_or(true);
-            if timed_out {
-                rec.prompt_open = false;
-                rec.dialog_open = false;
-                rec.force_close_approved = true;
-                return CloseHandshakeStep::AllowImmediate;
+        match rec.stage {
+            CloseStage::Approved => CloseHandshakeStep::AllowImmediate,
+            CloseStage::WebConfirm => {
+                rec.quit_whole_app = rec.quit_whole_app || quit_whole_app;
+                CloseHandshakeStep::RefocusConfirmDialog(rec.quit_whole_app)
             }
-            return CloseHandshakeStep::AlreadyInProgress;
+            CloseStage::Precheck | CloseStage::NativeConfirm => {
+                rec.quit_whole_app = rec.quit_whole_app || quit_whole_app;
+                CloseHandshakeStep::AlreadyInProgress
+            }
+            CloseStage::Idle => {
+                let handshake_id = HANDSHAKE_SEQ.fetch_add(1, Ordering::Relaxed);
+                rec.stage = CloseStage::Precheck;
+                rec.active_handshake_id = handshake_id;
+                rec.quit_whole_app = quit_whole_app;
+                CloseHandshakeStep::AskFrontendFlush(handshake_id)
+            }
         }
-        let handshake_id = HANDSHAKE_SEQ.fetch_add(1, Ordering::Relaxed);
-        rec.prompt_open = true;
-        rec.dialog_open = false;
-        rec.active_handshake_id = handshake_id;
-        rec.handshake_started_at = Some(Instant::now());
-        CloseHandshakeStep::AskFrontendFlush(handshake_id)
+    }
+
+    /// Atomically transitions a timed-out or emit-failed `Precheck` into `NativeConfirm`.
+    pub fn try_claim_native_confirm(&self, label: &str, handshake_id: u64) -> bool {
+        let Ok(mut guard) = self.records.lock() else {
+            return false;
+        };
+        let Some(rec) = guard.get_mut(label) else {
+            return false;
+        };
+        if rec.stage == CloseStage::Precheck && rec.active_handshake_id == handshake_id {
+            rec.stage = CloseStage::NativeConfirm;
+            return true;
+        }
+        false
+    }
+
+    pub fn finish_native_cancel(&self, label: &str, handshake_id: u64) {
+        if let Ok(mut guard) = self.records.lock() {
+            if let Some(rec) = guard.get_mut(label) {
+                if rec.stage == CloseStage::NativeConfirm && rec.active_handshake_id == handshake_id
+                {
+                    rec.stage = CloseStage::Idle;
+                    rec.active_handshake_id = 0;
+                    rec.quit_whole_app = false;
+                }
+            }
+        }
     }
 
     /// Atomically consumes a pending close handshake receipt so late/duplicate receipts never spawn two dialogs.
@@ -167,22 +193,22 @@ impl WindowLifecycleRegistry {
             return PrecheckOutcome::Ignore;
         };
         let rec = guard.entry(label.to_string()).or_default();
-        if !rec.prompt_open || rec.dialog_open || rec.active_handshake_id != handshake_id {
+        if rec.active_handshake_id != handshake_id {
             return PrecheckOutcome::Ignore;
         }
         rec.session_id = session_id;
         rec.current_revision = revision;
         rec.saved_revision = saved_revision;
         rec.is_dirty = is_dirty;
+        if rec.stage != CloseStage::Precheck {
+            return PrecheckOutcome::Ignore;
+        }
         if !is_dirty {
-            rec.prompt_open = false;
-            rec.dialog_open = false;
+            rec.stage = CloseStage::Approved;
             rec.active_handshake_id = 0;
-            rec.handshake_started_at = None;
-            rec.force_close_approved = true;
             PrecheckOutcome::CloseClean
         } else {
-            rec.dialog_open = true;
+            rec.stage = CloseStage::WebConfirm;
             PrecheckOutcome::ShowDirtyDialog
         }
     }
@@ -190,23 +216,26 @@ impl WindowLifecycleRegistry {
     pub fn clear_prompt(&self, label: &str) {
         if let Ok(mut guard) = self.records.lock() {
             if let Some(rec) = guard.get_mut(label) {
-                rec.prompt_open = false;
-                rec.dialog_open = false;
-                rec.active_handshake_id = 0;
-                rec.handshake_started_at = None;
+                if matches!(rec.stage, CloseStage::Precheck | CloseStage::WebConfirm) {
+                    rec.stage = CloseStage::Idle;
+                    rec.active_handshake_id = 0;
+                    rec.quit_whole_app = false;
+                }
             }
         }
     }
 
-    pub fn approve_force_close(&self, label: &str) {
+    pub fn approve_force_close(&self, label: &str, allow_from_native: bool) -> bool {
         if let Ok(mut guard) = self.records.lock() {
             let rec = guard.entry(label.to_string()).or_default();
-            rec.prompt_open = false;
-            rec.dialog_open = false;
+            if rec.stage == CloseStage::NativeConfirm && !allow_from_native {
+                return false;
+            }
+            rec.stage = CloseStage::Approved;
             rec.active_handshake_id = 0;
-            rec.handshake_started_at = None;
-            rec.force_close_approved = true;
+            return true;
         }
+        false
     }
 }
 
@@ -214,6 +243,108 @@ pub enum PrecheckOutcome {
     Ignore,
     CloseClean,
     ShowDirtyDialog,
+}
+
+fn trigger_native_timeout_confirm<R: Runtime>(
+    app: AppHandle<R>,
+    label: String,
+    handshake_id: u64,
+    lifecycle: WindowLifecycleRegistry,
+) {
+    if !lifecycle.try_claim_native_confirm(&label, handshake_id) {
+        return;
+    }
+    let app_for_main = app.clone();
+    let label_for_main = label.clone();
+    let lifecycle_for_main = lifecycle.clone();
+    let dispatch_res = app.run_on_main_thread(move || {
+        let mut dialog = rfd::AsyncMessageDialog::new()
+            .set_title("关闭 Typora Lite")
+            .set_description("编辑器响应超时，可能存在未保存的修改。是否放弃未保存更改并强制关闭？")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                "强制关闭".to_string(),
+                "取消".to_string(),
+            ));
+        if let Some(win) = app_for_main.get_webview_window(&label_for_main) {
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            dialog = dialog.set_parent(&win);
+        }
+        let fut = dialog.show();
+        tauri::async_runtime::spawn(async move {
+            let result = fut.await;
+            let force_confirmed = matches!(
+                result,
+                rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes
+            ) || matches!(
+                result,
+                rfd::MessageDialogResult::Custom(ref text) if text == "强制关闭"
+            );
+            if force_confirmed {
+                lifecycle_for_main.approve_force_close(&label_for_main, true);
+                app_for_main.exit(0);
+            } else {
+                lifecycle_for_main.finish_native_cancel(&label_for_main, handshake_id);
+            }
+        });
+    });
+    if dispatch_res.is_err() {
+        lifecycle.finish_native_cancel(&label, handshake_id);
+    }
+}
+
+fn spawn_close_precheck_watchdog<R: Runtime>(
+    app: AppHandle<R>,
+    label: String,
+    handshake_id: u64,
+    lifecycle: WindowLifecycleRegistry,
+) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(CLOSE_PRECHECK_TIMEOUT_MS));
+        trigger_native_timeout_confirm(app, label, handshake_id, lifecycle);
+    });
+}
+
+pub fn handle_close_request_step<R: Runtime>(
+    app: &AppHandle<R>,
+    win: &tauri::WebviewWindow<R>,
+    lifecycle: &WindowLifecycleRegistry,
+    quit_whole_app: bool,
+) -> bool {
+    let label = win.label().to_string();
+    match lifecycle.begin_close_handshake(&label, quit_whole_app) {
+        CloseHandshakeStep::AllowImmediate => true,
+        CloseHandshakeStep::RefocusConfirmDialog(quit_flag) => {
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            let _ = win.emit("app://show-close-confirm", quit_flag);
+            false
+        }
+        CloseHandshakeStep::AlreadyInProgress => false,
+        CloseHandshakeStep::AskFrontendFlush(handshake_id) => {
+            let payload = CloseCheckEventPayload {
+                handshake_id,
+                quit_whole_app,
+            };
+            if win.emit("app://request-close-check", payload).is_err() {
+                trigger_native_timeout_confirm(
+                    app.clone(),
+                    label,
+                    handshake_id,
+                    lifecycle.clone(),
+                );
+            } else {
+                spawn_close_precheck_watchdog(
+                    app.clone(),
+                    label,
+                    handshake_id,
+                    lifecycle.clone(),
+                );
+            }
+            false
+        }
+    }
 }
 
 pub fn create_main_window<R: Runtime>(
@@ -241,28 +372,8 @@ pub fn create_main_window<R: Runtime>(
 
     window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
-            match lifecycle.begin_close_handshake(win_clone.label()) {
-                CloseHandshakeStep::AllowImmediate => {}
-                CloseHandshakeStep::RefocusConfirmDialog => {
-                    api.prevent_close();
-                    let _ = win_clone.unminimize();
-                    let _ = win_clone.set_focus();
-                    let _ = win_clone.emit("app://show-close-confirm", false);
-                }
-                CloseHandshakeStep::AlreadyInProgress => {
-                    api.prevent_close();
-                }
-                CloseHandshakeStep::AskFrontendFlush(handshake_id) => {
-                    api.prevent_close();
-                    let payload = CloseCheckEventPayload {
-                        handshake_id,
-                        quit_whole_app: false,
-                    };
-                    if win_clone.emit("app://request-close-check", payload).is_err() {
-                        lifecycle.approve_force_close(win_clone.label());
-                        app_handle.exit(0);
-                    }
-                }
+            if !handle_close_request_step(&app_handle, &win_clone, &lifecycle, false) {
+                api.prevent_close();
             }
         }
         WindowEvent::DragDrop(drop_ev) => match drop_ev {
@@ -300,26 +411,8 @@ pub fn request_graceful_app_quit<R: Runtime>(app: &AppHandle<R>) {
         app.exit(0);
         return;
     };
-    match lifecycle.begin_close_handshake(win.label()) {
-        CloseHandshakeStep::AllowImmediate => {
-            app.exit(0);
-        }
-        CloseHandshakeStep::RefocusConfirmDialog => {
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-            let _ = win.emit("app://show-close-confirm", true);
-        }
-        CloseHandshakeStep::AlreadyInProgress => {}
-        CloseHandshakeStep::AskFrontendFlush(handshake_id) => {
-            let payload = CloseCheckEventPayload {
-                handshake_id,
-                quit_whole_app: true,
-            };
-            if win.emit("app://request-close-check", payload).is_err() {
-                lifecycle.approve_force_close(win.label());
-                app.exit(0);
-            }
-        }
+    if handle_close_request_step(app, &win, &lifecycle, true) {
+        app.exit(0);
     }
 }
 
@@ -385,6 +478,55 @@ pub fn confirm_force_close(
     _quit_whole_app: bool,
     lifecycle: State<'_, WindowLifecycleRegistry>,
 ) {
-    lifecycle.approve_force_close(window.label());
-    app.exit(0);
+    if lifecycle.approve_force_close(window.label(), false) {
+        app.exit(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_handshake_claims_native_confirm_ignores_late_precheck_and_resets_on_cancel() {
+        let lc = WindowLifecycleRegistry::default();
+        let hid = match lc.begin_close_handshake("main", false) {
+            CloseHandshakeStep::AskFrontendFlush(id) => id,
+            _ => panic!("expected AskFrontendFlush"),
+        };
+
+        // Re-entrant close while Precheck is in flight does not start a second handshake.
+        assert!(matches!(
+            lc.begin_close_handshake("main", false),
+            CloseHandshakeStep::AlreadyInProgress
+        ));
+
+        // Watchdog claims NativeConfirm exclusively once.
+        assert!(lc.try_claim_native_confirm("main", hid));
+        assert!(!lc.try_claim_native_confirm("main", hid));
+
+        // Late frontend precheck and frontend cancel cannot override active NativeConfirm.
+        assert!(matches!(
+            lc.consume_close_precheck("main", hid, 1, 2, 0, true),
+            PrecheckOutcome::Ignore
+        ));
+        lc.clear_prompt("main");
+        assert!(!lc.approve_force_close("main", false));
+
+        // User clicking Cancel in native dialog resets to Idle so subsequent closes run fresh precheck.
+        lc.finish_native_cancel("main", hid);
+        let hid2 = match lc.begin_close_handshake("main", true) {
+            CloseHandshakeStep::AskFrontendFlush(id) => id,
+            _ => panic!("expected fresh AskFrontendFlush after native cancel"),
+        };
+        assert_ne!(hid, hid2);
+        assert!(matches!(
+            lc.consume_close_precheck("main", hid2, 1, 2, 2, false),
+            PrecheckOutcome::CloseClean
+        ));
+        assert!(matches!(
+            lc.begin_close_handshake("main", true),
+            CloseHandshakeStep::AllowImmediate
+        ));
+    }
 }

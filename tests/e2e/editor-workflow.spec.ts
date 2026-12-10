@@ -909,4 +909,163 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.getByTestId('app-dialog-modal')).toHaveCount(0);
     await expect(draftRow).toHaveCount(0);
   });
+
+  test('renders sanitized raw HTML tables with rowspan, allows source editing, and exports valid HTML5', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+
+    const htmlTableDoc = [
+      '# URL Hunt 对照表',
+      '',
+      '<table>',
+      '  <thead>',
+      '    <tr><th>责任人</th><th>规则</th></tr>',
+      '  </thead>',
+      '  <tbody>',
+      '    <tr>',
+      '      <td rowspan="2">alice</td>',
+      '      <td><code>path="/a" &amp;&amp; positives&gt;=1</code><script>window.__xss=1</script></td>',
+      '    </tr>',
+      '    <tr>',
+      '      <td><a href="javascript:alert(1)" class="typora-codeblock">blocked</a></td>',
+      '    </tr>',
+      '  </tbody>',
+      '</table>',
+    ].join('\n');
+
+    await page.evaluate((content) => {
+      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile('/workspace/HtmlTable.md', content);
+    }, htmlTableDoc);
+    await page.keyboard.press('Control+o');
+    await page.getByTestId('toggle-folder-panel-btn').click();
+    await page.getByTestId('file-tree').getByRole('button', { name: /HtmlTable\.md/ }).click();
+
+    // Raw HTML table renders as a real sanitized <table> with rowspan intact and XSS stripped
+    const previewTable = page.locator('.typora-prosemirror .typora-html-preview table');
+    await expect(previewTable).toBeVisible();
+    await expect(previewTable.locator('td[rowspan="2"]')).toHaveText('alice');
+    await expect(previewTable.locator('code')).toHaveText('path="/a" && positives>=1');
+    await expect(page.locator('.typora-prosemirror script')).toHaveCount(0);
+    await expect(previewTable.locator('.typora-codeblock')).toHaveCount(0);
+    await expect(previewTable.locator('a[href]')).toHaveCount(0);
+
+    // Edit HTML source lazily via edit button and commit with Ctrl+Enter
+    await page.getByTestId('html-edit-btn').first().click({ force: true });
+    const textarea = page.getByTestId('html-source-textarea');
+    await expect(textarea).toBeVisible();
+    await textarea.fill('<table><tr><td rowspan="2">bob</td><td><code>ok</code></td></tr><tr><td>2</td></tr></table>');
+    await textarea.press('Control+Enter');
+    await expect(previewTable.locator('td[rowspan="2"]')).toHaveText('bob');
+
+    // Export standalone HTML produces valid HTML5 <table> without toolbar/button text or <p><span><table>
+    await page.evaluate(() => {
+      window.__TYPORA_LITE_TEST_HOOKS__?.emitMenuAction('file.export_html');
+    });
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/HtmlTable.html')?.content ?? '',
+        ),
+      )
+      .toContain('<table');
+
+    const exportedCheck = await page.evaluate(() => {
+      const raw =
+        window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/HtmlTable.html')?.content ?? '';
+      const doc = new DOMParser().parseFromString(raw, 'text/html');
+      return {
+        rawHasWrapper: raw.includes('data-typora-html-node') || raw.includes('typora-html-toolbar'),
+        rawHasInvalidBlockNesting: /<(?:p|h[1-6]|strong|em)\b[^>]*>\s*<table\b/i.test(raw),
+        tableCount: doc.querySelectorAll('.typora-prosemirror > table').length,
+        strayEmptyPCount: doc.querySelectorAll('.typora-prosemirror > p').length,
+        hasToolbar: doc.querySelectorAll('.typora-html-toolbar, .typora-html-editor').length,
+        rowspanText: doc.querySelector('.typora-prosemirror > table td[rowspan="2"]')?.textContent ?? '',
+      };
+    });
+    expect(exportedCheck.rawHasWrapper).toBe(false);
+    expect(exportedCheck.rawHasInvalidBlockNesting).toBe(false);
+    expect(exportedCheck.tableCount).toBe(1);
+    expect(exportedCheck.strayEmptyPCount).toBe(0);
+    expect(exportedCheck.hasToolbar).toBe(0);
+    expect(exportedCheck.rowspanText).toBe('bob');
+  });
+
+  test('Cmd/Ctrl+W closes window on last tab (triggering close confirm when dirty) and reload restores last workspace folder', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+
+    // Open folder -> persists lastWorkspaceDir + folderPanelOpen -> reload restores folder drawer automatically
+    await page.keyboard.press('Control+Shift+O');
+    await expect(page.getByTestId('file-tree')).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByTestId('file-tree')).toBeVisible();
+
+    // Make single remaining tab dirty and press Ctrl+W -> opens close confirm modal (no duplicate tab confirm)
+    await page.locator('.typora-prosemirror p').first().click();
+    await page.keyboard.type(' unsaved');
+    await page.keyboard.press('Control+w');
+    await expect(page.getByTestId('close-confirm-modal')).toBeVisible();
+    await expect(page.getByTestId('app-dialog-modal')).toHaveCount(0);
+  });
+
+  test('Source Mode outline jump keeps active heading accurate and gutter click places cursor on clicked line without jumping', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+
+    const longMd = [
+      '# 顶部标题',
+      '',
+      ...Array.from({ length: 35 }, (_, i) => `- 列表项 ${i + 1}：正文内容`),
+      '',
+      '## 中间章节',
+      '',
+      ...Array.from({ length: 35 }, (_, i) => `- 详情项 ${i + 1}：更多说明`),
+      '',
+      '## 底部章节',
+      '',
+      '最后一段文字',
+    ].join('\n');
+
+    await page.evaluate((content) => {
+      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile('/workspace/LongSource.md', content);
+    }, longMd);
+    await page.keyboard.press('Control+o');
+    await page.getByTestId('toggle-folder-panel-btn').click();
+    await page.getByTestId('file-tree').getByRole('button', { name: /LongSource\.md/ }).click();
+    await page.keyboard.press('Control+/');
+    await expect(page.locator('.typora-source-host .cm-content')).toBeVisible();
+
+    // Keep cursor on line 1, scroll viewport manually to bottom, then click bottom gutter line number:
+    // scroll must NOT snap back to line 1 AND active line must move to the last line!
+    await page.getByTestId('editor-viewport').evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    const scrollBefore = await page
+      .getByTestId('editor-viewport')
+      .evaluate((el) => el.scrollTop);
+    expect(scrollBefore).toBeGreaterThan(100);
+    const gutterItem = page.locator('.typora-source-host .cm-lineNumbers .cm-gutterElement').last();
+    await gutterItem.click();
+    const scrollAfter = await page
+      .getByTestId('editor-viewport')
+      .evaluate((el) => el.scrollTop);
+    expect(Math.abs(scrollAfter - scrollBefore)).toBeLessThan(80);
+    await expect(page.locator('.typora-source-host .cm-line.cm-focus-active-line')).toContainText(
+      '最后一段文字',
+    );
+
+    // Click bottom heading in left outline -> highlight must stay on "底部章节" even after 350ms scroll lock expires
+    const bottomTocBtn = page.getByTestId('toc-list').getByRole('button', { name: '底部章节' });
+    await bottomTocBtn.click();
+    await expect(bottomTocBtn).toHaveClass(/active/);
+    await page.waitForTimeout(450);
+    await expect(bottomTocBtn).toHaveClass(/active/);
+  });
 });

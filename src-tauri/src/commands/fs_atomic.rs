@@ -17,9 +17,116 @@ use tauri::{AppHandle, State, Window};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static DROP_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_PENDING_OPENED_FILES: usize = 64;
+const MAX_OPENED_BATCH_SIZE: usize = 32;
+const MAX_EXTERNAL_DOC_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct SingleWindowSaveLock(pub Mutex<()>);
+
+#[derive(Default)]
+struct PendingOpenedState {
+    cli_seeded: bool,
+    queue: VecDeque<PathBuf>,
+}
+
+/// Holds OS-delivered external open requests (macOS `RunEvent::Opened` & one-time CLI args).
+/// Never accepts arbitrary frontend paths; entries are bounded and verified by handle on drain.
+#[derive(Clone, Default)]
+pub struct PendingOpenedFiles {
+    inner: Arc<Mutex<PendingOpenedState>>,
+}
+
+fn is_allowed_document_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "txt"))
+        .unwrap_or(false)
+}
+
+impl PendingOpenedFiles {
+    pub fn enqueue_external_paths(&self, raw_paths: &[PathBuf]) -> usize {
+        let Ok(mut state) = self.inner.lock() else {
+            return 0;
+        };
+        let mut added = 0usize;
+        for raw in raw_paths.iter().take(MAX_OPENED_BATCH_SIZE) {
+            if state.queue.len() >= MAX_PENDING_OPENED_FILES {
+                break;
+            }
+            if !is_allowed_document_path(raw) {
+                continue;
+            }
+            let normalized = normalize_macos_system_symlink_prefix(raw);
+            if state.queue.iter().any(|existing| existing == &normalized) {
+                continue;
+            }
+            state.queue.push_back(normalized);
+            added += 1;
+        }
+        added
+    }
+
+    pub fn seed_cli_args_once(&self) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if state.cli_seeded {
+            return;
+        }
+        state.cli_seeded = true;
+        let cwd = std::env::current_dir().ok();
+        for arg in std::env::args_os().skip(1).take(MAX_OPENED_BATCH_SIZE) {
+            if state.queue.len() >= MAX_PENDING_OPENED_FILES {
+                break;
+            }
+            let raw = PathBuf::from(arg);
+            if raw.as_os_str().to_string_lossy().starts_with('-')
+                || !is_allowed_document_path(&raw)
+            {
+                continue;
+            }
+            // Anchor relative CLI args against process cwd without canonicalizing or lexically collapsing `..`,
+            // so every traversed ancestor segment (including before `..`) stays subject to `O_NOFOLLOW` verification.
+            let anchored = if raw.is_absolute() {
+                raw
+            } else {
+                let Some(ref base) = cwd else {
+                    continue;
+                };
+                base.join(raw)
+            };
+            let normalized = normalize_macos_system_symlink_prefix(&anchored);
+            if state.queue.iter().any(|existing| existing == &normalized) {
+                continue;
+            }
+            state.queue.push_back(normalized);
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|state| !state.queue.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn pop_front_with_more(&self) -> Option<(PathBuf, bool)> {
+        let mut state = self.inner.lock().ok()?;
+        let item = state.queue.pop_front()?;
+        let has_more = !state.queue.is_empty();
+        Some((item, has_more))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOpenedDocStep {
+    pub status: &'static str,
+    pub document: Option<DocumentPayload>,
+    pub error: Option<String>,
+    pub has_more: bool,
+}
 
 #[derive(Default)]
 struct DroppedBatch {
@@ -278,10 +385,10 @@ fn open_file_nofollow(path: &Path) -> Result<(fs::File, fs::Metadata), String> {
         const O_NOFOLLOW: i32 = 0x20000;
         opts.custom_flags(O_NOFOLLOW);
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0x10000;
+        const O_NOFOLLOW: i32 = 0o0100000; // 0x8000 on Linux arm/arm64 (0x10000 is O_DIRECT!)
         opts.custom_flags(O_NOFOLLOW);
     }
     #[cfg(windows)]
@@ -982,8 +1089,287 @@ pub(crate) fn load_document_internal(
     })
 }
 
+#[cfg(unix)]
+mod unix_openat {
+    use super::*;
+    use std::ffi::{c_char, c_int, CString, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    const O_RDONLY: c_int = 0;
+
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_DIRECTORY: c_int = 0x0010_0000;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: c_int = 0x0100_0000;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: c_int = 0x0004;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    const O_DIRECTORY: c_int = 0o0200000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    const O_NOFOLLOW: c_int = 0o0400000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    const O_CLOEXEC: c_int = 0o2000000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    const O_NONBLOCK: c_int = 0o0004000;
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_DIRECTORY: c_int = 0o0040000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: c_int = 0o0100000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_CLOEXEC: c_int = 0o2000000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NONBLOCK: c_int = 0o0004000;
+
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    compile_error!("Unsupported Unix target for O_DIRECTORY/O_NOFOLLOW/O_CLOEXEC flags");
+
+    extern "C" {
+        fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+
+    fn openat_file(dir_fd: c_int, name: &CString, flags: c_int) -> std::io::Result<fs::File> {
+        loop {
+            // Flags never include O_CREAT / O_TMPFILE, so omitting the optional mode variadic arg
+            // follows POSIX and Apple Silicon ARM64 variadic ABI cleanly.
+            let fd = unsafe { openat(dir_fd, name.as_ptr(), flags) };
+            if fd >= 0 {
+                return Ok(unsafe { fs::File::from_raw_fd(fd) });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    /// Walks from `/` using per-component `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+    /// without pre-canonicalizing, so every traversed ancestor (including before `..`) is verified
+    /// against symlinks and the returned file & parent directory identity come from live handles.
+    pub fn open_verified_file_from_root(
+        raw_path: &Path,
+    ) -> Result<(fs::File, fs::Metadata, PathBuf, PathBuf, VerifiedNodeId), String> {
+        if !raw_path.is_absolute() {
+            return Err("拒绝非绝对路径的外部打开请求".to_string());
+        }
+        let normalized = normalize_macos_system_symlink_prefix(raw_path);
+        let root_c = CString::new("/").map_err(|_| "无效根目录路径".to_string())?;
+        // Open root `/` with O_DIRECTORY | O_CLOEXEC via standard open-through-openat (-1 is ignored for absolute `/`).
+        let root_file = openat_file(-1, &root_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            .map_err(|e| format!("打开根目录句柄失败: {e}"))?;
+
+        let components: Vec<Component<'_>> = normalized.components().collect();
+        let Some((last_comp, dir_comps)) = components.split_last() else {
+            return Err("外部打开路径为空".to_string());
+        };
+        let file_name_os = match last_comp {
+            Component::Normal(name) => *name,
+            _ => return Err("外部打开路径未指向具体文件名".to_string()),
+        };
+
+        let mut dir_stack: Vec<(Option<OsString>, fs::File)> = vec![(None, root_file)];
+        for comp in dir_comps {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::Prefix(_) => return Err("不支持的路径前缀".to_string()),
+                Component::ParentDir => {
+                    if dir_stack.len() > 1 {
+                        dir_stack.pop();
+                    }
+                }
+                Component::Normal(seg) => {
+                    let c_seg = CString::new(seg.as_bytes())
+                        .map_err(|_| "路径组件包含非法 NUL 字节".to_string())?;
+                    let parent_fd = dir_stack.last().unwrap().1.as_raw_fd();
+                    let next_dir = openat_file(
+                        parent_fd,
+                        &c_seg,
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "校验祖先目录失败（可能包含符号链接或无权访问）: {e}"
+                        )
+                    })?;
+                    dir_stack.push((Some(seg.to_os_string()), next_dir));
+                }
+            }
+        }
+
+        let parent_dir_file = &dir_stack.last().unwrap().1;
+        let parent_meta = parent_dir_file
+            .metadata()
+            .map_err(|e| format!("读取父目录句柄元数据失败: {e}"))?;
+        if !parent_meta.is_dir() {
+            return Err("父目录句柄无效".to_string());
+        }
+        let parent_dir_id = VerifiedNodeId::from_unix_metadata(&parent_meta);
+
+        let c_file = CString::new(file_name_os.as_bytes())
+            .map_err(|_| "文件名包含非法 NUL 字节".to_string())?;
+        // O_NONBLOCK prevents blocking on a FIFO before handle metadata verifies `is_file()`.
+        let file = openat_file(
+            parent_dir_file.as_raw_fd(),
+            &c_file,
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+        )
+        .map_err(|e| format!("安全打开外部文件失败（可能为符号链接或不存在）: {e}"))?;
+        let fh_meta = file
+            .metadata()
+            .map_err(|e| format!("读取已打开文件句柄元数据失败: {e}"))?;
+        if !fh_meta.is_file() {
+            return Err("拒绝读取符号链接或非普通文件".to_string());
+        }
+
+        let mut canonical_dir = PathBuf::from("/");
+        for (seg_opt, _) in dir_stack.iter().skip(1) {
+            if let Some(seg) = seg_opt {
+                canonical_dir.push(seg);
+            }
+        }
+        let canonical_target = canonical_dir.join(file_name_os);
+        Ok((file, fh_meta, canonical_target, canonical_dir, parent_dir_id))
+    }
+}
+
+fn load_verified_external_handle_document(
+    window_label: &str,
+    raw_path: &Path,
+    asset_registry: &MdAssetRegistry,
+) -> Result<(DocumentPayload, PathBuf), String> {
+    #[cfg(unix)]
+    let (mut file, fh_meta, canonical_target, canonical_dir, verified_dir_id) = {
+        let (f, m, target, dir, dir_id) = unix_openat::open_verified_file_from_root(raw_path)?;
+        (f, m, target, dir, Some(dir_id))
+    };
+
+    #[cfg(not(unix))]
+    let (mut file, fh_meta, canonical_target, canonical_dir, verified_dir_id) = {
+        let normalized_raw = normalize_macos_system_symlink_prefix(raw_path);
+        let _ = verify_full_path_chain_no_symlinks(&normalized_raw)?;
+        let canonical_target = fs::canonicalize(&normalized_raw)
+            .map_err(|e| format!("规范化文件路径失败: {e}"))?;
+        let _ = verify_full_path_chain_no_symlinks(&canonical_target)?;
+        let (file, fh_meta) = open_file_nofollow(&canonical_target)?;
+        let canonical_dir = canonical_target
+            .parent()
+            .ok_or_else(|| "外部打开文档缺少父目录".to_string())?
+            .to_path_buf();
+        (file, fh_meta, canonical_target, canonical_dir, None)
+    };
+
+    if fh_meta.len() > MAX_EXTERNAL_DOC_BYTES {
+        return Err(format!(
+            "文件过大（超过 {} MB 上限），已中止打开",
+            MAX_EXTERNAL_DOC_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut raw = Vec::new();
+    (&mut file)
+        .take(MAX_EXTERNAL_DOC_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取外部打开文件失败: {e}"))?;
+    if raw.len() as u64 > MAX_EXTERNAL_DOC_BYTES {
+        return Err(format!(
+            "文件过大（超过 {} MB 上限），已中止打开",
+            MAX_EXTERNAL_DOC_BYTES / (1024 * 1024)
+        ));
+    }
+    let byte_len = raw.len();
+    let (content, eol, has_bom) = detect_text_meta(&raw)?;
+    let line_count = content.bytes().filter(|&b| b == b'\n').count() + 1;
+    let modified = fh_meta
+        .modified()
+        .map_err(|e| format!("读取文件修改时间失败: {e}"))?;
+    let mtime_ms = modified
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let doc_token = asset_registry.authorize_verified_document_with_dir_id(
+        window_label,
+        canonical_target.clone(),
+        canonical_dir.clone(),
+        verified_dir_id,
+        false,
+        true,
+    )?;
+    let scope = asset_registry.get_doc_scope_by_token(window_label, &doc_token);
+    let workspace_root = scope
+        .as_ref()
+        .map(|s| s.workspace_root.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dir_path = canonical_dir.to_string_lossy().to_string();
+
+    Ok((
+        DocumentPayload {
+            path: canonical_target.to_string_lossy().to_string(),
+            dir_path,
+            workspace_root,
+            content,
+            eol: eol.to_string(),
+            has_bom,
+            mtime_ms,
+            doc_token,
+            byte_len,
+            line_count,
+        },
+        canonical_target,
+    ))
+}
+
 #[tauri::command]
-pub fn open_launch_arg_document(
+pub fn take_pending_opened_document(
     app: AppHandle,
     window: Window,
     next_session_id: u64,
@@ -991,37 +1377,65 @@ pub fn open_launch_arg_document(
     asset_registry: State<'_, MdAssetRegistry>,
     lifecycle: State<'_, WindowLifecycleRegistry>,
     prefs_mgr: State<'_, PrefsManager>,
+    pending_opened: State<'_, PendingOpenedFiles>,
     license_mgr: State<'_, LicenseManager>,
-) -> Result<Option<DocumentPayload>, String> {
-    license_mgr.ensure_allowed(&app)?;
-    let candidate = std::env::args_os()
-        .skip(1)
-        .map(std::path::PathBuf::from)
-        .find(|p| {
-            !p.as_os_str().to_string_lossy().starts_with('-')
-                && p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "txt"))
-                    .unwrap_or(false)
+) -> Result<PendingOpenedDocStep, String> {
+    pending_opened.seed_cli_args_once();
+    if !pending_opened.has_pending() {
+        return Ok(PendingOpenedDocStep {
+            status: "empty",
+            document: None,
+            error: None,
+            has_more: false,
         });
-    let Some(raw_path) = candidate else {
-        return Ok(None);
-    };
-    let Ok(canonical_target) = fs::canonicalize(&raw_path) else {
-        return Ok(None);
-    };
+    }
+    if license_mgr.ensure_allowed(&app).is_err() {
+        return Ok(PendingOpenedDocStep {
+            status: "deferred",
+            document: None,
+            error: None,
+            has_more: true,
+        });
+    }
     let _guard = save_lock
         .0
         .lock()
         .map_err(|_| "文件保存队列锁异常".to_string())?;
     if !lifecycle.is_newer_session(window.label(), next_session_id) {
-        return Ok(None);
+        return Ok(PendingOpenedDocStep {
+            status: "deferred",
+            document: None,
+            error: None,
+            has_more: pending_opened.has_pending(),
+        });
     }
-    let doc = load_document_internal(window.label(), &canonical_target, &asset_registry, false)?;
-    lifecycle.reset_for_new_session(window.label(), next_session_id);
-    prefs_mgr.record_recent_best_effort(&app, &canonical_target);
-    Ok(Some(doc))
+    let Some((raw_path, has_more)) = pending_opened.pop_front_with_more() else {
+        return Ok(PendingOpenedDocStep {
+            status: "empty",
+            document: None,
+            error: None,
+            has_more: false,
+        });
+    };
+
+    match load_verified_external_handle_document(window.label(), &raw_path, &asset_registry) {
+        Ok((doc, canonical_target)) => {
+            lifecycle.reset_for_new_session(window.label(), next_session_id);
+            prefs_mgr.record_recent_best_effort(&app, &canonical_target);
+            Ok(PendingOpenedDocStep {
+                status: "opened",
+                document: Some(doc),
+                error: None,
+                has_more,
+            })
+        }
+        Err(err) => Ok(PendingOpenedDocStep {
+            status: "failed",
+            document: None,
+            error: Some(err),
+            has_more,
+        }),
+    }
 }
 
 #[tauri::command]
@@ -1412,6 +1826,87 @@ pub fn reset_document_scope(
     Ok(())
 }
 
+enum WorkspaceRestoreCheck {
+    Valid(PathBuf, VerifiedNodeId),
+    PermanentInvalid,
+    TransientError,
+}
+
+fn verify_restorable_workspace_dir(raw_stored: &str) -> WorkspaceRestoreCheck {
+    let raw_path = Path::new(raw_stored);
+    if !raw_path.is_absolute() {
+        return WorkspaceRestoreCheck::PermanentInvalid;
+    }
+    let normalized = normalize_macos_system_symlink_prefix(raw_path);
+    match fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return WorkspaceRestoreCheck::PermanentInvalid;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return WorkspaceRestoreCheck::PermanentInvalid;
+        }
+        Err(_) => return WorkspaceRestoreCheck::TransientError,
+    }
+    if verify_full_path_chain_no_symlinks(&normalized).is_err() {
+        return WorkspaceRestoreCheck::PermanentInvalid;
+    }
+    let canonical = match fs::canonicalize(&normalized) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return WorkspaceRestoreCheck::PermanentInvalid;
+        }
+        Err(_) => return WorkspaceRestoreCheck::TransientError,
+    };
+    if verify_full_path_chain_no_symlinks(&canonical).is_err() {
+        return WorkspaceRestoreCheck::PermanentInvalid;
+    }
+    match VerifiedNodeId::from_dir_path_nofollow(&canonical) {
+        Ok(root_id) if root_id.is_dir => WorkspaceRestoreCheck::Valid(canonical, root_id),
+        Ok(_) => WorkspaceRestoreCheck::PermanentInvalid,
+        Err(_) => WorkspaceRestoreCheck::TransientError,
+    }
+}
+
+#[tauri::command]
+pub fn restore_last_workspace_folder(
+    app: AppHandle,
+    window: Window,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<Option<String>, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    // Never overwrite a workspace already authorized in this window (e.g. from external file open).
+    if asset_registry.get_scope(window.label()).is_some() {
+        return Ok(None);
+    }
+    let Some(stored) = prefs_mgr.get_last_workspace_dir(&app) else {
+        return Ok(None);
+    };
+    match verify_restorable_workspace_dir(&stored) {
+        WorkspaceRestoreCheck::Valid(canonical, root_id) => {
+            let folder = asset_registry.authorize_verified_workspace_folder(
+                window.label(),
+                canonical,
+                root_id,
+            )?;
+            Ok(Some(folder))
+        }
+        WorkspaceRestoreCheck::PermanentInvalid => {
+            prefs_mgr.clear_last_workspace_dir(&app);
+            Ok(None)
+        }
+        WorkspaceRestoreCheck::TransientError => Ok(None),
+    }
+}
+
 #[tauri::command]
 pub async fn pick_and_open_folder(
     app: AppHandle,
@@ -1420,6 +1915,7 @@ pub async fn pick_and_open_folder(
     save_lock: State<'_, SingleWindowSaveLock>,
     asset_registry: State<'_, MdAssetRegistry>,
     lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
     license_mgr: State<'_, LicenseManager>,
 ) -> Result<Option<String>, String> {
     license_mgr.ensure_allowed(&app)?;
@@ -1445,6 +1941,9 @@ pub async fn pick_and_open_folder(
         return Ok(None);
     }
     let folder = asset_registry.authorize_workspace_folder(window.label(), picked.path())?;
+    if let Err(err) = prefs_mgr.save_last_workspace_dir(&app, Path::new(&folder)) {
+        eprintln!("[typora-lite] persist last workspace dir failed: {err}");
+    }
     Ok(Some(folder))
 }
 
@@ -2135,6 +2634,7 @@ pub fn open_dropped_folder(
     save_lock: State<'_, SingleWindowSaveLock>,
     asset_registry: State<'_, MdAssetRegistry>,
     lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
     dropped_allowlist: State<'_, DroppedPathAllowlist>,
     license_mgr: State<'_, LicenseManager>,
 ) -> Result<Option<String>, String> {
@@ -2159,6 +2659,9 @@ pub fn open_dropped_folder(
         canonical_folder,
         actual_dir_id,
     )?;
+    if let Err(err) = prefs_mgr.save_last_workspace_dir(&app, Path::new(&folder)) {
+        eprintln!("[typora-lite] persist dropped workspace dir failed: {err}");
+    }
     Ok(Some(folder))
 }
 
@@ -2435,5 +2938,110 @@ mod tests {
         assert!(validate_single_normal_filename("COM\u{00B9}.md").is_err());
         assert!(validate_single_normal_filename("LPT\u{00B2}").is_err());
         assert!(validate_single_normal_filename("bad\tname.md").is_err());
+    }
+
+    #[test]
+    fn pending_opened_files_filters_dedupes_and_reads_verified_handle() {
+        let dir = std::env::temp_dir().join(format!("typora_lite_pending_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let md_a = dir.join("a.md");
+        let md_b = dir.join("b.markdown");
+        let ignored = dir.join("image.png");
+        fs::write(&md_a, "# A\n").unwrap();
+        fs::write(&md_b, "# B\n").unwrap();
+        fs::write(&ignored, b"PNG").unwrap();
+
+        let pending = PendingOpenedFiles::default();
+        let added = pending.enqueue_external_paths(&[
+            md_a.clone(),
+            ignored.clone(),
+            md_a.clone(),
+            md_b.clone(),
+        ]);
+        assert_eq!(added, 2);
+        assert!(pending.has_pending());
+
+        let (first, has_more_1) = pending.pop_front_with_more().unwrap();
+        assert!(has_more_1);
+        let registry = MdAssetRegistry::default();
+        let (doc, _) = load_verified_external_handle_document("main", &first, &registry).unwrap();
+        assert_eq!(doc.content, "# A\n");
+
+        let (second, has_more_2) = pending.pop_front_with_more().unwrap();
+        assert!(!has_more_2);
+        let (doc_b, _) = load_verified_external_handle_document("main", &second, &registry).unwrap();
+        assert_eq!(doc_b.content, "# B\n");
+        assert!(!pending.has_pending());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("sym.md");
+            std::os::unix::fs::symlink(&md_a, &link).unwrap();
+            assert!(load_verified_external_handle_document("main", &link, &registry).is_err());
+
+            // Ancestor directory symlink must be rejected even when followed by `..`
+            let sub = dir.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let dir_link = dir.join("dir_sym");
+            std::os::unix::fs::symlink(&sub, &dir_link).unwrap();
+            assert!(load_verified_external_handle_document(
+                "main",
+                &dir_link.join("..").join("a.md"),
+                &registry
+            )
+            .is_err());
+
+            // Legitimate real subdirectory + `..` succeeds cleanly
+            let (doc_parent, _) = load_verified_external_handle_document(
+                "main",
+                &sub.join("..").join("a.md"),
+                &registry,
+            )
+            .unwrap();
+            assert_eq!(doc_parent.content, "# A\n");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_restorable_workspace_dir_and_rejects_invalid_or_symlink() {
+        let dir = std::env::temp_dir().join(format!("typora_lite_ws_restore_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("note.md");
+        fs::write(&file_path, "# Hi").unwrap();
+
+        assert!(matches!(
+            verify_restorable_workspace_dir(&dir.to_string_lossy()),
+            WorkspaceRestoreCheck::Valid(_, _)
+        ));
+        assert!(matches!(
+            verify_restorable_workspace_dir("relative/path"),
+            WorkspaceRestoreCheck::PermanentInvalid
+        ));
+        assert!(matches!(
+            verify_restorable_workspace_dir(&file_path.to_string_lossy()),
+            WorkspaceRestoreCheck::PermanentInvalid
+        ));
+        assert!(matches!(
+            verify_restorable_workspace_dir(&dir.join("missing").to_string_lossy()),
+            WorkspaceRestoreCheck::PermanentInvalid
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_dir = dir.join("sym_dir");
+            let real_sub = dir.join("real_sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            std::os::unix::fs::symlink(&real_sub, &link_dir).unwrap();
+            assert!(matches!(
+                verify_restorable_workspace_dir(&link_dir.to_string_lossy()),
+                WorkspaceRestoreCheck::PermanentInvalid
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

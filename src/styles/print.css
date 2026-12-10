@@ -62,6 +62,10 @@ body.exported-paper {
   .typora-link-popover,
   .typora-math-block-editor,
   .typora-math-inline-input,
+  .typora-html-toolbar,
+  .typora-html-editor,
+  .typora-html-badge,
+  .typora-html-truncated,
   .typora-codeblock-toptools,
   .typora-codeblock-footer,
   .typora-codeblock:not(.typora-codeblock-mermaid) .typora-codeblock-cm,
@@ -111,6 +115,40 @@ body.exported-paper {
 
   .typora-mermaid-preview {
     display: flex !important;
+  }
+
+  .typora-html-preview {
+    overflow: visible !important;
+    white-space: normal !important;
+  }
+
+  .typora-html-node.editing {
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    background: transparent !important;
+  }
+
+  .typora-html-node.typora-html-inline.editing {
+    display: inline !important;
+  }
+
+  .typora-html-node.typora-html-block.editing {
+    display: block !important;
+  }
+
+  .typora-html-node.typora-html-fragment {
+    display: none !important;
+  }
+
+  .typora-html-node.typora-html-block:not(.typora-html-fragment) > .typora-html-preview {
+    display: block !important;
+    opacity: 1 !important;
+  }
+
+  .typora-html-node.typora-html-inline:not(.typora-html-fragment) > .typora-html-preview {
+    display: inline !important;
+    opacity: 1 !important;
   }
 
   .typora-prosemirror .typora-active-heading::before,
