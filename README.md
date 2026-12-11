@@ -12,8 +12,8 @@
 ## 获取安装包（Windows / macOS / Linux 三端自动打包）
 
 仓库内置 `.github/workflows/release.yml`：推送 `v*` 标签或在 GitHub **Actions → Release Desktop → Run workflow** 手动触发，即自动编译产出三端安装包并上传至 Releases 与 Actions Artifacts：
-- **Windows x64**：`Typeveil_0.1.0_x64-setup.exe`（NSIS）与 `typeveil.exe`
-- **macOS Universal（M 系列 + Intel）**：`Typeveil_0.1.0_universal.dmg`
+- **Windows x64**：`Typeveil_0.2.0_x64-setup.exe`（NSIS）与 `typeveil.exe`
+- **macOS Universal（M 系列 + Intel）**：`Typeveil_0.2.0_universal.dmg`
 - **Linux x64**：`.deb` 与 `.AppImage`
 
 ## 本地开发与测试
