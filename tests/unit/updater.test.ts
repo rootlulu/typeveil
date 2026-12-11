@@ -7,6 +7,7 @@ import {
   assembleLatestManifest,
   compareSemver,
   extractChangelogSection,
+  normalizeReleaseAssetUrl,
   verifyVersionConsistency,
 } from '../../.github/scripts/build-update-manifest.mjs';
 import { desktopApi, type UpdateCheckResult, type UpdateProgressPayload } from '../../src/bridge/tauri-api';
@@ -392,5 +393,65 @@ describe('build-update-manifest CI script', () => {
     expect(compareSemver('0.2.0', '0.3.0')).toBe(-1);
     expect(compareSemver('0.3.0', '0.3.0-rc.1')).toBe(1);
     expect(compareSemver('v0.3.0', '0.3.0')).toBe(0);
+  });
+
+  it('rewrites GitHub draft untagged-* download URLs to the published release tag URL', () => {
+    expect(
+      normalizeReleaseAssetUrl(
+        'https://github.com/rootlulu/typeveil/releases/download/untagged-f040b1af575c3ab0beb1/Typeveil_universal.app.tar.gz',
+        'v0.3.2',
+      ),
+    ).toBe(
+      'https://github.com/rootlulu/typeveil/releases/download/v0.3.2/Typeveil_universal.app.tar.gz',
+    );
+
+    const manifest = assembleLatestManifest({
+      version: '0.3.2',
+      tagName: 'v0.3.2',
+      notes: '- 修复自动更新 404',
+      pubDate: '2026-12-11T13:20:00Z',
+      assets: [
+        {
+          name: 'Typeveil_universal.app.tar.gz',
+          url: 'https://github.com/rootlulu/typeveil/releases/download/untagged-f040b1af575c3ab0beb1/Typeveil_universal.app.tar.gz',
+        },
+        {
+          name: 'Typeveil_universal.app.tar.gz.sig',
+          url: 'https://github.com/rootlulu/typeveil/releases/download/untagged-f040b1af575c3ab0beb1/Typeveil_universal.app.tar.gz.sig',
+          sigContent: 'SIG_MAC',
+        },
+        {
+          name: 'Typeveil_0.3.2_x64-setup.exe',
+          url: 'https://github.com/rootlulu/typeveil/releases/download/untagged-f040b1af575c3ab0beb1/Typeveil_0.3.2_x64-setup.exe',
+        },
+        {
+          name: 'Typeveil_0.3.2_x64-setup.exe.sig',
+          url: 'https://github.com/rootlulu/typeveil/releases/download/untagged-f040b1af575c3ab0beb1/Typeveil_0.3.2_x64-setup.exe.sig',
+          sigContent: 'SIG_WIN',
+        },
+        {
+          name: 'Typeveil_0.3.2_amd64.AppImage',
+          url: 'https://github.com/rootlulu/typeveil/releases/download/untagged-f040b1af575c3ab0beb1/Typeveil_0.3.2_amd64.AppImage',
+        },
+        {
+          name: 'Typeveil_0.3.2_amd64.AppImage.sig',
+          url: 'https://github.com/rootlulu/typeveil/releases/download/untagged-f040b1af575c3ab0beb1/Typeveil_0.3.2_amd64.AppImage.sig',
+          sigContent: 'SIG_LINUX',
+        },
+      ],
+    });
+
+    expect(manifest.platforms['darwin-aarch64'].url).toBe(
+      'https://github.com/rootlulu/typeveil/releases/download/v0.3.2/Typeveil_universal.app.tar.gz',
+    );
+    expect(manifest.platforms['darwin-x86_64'].url).toBe(
+      'https://github.com/rootlulu/typeveil/releases/download/v0.3.2/Typeveil_universal.app.tar.gz',
+    );
+    expect(manifest.platforms['windows-x86_64'].url).toBe(
+      'https://github.com/rootlulu/typeveil/releases/download/v0.3.2/Typeveil_0.3.2_x64-setup.exe',
+    );
+    expect(manifest.platforms['linux-x86_64'].url).toBe(
+      'https://github.com/rootlulu/typeveil/releases/download/v0.3.2/Typeveil_0.3.2_amd64.AppImage',
+    );
   });
 });

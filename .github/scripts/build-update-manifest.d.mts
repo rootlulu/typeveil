@@ -25,8 +25,10 @@ export function verifyVersionConsistency(params: {
   expectedTag?: string | null;
 }): string;
 export function extractChangelogSection(changelogText: string, rawVersion: string): string | null;
+export function normalizeReleaseAssetUrl(rawUrl: string, releaseTag: string): string;
 export function assembleLatestManifest(params: {
   version: string;
+  tagName?: string | null;
   notes: string;
   pubDate?: string;
   assets: ManifestAssetInput[];

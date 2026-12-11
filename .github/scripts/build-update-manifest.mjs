@@ -97,8 +97,19 @@ export function extractChangelogSection(changelogText, rawVersion) {
   return body.length > 0 ? body : null;
 }
 
-export function assembleLatestManifest({ version, notes, pubDate, assets }) {
+export function normalizeReleaseAssetUrl(rawUrl, releaseTag) {
+  const url = String(rawUrl ?? '').trim();
+  const tag = String(releaseTag ?? '').trim();
+  if (!url || !tag) return url;
+  return url.replace(
+    /(\/releases\/download\/)untagged-[^/]+(\/)/,
+    `$1${encodeURIComponent(tag)}$2`,
+  );
+}
+
+export function assembleLatestManifest({ version, tagName, notes, pubDate, assets }) {
   const cleanVersion = normalizeVersion(version);
+  const releaseTag = String(tagName ?? '').trim() || `v${cleanVersion}`;
   const cleanNotes = String(notes ?? '').replace(/\r\n?/g, '\n').trim();
   if (!cleanNotes) {
     throw new Error('Release notes cannot be empty when assembling latest.json');
@@ -140,14 +151,15 @@ export function assembleLatestManifest({ version, notes, pubDate, assets }) {
     if (!name || name.endsWith('.sig')) continue;
     const sig = sigByAssetName.get(name);
     if (!sig) continue;
+    const downloadUrl = normalizeReleaseAssetUrl(item.url, releaseTag);
 
     if (name.endsWith('.app.tar.gz')) {
-      assignPlatform('darwin-aarch64', item.url, sig, name);
-      assignPlatform('darwin-x86_64', item.url, sig, name);
+      assignPlatform('darwin-aarch64', downloadUrl, sig, name);
+      assignPlatform('darwin-x86_64', downloadUrl, sig, name);
     } else if (/(-setup\.exe|\.nsis\.zip)$/i.test(name)) {
-      assignPlatform('windows-x86_64', item.url, sig, name);
+      assignPlatform('windows-x86_64', downloadUrl, sig, name);
     } else if (/\.AppImage(?:\.tar\.gz)?$/i.test(name)) {
-      assignPlatform('linux-x86_64', item.url, sig, name);
+      assignPlatform('linux-x86_64', downloadUrl, sig, name);
     }
   }
 
@@ -341,6 +353,7 @@ async function runPublishCli(rootDir) {
 
   const manifest = assembleLatestManifest({
     version,
+    tagName: release.tag_name,
     notes: release.body,
     pubDate: new Date().toISOString(),
     assets: hydratedAssets,

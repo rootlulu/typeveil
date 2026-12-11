@@ -350,7 +350,12 @@ pub async fn install_app_update(
             },
         )
         .await
-        .map_err(|e| format!("下载或签名校验失败：{e}"))?;
+        .map_err(|e| {
+            if let Ok(mut guard) = state.cached_update.lock() {
+                *guard = None;
+            }
+            format!("下载或签名校验失败：{e}")
+        })?;
 
     emit_progress(
         &app,
