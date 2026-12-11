@@ -163,7 +163,7 @@ export class InlineLinkPopover {
   }
 
   flushDraft(): void {
-    if (!this.el.hidden && document.activeElement === this.input) {
+    if (!this.el.hidden && this.activeRange && this.input.value.trim() !== this.initialHref) {
       this.commitHref(false);
     }
   }

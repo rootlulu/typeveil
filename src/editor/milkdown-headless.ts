@@ -100,6 +100,10 @@ export type RichOrSourceCommand =
 
 export interface MilkdownHeadlessCallbacks {
   initialMarkdown: string;
+  initialAnchorBlock?: number;
+  initialPmPos?: number | null;
+  initialScrollTop?: number;
+  initialScrollRatio?: number;
   imeGuard: ImeAndInputGuard;
   getDocToken: () => string | null;
   isTypewriterEnabled: () => boolean;
@@ -107,6 +111,7 @@ export interface MilkdownHeadlessCallbacks {
   onActiveHeadingChange: (headingIdx: number) => void;
   onPasteImageFile: (file: File) => void;
   onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
+  onViewActivity?: () => void;
 }
 
 export class MilkdownHeadlessController {
@@ -127,6 +132,8 @@ export class MilkdownHeadlessController {
   private lastEffectiveMd = '';
   private typewriterRaf: number | null = null;
   private detachDomListeners: (() => void) | null = null;
+  private detachScrollRestore: (() => void) | null = null;
+  private restoringScroll = false;
 
   constructor(mountEl: HTMLElement, callbacks: MilkdownHeadlessCallbacks) {
     this.mountEl = mountEl;
@@ -156,7 +163,15 @@ export class MilkdownHeadlessController {
 
     const safeImageViewPlugin = $view(
       imageSchema.node,
-      () => (node, view, getPos) => new SafeImageNodeView(node, view, getPos, this.callbacks.getDocToken),
+      () => (node, view, getPos) =>
+        new SafeImageNodeView(
+          node,
+          view,
+          getPos,
+          this.callbacks.getDocToken,
+          this.mathDrafts,
+          this.callbacks.onDraftDirtyChange,
+        ),
     );
 
     const safeHtmlViewPlugin = $view(
@@ -618,6 +633,9 @@ export class MilkdownHeadlessController {
               headingPicker.syncPosition(view);
               if (!view.state.selection.eq(prevState.selection)) {
                 this.reportActiveHeadingFromSelection(view);
+                if (this.readyForMutations) {
+                  this.callbacks.onViewActivity?.();
+                }
               }
             }
             if (this.readyForMutations && !this.destroyed && !view.state.doc.eq(prevState.doc)) {
@@ -825,6 +843,9 @@ export class MilkdownHeadlessController {
     const viewport = this.mountEl.parentElement;
     const onViewportScroll = () => {
       this.reportActiveHeadingFromScroll();
+      if (this.readyForMutations && !this.restoringScroll) {
+        this.callbacks.onViewActivity?.();
+      }
     };
     viewport?.addEventListener('scroll', onViewportScroll, { passive: true });
 
@@ -834,10 +855,159 @@ export class MilkdownHeadlessController {
       viewport?.removeEventListener('scroll', onViewportScroll);
     };
 
+    this.restoreInitialSelection();
     this.initialCanonicalMd = this.rawSerialize();
     this.lastCanonicalMd = this.initialCanonicalMd;
     this.lastEffectiveMd = this.callbacks.initialMarkdown;
     this.readyForMutations = true;
+  }
+
+  private restoreInitialSelection(): void {
+    if (!this.editor || this.destroyed) return;
+    const { initialPmPos, initialAnchorBlock } = this.callbacks;
+    if (
+      (typeof initialPmPos !== 'number' || !Number.isFinite(initialPmPos) || initialPmPos <= 0) &&
+      (typeof initialAnchorBlock !== 'number' || initialAnchorBlock <= 1)
+    ) {
+      return;
+    }
+    try {
+      this.editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const { doc } = view.state;
+        let targetPos: number | null = null;
+        if (typeof initialPmPos === 'number' && Number.isFinite(initialPmPos) && initialPmPos >= 0) {
+          targetPos = Math.max(0, Math.min(Math.floor(initialPmPos), doc.content.size));
+        } else if (typeof initialAnchorBlock === 'number' && initialAnchorBlock > 1) {
+          const targetIdx = Math.max(0, Math.min(Math.floor(initialAnchorBlock) - 1, doc.childCount - 1));
+          let found = 0;
+          doc.forEach((_child, offset, index) => {
+            if (index === targetIdx) {
+              found = offset;
+            }
+          });
+          targetPos = Math.min(found + 1, doc.content.size);
+        }
+        if (targetPos !== null) {
+          const tr = view.state.tr.setSelection(TextSelection.near(doc.resolve(targetPos)));
+          view.dispatch(tr);
+        }
+      });
+    } catch {
+      // Ignore transient selection restoration failures on altered documents.
+    }
+  }
+
+  restoreInitialViewportScroll(): void {
+    if (this.destroyed) return;
+    const viewport = this.mountEl.parentElement;
+    if (!viewport) return;
+    const scrollTop = this.callbacks.initialScrollTop;
+    const scrollRatio = this.callbacks.initialScrollRatio ?? 0;
+
+    if (typeof scrollTop !== 'number' || !Number.isFinite(scrollTop) || scrollTop < 0) {
+      // Mode-switch approximation without saved pixel scrollTop: align target block if > 1.
+      const blockIdx = this.callbacks.initialAnchorBlock ?? 1;
+      if (blockIdx > 1 && this.proseHost) {
+        const prosemirrorRoot = this.proseHost.querySelector('.typeveil-prosemirror');
+        const children = prosemirrorRoot ? Array.from(prosemirrorRoot.children) : [];
+        const el = children[Math.min(blockIdx - 1, Math.max(0, children.length - 1))];
+        if (el instanceof HTMLElement) {
+          el.scrollIntoView({ block: 'start' });
+        }
+      }
+      return;
+    }
+
+    this.detachScrollRestore?.();
+    this.detachScrollRestore = null;
+
+    const apply = () => {
+      if (this.destroyed) return;
+      this.restoringScroll = true;
+      try {
+        const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+        if (scrollTop > 0 && (scrollTop <= maxScroll || maxScroll === 0)) {
+          viewport.scrollTop = scrollTop;
+        } else if (scrollRatio > 0 && maxScroll > 0) {
+          viewport.scrollTop = Math.round(maxScroll * Math.min(1, Math.max(0, scrollRatio)));
+        } else {
+          viewport.scrollTop = Math.max(0, Math.min(scrollTop, maxScroll));
+        }
+      } finally {
+        this.restoringScroll = false;
+      }
+    };
+
+    apply();
+    if (scrollTop <= 0 && scrollRatio <= 0) {
+      return;
+    }
+
+    let rafId: number | null = requestAnimationFrame(() => {
+      rafId = null;
+      apply();
+    });
+    let observer: ResizeObserver | null = null;
+    const stop = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      observer?.disconnect();
+      observer = null;
+      clearTimeout(timer);
+      viewport.removeEventListener('wheel', stop);
+      viewport.removeEventListener('pointerdown', stop);
+      viewport.removeEventListener('touchstart', stop);
+      window.removeEventListener('keydown', stop, true);
+      if (this.detachScrollRestore === stop) {
+        this.detachScrollRestore = null;
+      }
+    };
+    const timer = setTimeout(stop, 600);
+    if (typeof ResizeObserver !== 'undefined' && this.proseHost) {
+      observer = new ResizeObserver(() => {
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            apply();
+          });
+        }
+      });
+      observer.observe(this.proseHost);
+    }
+    viewport.addEventListener('wheel', stop, { passive: true });
+    viewport.addEventListener('pointerdown', stop, { passive: true });
+    viewport.addEventListener('touchstart', stop, { passive: true });
+    window.addEventListener('keydown', stop, true);
+    this.detachScrollRestore = stop;
+  }
+
+  getViewSnapshot(): {
+    cursorLine: number;
+    pmPos: number | null;
+    scrollTop: number;
+    scrollRatio: number;
+  } {
+    const vp = this.mountEl.parentElement;
+    const scrollTop = vp ? Math.max(0, vp.scrollTop) : 0;
+    const maxScroll = vp ? Math.max(0, vp.scrollHeight - vp.clientHeight) : 0;
+    const scrollRatio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
+    let pmPos: number | null = null;
+    if (this.editor && !this.destroyed) {
+      try {
+        pmPos = this.editor.action((ctx) => ctx.get(editorViewCtx).state.selection.head);
+      } catch {
+        pmPos = null;
+      }
+    }
+    return {
+      cursorLine: this.getApproxBlockIndex(),
+      pmPos,
+      scrollTop,
+      scrollRatio,
+    };
   }
 
   private scheduleTypewriterScroll(): void {
@@ -873,12 +1043,14 @@ export class MilkdownHeadlessController {
     if (!this.editor || this.destroyed || !this.readyForMutations) {
       return this.lastEffectiveMd;
     }
-    // Synchronously commit any active math, link, or codeblock-language draft into ProseMirror first!
+    // Synchronously commit any active math, HTML, image, link, or codeblock-language draft into ProseMirror first!
     this.mathDrafts.flushAll();
     this.popover?.flushDraft();
-    const active = document.activeElement;
-    if (active instanceof HTMLInputElement && active.classList.contains('typeveil-codeblock-lang')) {
-      active.dispatchEvent(new Event('typeveil-flush-lang'));
+    const langInputs = this.proseHost?.querySelectorAll<HTMLInputElement>('input.typeveil-codeblock-lang');
+    if (langInputs) {
+      for (const inp of Array.from(langInputs)) {
+        inp.dispatchEvent(new Event('typeveil-flush-lang'));
+      }
     }
     if (!this.pendingDocSync) {
       return this.lastEffectiveMd;
@@ -1292,11 +1464,23 @@ export class MilkdownHeadlessController {
     return clone.innerHTML;
   }
 
-  focus(): void {
+  focus(preventScroll = false): void {
     if (!this.editor || this.destroyed) return;
+    const vp = this.mountEl.parentElement;
+    const savedTop = vp ? vp.scrollTop : 0;
+    const savedLeft = vp ? vp.scrollLeft : 0;
     this.editor.action((ctx) => {
-      ctx.get(editorViewCtx).focus();
+      const view = ctx.get(editorViewCtx);
+      if (preventScroll && view.dom instanceof HTMLElement) {
+        view.dom.focus({ preventScroll: true });
+      } else {
+        view.focus();
+      }
     });
+    if (preventScroll && vp) {
+      if (vp.scrollTop !== savedTop) vp.scrollTop = savedTop;
+      if (vp.scrollLeft !== savedLeft) vp.scrollLeft = savedLeft;
+    }
   }
 
   async destroy(): Promise<void> {
@@ -1304,6 +1488,8 @@ export class MilkdownHeadlessController {
     this.destroyed = true;
     this.readyForMutations = false;
     this.pendingDocSync = false;
+    this.detachScrollRestore?.();
+    this.detachScrollRestore = null;
     if (this.typewriterRaf !== null) {
       cancelAnimationFrame(this.typewriterRaf);
       this.typewriterRaf = null;

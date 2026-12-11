@@ -10,7 +10,7 @@ use tauri::{
 };
 
 static HANDSHAKE_SEQ: AtomicU64 = AtomicU64::new(1);
-const CLOSE_PRECHECK_TIMEOUT_MS: u64 = 1500;
+const CLOSE_PRECHECK_TIMEOUT_MS: u64 = 4000;
 
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
@@ -188,6 +188,7 @@ impl WindowLifecycleRegistry {
         revision: u64,
         saved_revision: u64,
         is_dirty: bool,
+        needs_confirm: bool,
     ) -> PrecheckOutcome {
         let Ok(mut guard) = self.records.lock() else {
             return PrecheckOutcome::Ignore;
@@ -203,7 +204,7 @@ impl WindowLifecycleRegistry {
         if rec.stage != CloseStage::Precheck {
             return PrecheckOutcome::Ignore;
         }
-        if !is_dirty {
+        if !needs_confirm {
             rec.stage = CloseStage::Approved;
             rec.active_handshake_id = 0;
             PrecheckOutcome::CloseClean
@@ -236,6 +237,18 @@ impl WindowLifecycleRegistry {
             return true;
         }
         false
+    }
+
+    pub fn revoke_force_close(&self, label: &str) {
+        if let Ok(mut guard) = self.records.lock() {
+            if let Some(rec) = guard.get_mut(label) {
+                if rec.stage == CloseStage::Approved {
+                    rec.stage = CloseStage::Idle;
+                    rec.active_handshake_id = 0;
+                    rec.quit_whole_app = false;
+                }
+            }
+        }
     }
 }
 
@@ -440,6 +453,7 @@ pub fn finish_close_precheck(
     revision: u64,
     saved_revision: u64,
     is_dirty: bool,
+    needs_confirm: bool,
     quit_whole_app: bool,
     lifecycle: State<'_, WindowLifecycleRegistry>,
 ) {
@@ -451,6 +465,7 @@ pub fn finish_close_precheck(
         revision,
         saved_revision,
         is_dirty,
+        needs_confirm,
     ) {
         PrecheckOutcome::Ignore => {}
         PrecheckOutcome::CloseClean => {
@@ -507,7 +522,7 @@ mod tests {
 
         // Late frontend precheck and frontend cancel cannot override active NativeConfirm.
         assert!(matches!(
-            lc.consume_close_precheck("main", hid, 1, 2, 0, true),
+            lc.consume_close_precheck("main", hid, 1, 2, 0, true, true),
             PrecheckOutcome::Ignore
         ));
         lc.clear_prompt("main");
@@ -515,18 +530,47 @@ mod tests {
 
         // User clicking Cancel in native dialog resets to Idle so subsequent closes run fresh precheck.
         lc.finish_native_cancel("main", hid);
+
+        // Fallback confirm dialog when dirty draft exceeded quota (`needs_confirm = true`).
+        let hid_fallback = match lc.begin_close_handshake("main", true) {
+            CloseHandshakeStep::AskFrontendFlush(id) => id,
+            _ => panic!("expected AskFrontendFlush"),
+        };
+        assert!(matches!(
+            lc.consume_close_precheck("main", hid_fallback, 1, 3, 0, true, true),
+            PrecheckOutcome::ShowDirtyDialog
+        ));
+        lc.clear_prompt("main");
+
+        // Hot Exit: dirty buffer whose draft persisted cleanly (`is_dirty = true, needs_confirm = false`) closes cleanly.
         let hid2 = match lc.begin_close_handshake("main", true) {
             CloseHandshakeStep::AskFrontendFlush(id) => id,
-            _ => panic!("expected fresh AskFrontendFlush after native cancel"),
+            _ => panic!("expected fresh AskFrontendFlush after cancel"),
         };
         assert_ne!(hid, hid2);
         assert!(matches!(
-            lc.consume_close_precheck("main", hid2, 1, 2, 2, false),
+            lc.consume_close_precheck("main", hid2, 1, 3, 0, true, false),
             PrecheckOutcome::CloseClean
         ));
         assert!(matches!(
             lc.begin_close_handshake("main", true),
             CloseHandshakeStep::AllowImmediate
+        ));
+    }
+
+    #[test]
+    fn approve_and_revoke_force_close_restores_idle_guard() {
+        let lc = WindowLifecycleRegistry::default();
+        assert!(lc.approve_force_close("main", false));
+        assert!(matches!(
+            lc.begin_close_handshake("main", true),
+            CloseHandshakeStep::AllowImmediate
+        ));
+
+        lc.revoke_force_close("main");
+        assert!(matches!(
+            lc.begin_close_handshake("main", false),
+            CloseHandshakeStep::AskFrontendFlush(_)
         ));
     }
 }

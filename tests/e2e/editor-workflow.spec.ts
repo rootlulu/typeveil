@@ -562,37 +562,53 @@ test.describe('Typeveil core desktop workflow', () => {
     await expect(page.getByTestId('license-activated-info')).toContainText('DEMO0001');
   });
 
-  test('shows in-app close confirmation modal for dirty doc, allows cancel & retry, and force-closes on discard', async ({
+  test('hot-exits dirty untitled doc without prompt, restores on reload, and prompts on Option A single-tab Ctrl+W', async ({
     page,
   }) => {
     await page.goto('/');
     await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
-    // Dirty the untitled document in Source Mode (matching user repro!)
+    // Dirty the untitled document in Source Mode
     await page.keyboard.press('Control+/');
     await page.locator('.typeveil-source-host .cm-content').click();
     await page.keyboard.type('sdfg');
     await expect(page.getByTestId('dirty-indicator')).toBeVisible();
 
-    // Click top-right × -> shows crisp in-app CloseConfirmModal immediately
-    await page.getByLabel('关闭窗口').click();
-    await expect(page.getByTestId('close-confirm-modal')).toBeVisible();
+    // Option A: Ctrl+W on the sole dirty tab prompts to discard & resets to clean Untitled without closing window
+    await page.keyboard.press('Control+w');
+    await expect(page.getByTestId('app-dialog-modal')).toBeVisible();
+    await page.getByTestId('app-dialog-cancel').click();
+    await expect(page.getByTestId('app-dialog-modal')).toHaveCount(0);
 
-    // Cancel dismisses cleanly
-    await page.getByTestId('close-confirm-cancel').click();
+    // Clicking window close × (Windows/Linux) or Ctrl+Q (all platforms) Hot Exits cleanly WITHOUT showing CloseConfirmModal!
+    const winCloseBtn = page.getByLabel('关闭窗口');
+    if ((await winCloseBtn.count()) > 0) {
+      await winCloseBtn.click();
+    } else {
+      await page.keyboard.press('Control+q');
+    }
     await expect(page.getByTestId('close-confirm-modal')).toHaveCount(0);
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number })
+              .__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
+        ),
+      )
+      .toBe(1);
 
-    // Clicking × again (or Ctrl+Q) MUST NOT deadlock -> re-opens modal cleanly!
-    await page.keyboard.press('Control+q');
-    await expect(page.getByTestId('close-confirm-modal')).toBeVisible();
+    // Reload -> automatically restores dirty untitled draft in Source Mode!
+    await page.reload();
+    await expect(page.getByTestId('dirty-indicator')).toBeVisible();
+    await expect(page.locator('.typeveil-source-host .cm-content')).toContainText('sdfg');
 
-    // Click "不保存并关闭" -> calls confirmForceClose cleanly!
-    await page.getByTestId('close-confirm-discard').click();
-    await expect(page.getByTestId('close-confirm-modal')).toHaveCount(0);
-    const closedCount = await page.evaluate(
-      () => (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number }).__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
-    );
-    expect(closedCount).toBe(1);
+    // Confirming Option A Ctrl+W on sole dirty tab discards draft and resets to clean Untitled.md
+    await page.keyboard.press('Control+w');
+    await expect(page.getByTestId('app-dialog-modal')).toBeVisible();
+    await page.getByTestId('app-dialog-confirm').click();
+    await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
+    await expect(page.getByTestId('titlebar-filename')).toHaveText('Untitled.md');
   });
 
   test('fixes Ctrl+B/I double-toggle, Source Mode Ctrl+I/Ctrl+Shift+Z/Ctrl+Y & blank-click focus, self-containing replace, and Shortcuts Esc', async ({
@@ -1069,7 +1085,7 @@ test.describe('Typeveil core desktop workflow', () => {
     await expect(bottomTocBtn).toHaveClass(/active/);
   });
 
-  test('restores open saved tabs in order on reload and persists newly saved untitled doc before force close', async ({
+  test('restores open saved tabs and hot-exited dirty untitled draft in order on reload', async ({
     page,
   }) => {
     await page.goto('/');
@@ -1088,14 +1104,24 @@ test.describe('Typeveil core desktop workflow', () => {
 
     await expect
       .poll(async () =>
-        page.evaluate(() => localStorage.getItem('typeveil:lastOpenSession')),
-      )
-      .toBe(
-        JSON.stringify({
-          files: ['/workspace/Welcome.md', '/workspace/Notes.md'],
-          active: '/workspace/Welcome.md',
+        page.evaluate(() => {
+          const raw = localStorage.getItem('typeveil:sessionV1');
+          if (!raw) return null;
+          const parsed = JSON.parse(raw) as {
+            activeEntryId: string | null;
+            entries: Array<{ entryId: string; path: string | null }>;
+          };
+          return {
+            paths: parsed.entries.map((e) => e.path),
+            activePath:
+              parsed.entries.find((e) => e.entryId === parsed.activeEntryId)?.path ?? null,
+          };
         }),
-      );
+      )
+      .toEqual({
+        paths: ['/workspace/Welcome.md', '/workspace/Notes.md'],
+        activePath: '/workspace/Welcome.md',
+      });
 
     // Reload -> restores both saved tabs in exact order with Welcome.md active
     await page.reload();
@@ -1109,12 +1135,12 @@ test.describe('Typeveil core desktop workflow', () => {
     await expect(page.getByTestId('titlebar-filename')).toHaveText('Welcome.md');
     await expect(page.locator('.typeveil-prosemirror h1')).toHaveText('Typeveil');
 
-    // 2. Create a dirty Untitled tab and trigger "Save & Close" -> session must be persisted BEFORE confirmForceClose
+    // 2. Create a dirty Untitled tab and trigger Ctrl+Q -> Hot Exit persists session + draft BEFORE confirmForceClose
     await page.keyboard.press('Control+n');
     await expect(page.getByTestId('titlebar-filename')).toHaveText('Untitled.md');
     await page.keyboard.press('Control+/');
     await page.locator('.typeveil-source-host .cm-content').click();
-    await page.keyboard.type('# Saved Before Close');
+    await page.keyboard.type('# Hot Exited Draft');
     await expect(page.getByTestId('dirty-indicator')).toBeVisible();
 
     await page.evaluate(() => {
@@ -1131,36 +1157,44 @@ test.describe('Typeveil core desktop workflow', () => {
         },
         set(next: number) {
           current = next;
-          w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__ = localStorage.getItem('typeveil:lastOpenSession');
+          w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__ = localStorage.getItem('typeveil:sessionV1');
         },
       });
     });
 
     await page.keyboard.press('Control+q');
-    await expect(page.getByTestId('close-confirm-modal')).toBeVisible();
-    await page.getByTestId('close-confirm-save').click();
-    await expect(page.getByTestId('close-confirm-modal')).toHaveCount(0);
+    await expect.poll(async () =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number })
+            .__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
+      ),
+    ).toBe(1);
 
     const closeSnapshot = await page.evaluate(() => {
       const w = window as unknown as {
-        __TYPEVEIL_MOCK_FORCE_CLOSED__?: number;
         __TYPEVEIL_SESSION_AT_FORCE_CLOSE__?: string | null;
       };
-      return {
-        forceClosedCount: w.__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
-        sessionAtForceClose: w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__
-          ? (JSON.parse(w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__) as {
-              files: string[];
-              active: string | null;
-            })
-          : null,
-      };
+      const parsed = w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__
+        ? (JSON.parse(w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__) as {
+            activeEntryId: string | null;
+            entries: Array<{ entryId: string; path: string | null; draftId: string | null }>;
+          })
+        : null;
+      return parsed
+        ? {
+            paths: parsed.entries.map((e) => e.path),
+            lastHasDraft: Boolean(parsed.entries[2]?.draftId),
+            activeIsUntitled:
+              parsed.entries.find((e) => e.entryId === parsed.activeEntryId)?.path === null,
+          }
+        : null;
     });
 
-    expect(closeSnapshot.forceClosedCount).toBe(1);
-    expect(closeSnapshot.sessionAtForceClose).toEqual({
-      files: ['/workspace/Welcome.md', '/workspace/Notes.md', '/workspace/Untitled.md'],
-      active: '/workspace/Untitled.md',
+    expect(closeSnapshot).toEqual({
+      paths: ['/workspace/Welcome.md', '/workspace/Notes.md', null],
+      lastHasDraft: true,
+      activeIsUntitled: true,
     });
   });
 });

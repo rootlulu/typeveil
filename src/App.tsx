@@ -5,8 +5,13 @@ import {
   isMacPlatform,
   isTauriRuntime,
   type LicenseStatusPayload,
+  MAX_SINGLE_DRAFT_BYTES,
+  MAX_TOTAL_DRAFT_BYTES,
   type NativeFileDropPayload,
+  type PersistSessionTabInput,
   sanitizeExportStylesheetText,
+  type UpdateCheckResult,
+  type UpdateProgressPayload,
   type UserPreferences,
 } from './bridge/tauri-api';
 import { AppDialogModal, type AppDialogRequest } from './components/AppDialogModal';
@@ -20,6 +25,7 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { Sidebar } from './components/Sidebar';
 import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
+import { type DirtyUpdateChoice, UpdateModal } from './components/UpdateModal';
 import { EditorWorkspace, type EditorWorkspaceHandle } from './editor/EditorWorkspace';
 import type { SearchQuerySpec } from './editor/search-highlight';
 import {
@@ -92,31 +98,19 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-function waitBestEffort(promise: Promise<void>, timeoutMs: number): Promise<void> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(done, timeoutMs);
-    promise.then(done, done);
-  });
-}
+const utf8Encoder = new TextEncoder();
 
-function computeOpenSessionSnapshot(
-  tabs: ReadonlyArray<{ tabId: string; docToken: string | null }>,
+function computeSessionStructureSig(
+  tabs: ReadonlyArray<{
+    tabId: string;
+    entryId: string;
+    docToken: string | null;
+    mode: 'rich' | 'source';
+  }>,
   activeTabId: string,
-): { docTokens: string[]; activeDocToken: string | null; sig: string } {
-  const docTokens = tabs
-    .map((t) => t.docToken)
-    .filter((tok): tok is string => Boolean(tok));
-  const activeTab = tabs.find((t) => t.tabId === activeTabId);
-  const activeDocToken = activeTab?.docToken ?? null;
-  const sig = `${docTokens.join('\0')}\n${activeDocToken ?? ''}`;
-  return { docTokens, activeDocToken, sig };
+): string {
+  const activeEntryId = tabs.find((t) => t.tabId === activeTabId)?.entryId ?? '';
+  return `${tabs.map((t) => `${t.entryId}:${t.docToken ?? ''}:${t.mode}`).join('\0')}\n${activeEntryId}`;
 }
 
 export function App() {
@@ -160,12 +154,32 @@ export function App() {
   const [licenseModalOpen, setLicenseModalOpen] = useState(false);
   const licenseModalOpenRef = useRef(false);
   licenseModalOpenRef.current = licenseModalOpen;
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const updateModalOpenRef = useRef(false);
+  updateModalOpenRef.current = updateModalOpen;
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const updateInstallingRef = useRef(false);
+  updateInstallingRef.current = updateInstalling;
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateCheckInFlightRef = useRef<Promise<UpdateCheckResult | null> | null>(null);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [externalListenerReady, setExternalListenerReady] = useState(false);
   const startupRestoredRef = useRef(false);
   const [sessionRestored, setSessionRestored] = useState(false);
-  const sessionPersistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const sessionPersistChainRef = useRef<
+    Promise<{ ok: boolean; allDirtyPersisted: boolean }>
+  >(Promise.resolve({ ok: true, allDirtyPersisted: true }));
   const lastPersistedSessionSigRef = useRef<string | null>(null);
+  const persistedDraftsRef = useRef<
+    Map<string, { draftId: string; revision: number; byteLen: number }>
+  >(new Map());
+  const notifiedOverQuotaRevRef = useRef<Map<string, number>>(new Map());
+  const sessionOwnedRef = useRef(true);
+  const draftDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftMaxWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const viewDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const persistedFolderOpenRef = useRef(false);
   const [folderRefreshSeq, setFolderRefreshSeq] = useState(0);
   const [closeConfirm, setCloseConfirm] = useState<{
@@ -265,36 +279,342 @@ export function App() {
     });
   }, [store]);
 
-  const buildOpenSessionSnapshot = useCallback(() => {
-    const snap = store.getState();
-    return computeOpenSessionSnapshot(snap.tabs, snap.activeTabId);
-  }, [store]);
-
-  const openSessionSig = useMemo(
-    () => computeOpenSessionSnapshot(state.tabs, state.activeTabId).sig,
+  const sessionStructureSig = useMemo(
+    () => computeSessionStructureSig(state.tabs, state.activeTabId),
     [state.activeTabId, state.tabs],
   );
 
-  const persistOpenSessionNow = useCallback((): Promise<void> => {
-    const { docTokens, activeDocToken, sig } = buildOpenSessionSnapshot();
-    if (!startupRestoredRef.current && docTokens.length === 0) {
-      return sessionPersistChainRef.current;
+  const clearScheduledSessionTimers = useCallback(() => {
+    if (draftDebounceTimerRef.current !== null) {
+      clearTimeout(draftDebounceTimerRef.current);
+      draftDebounceTimerRef.current = null;
     }
-    if (sig === lastPersistedSessionSigRef.current) {
-      return sessionPersistChainRef.current;
+    if (draftMaxWaitTimerRef.current !== null) {
+      clearTimeout(draftMaxWaitTimerRef.current);
+      draftMaxWaitTimerRef.current = null;
     }
-    lastPersistedSessionSigRef.current = sig;
-    const run = () =>
-      desktopApi.persistOpenSession(docTokens, activeDocToken).catch((err) => {
-        if (lastPersistedSessionSigRef.current === sig) {
-          lastPersistedSessionSigRef.current = null;
+    if (viewDebounceTimerRef.current !== null) {
+      clearTimeout(viewDebounceTimerRef.current);
+      viewDebounceTimerRef.current = null;
+    }
+  }, []);
+
+  const notifyOverQuotaOnce = useCallback(
+    (entryId: string, revision: number) => {
+      if (notifiedOverQuotaRevRef.current.get(entryId) === revision) return;
+      notifiedOverQuotaRevRef.current.set(entryId, revision);
+      store.setStatusNotice('当前未保存修改超出草稿缓存上限（8MB/32MB），退出前请手动保存');
+    },
+    [store],
+  );
+
+  const flushSessionNow = useCallback(
+    (opts?: {
+      forClose?: boolean;
+      discardAllDirty?: boolean;
+      strict?: boolean;
+    }): Promise<{ ok: boolean; allDirtyPersisted: boolean }> => {
+      if (opts?.forClose || opts?.discardAllDirty) {
+        clearScheduledSessionTimers();
+      }
+
+      const executeAttempt = async (
+        forceUpsertEntries?: Set<string>,
+      ): Promise<{
+        ok: boolean;
+        allDirtyPersisted: boolean;
+        missingEntryIds: string[];
+      }> => {
+        const preSnap = store.getState();
+        if (!licenseAllowedRef.current) {
+          return { ok: false, allDirtyPersisted: !preSnap.anyDirty, missingEntryIds: [] };
         }
-        console.error('[App] persist open session failed:', err);
-      });
-    const next = sessionPersistChainRef.current.then(run, run);
-    sessionPersistChainRef.current = next;
-    return next;
-  }, [buildOpenSessionSnapshot]);
+        // Protect persisted disk session if quit arrives before startup restore completes.
+        if (
+          !startupRestoredRef.current &&
+          !preSnap.anyDirty &&
+          preSnap.tabs.every((t) => !t.path)
+        ) {
+          return { ok: true, allDirtyPersisted: true, missingEntryIds: [] };
+        }
+
+        editorRef.current?.captureViewState();
+        const snap = store.getState();
+        const activeTab = store.getTabById(snap.activeTabId) ?? snap.tabs[0];
+        const activeEntryId = activeTab?.entryId ?? null;
+
+        // Allocate 32 MiB total draft quota with Active tab prioritized first, then tab order.
+        const order = snap.tabs
+          .map((_, idx) => idx)
+          .sort((a, b) => {
+            const aAct = snap.tabs[a].entryId === activeEntryId ? 0 : 1;
+            const bAct = snap.tabs[b].entryId === activeEntryId ? 0 : 1;
+            return aAct - bAct || a - b;
+          });
+
+        let usedTotalBytes = 0;
+        const plannedByteLengths = new Map<string, number>();
+        const actionsByIndex = new Map<
+          number,
+          { isDirty: boolean; action: PersistSessionTabInput['draftAction']; omitTab?: boolean }
+        >();
+
+        for (const idx of order) {
+          const tab = snap.tabs[idx];
+          if (opts?.discardAllDirty && tab.isDirty) {
+            if (!tab.path || !tab.docToken) {
+              actionsByIndex.set(idx, {
+                isDirty: false,
+                action: { op: 'clean' },
+                omitTab: true,
+              });
+            } else {
+              actionsByIndex.set(idx, {
+                isDirty: false,
+                action: { op: 'clean' },
+              });
+            }
+            continue;
+          }
+
+          if (!tab.isDirty) {
+            actionsByIndex.set(idx, {
+              isDirty: false,
+              action: { op: 'clean' },
+              omitTab: !tab.path && !tab.docToken,
+            });
+            continue;
+          }
+
+          const persisted = persistedDraftsRef.current.get(tab.entryId);
+          // Background timer must never flush or store half-typed uncommitted HTML/math sub-drafts.
+          if (!opts?.forClose && tab.hasUncommittedDraft) {
+            if (persisted && usedTotalBytes + persisted.byteLen <= MAX_TOTAL_DRAFT_BYTES) {
+              usedTotalBytes += persisted.byteLen;
+              plannedByteLengths.set(tab.entryId, persisted.byteLen);
+              actionsByIndex.set(idx, {
+                isDirty: true,
+                action: {
+                  op: 'keep',
+                  expectedDraftId: persisted.draftId,
+                  revision: persisted.revision,
+                },
+              });
+            } else if (tab.path && tab.docToken) {
+              actionsByIndex.set(idx, { isDirty: false, action: { op: 'clean' } });
+            } else {
+              actionsByIndex.set(idx, {
+                isDirty: false,
+                action: { op: 'clean' },
+                omitTab: true,
+              });
+            }
+            continue;
+          }
+
+          const canKeep =
+            Boolean(persisted) &&
+            persisted!.revision === tab.revision &&
+            !forceUpsertEntries?.has(tab.entryId);
+
+          if (canKeep && persisted) {
+            if (
+              persisted.byteLen <= MAX_SINGLE_DRAFT_BYTES &&
+              usedTotalBytes + persisted.byteLen <= MAX_TOTAL_DRAFT_BYTES
+            ) {
+              usedTotalBytes += persisted.byteLen;
+              plannedByteLengths.set(tab.entryId, persisted.byteLen);
+              actionsByIndex.set(idx, {
+                isDirty: true,
+                action: {
+                  op: 'keep',
+                  expectedDraftId: persisted.draftId,
+                  revision: persisted.revision,
+                },
+              });
+            } else {
+              if (!opts?.forClose) notifyOverQuotaOnce(tab.entryId, tab.revision);
+              actionsByIndex.set(idx, {
+                isDirty: true,
+                action: { op: 'dropOverQuotaOrDiscarded' },
+              });
+            }
+            continue;
+          }
+
+          // Fast O(1) UTF-16 code unit lower-bound check before allocating UTF-8 buffer.
+          if (tab.currentMarkdown.length > MAX_SINGLE_DRAFT_BYTES) {
+            if (!opts?.forClose) notifyOverQuotaOnce(tab.entryId, tab.revision);
+            actionsByIndex.set(idx, {
+              isDirty: true,
+              action: { op: 'dropOverQuotaOrDiscarded' },
+            });
+            continue;
+          }
+
+          const byteLen = utf8Encoder.encode(tab.currentMarkdown).length;
+          if (
+            byteLen > MAX_SINGLE_DRAFT_BYTES ||
+            usedTotalBytes + byteLen > MAX_TOTAL_DRAFT_BYTES
+          ) {
+            if (!opts?.forClose) notifyOverQuotaOnce(tab.entryId, tab.revision);
+            actionsByIndex.set(idx, {
+              isDirty: true,
+              action: { op: 'dropOverQuotaOrDiscarded' },
+            });
+            continue;
+          }
+
+          usedTotalBytes += byteLen;
+          plannedByteLengths.set(tab.entryId, byteLen);
+          actionsByIndex.set(idx, {
+            isDirty: true,
+            action: {
+              op: 'upsert',
+              revision: tab.revision,
+              content: tab.currentMarkdown,
+            },
+          });
+        }
+
+        const entries: PersistSessionTabInput[] = [];
+        for (let idx = 0; idx < snap.tabs.length; idx++) {
+          const tab = snap.tabs[idx];
+          const plan = actionsByIndex.get(idx);
+          if (!plan || plan.omitTab) continue;
+          const view = tab.viewState;
+          entries.push({
+            entryId: tab.entryId,
+            docToken: tab.docToken,
+            untitledIndex: tab.untitledIndex,
+            orphanFileName: tab.orphanFileName,
+            isDirty: plan.isDirty,
+            baseMtimeMs: tab.mtimeMs,
+            eol: tab.eol,
+            hasBom: tab.hasBom,
+            view: {
+              mode: tab.mode,
+              cursorLine: Math.max(1, view.cursorLine || tab.anchorLine || 1),
+              cursorCol: Math.max(0, view.cursorCol || 0),
+              pmPos: view.pmPos,
+              scrollTop: Math.max(0, view.scrollTop >= 0 ? view.scrollTop : 0),
+              scrollRatio: Math.min(1, Math.max(0, view.scrollRatio || 0)),
+            },
+            draftAction: plan.action,
+          });
+        }
+
+        const persistedActiveId =
+          activeEntryId && entries.some((e) => e.entryId === activeEntryId)
+            ? activeEntryId
+            : entries.length > 0
+              ? entries[entries.length - 1].entryId
+              : null;
+
+        const res = await desktopApi.persistSession(entries, persistedActiveId);
+        sessionOwnedRef.current = res.sessionOwned;
+        if (res.sessionOwned) {
+          const nextWatermarks = new Map<
+            string,
+            { draftId: string; revision: number; byteLen: number }
+          >();
+          for (const ack of res.persistedDrafts) {
+            const prevLen = persistedDraftsRef.current.get(ack.entryId)?.byteLen ?? 0;
+            nextWatermarks.set(ack.entryId, {
+              draftId: ack.draftId,
+              revision: ack.revision,
+              byteLen: plannedByteLengths.get(ack.entryId) ?? prevLen,
+            });
+          }
+          persistedDraftsRef.current = nextWatermarks;
+          lastPersistedSessionSigRef.current = computeSessionStructureSig(
+            snap.tabs,
+            snap.activeTabId,
+          );
+          if (!opts?.forClose && res.overQuotaEntryIds.length > 0) {
+            for (const eid of res.overQuotaEntryIds) {
+              const t = snap.tabs.find((x) => x.entryId === eid);
+              if (t) notifyOverQuotaOnce(eid, t.revision);
+            }
+          }
+        }
+
+        return {
+          ok: res.sessionOwned,
+          allDirtyPersisted: res.sessionOwned && res.allDirtyPersisted,
+          missingEntryIds: res.missingEntryIds,
+        };
+      };
+
+      const run = async (): Promise<{ ok: boolean; allDirtyPersisted: boolean }> => {
+        try {
+          let attempt = await executeAttempt();
+          if (attempt.ok && attempt.missingEntryIds.length > 0 && !opts?.discardAllDirty) {
+            attempt = await executeAttempt(new Set(attempt.missingEntryIds));
+          }
+          return { ok: attempt.ok, allDirtyPersisted: attempt.allDirtyPersisted };
+        } catch (err) {
+          lastPersistedSessionSigRef.current = null;
+          console.error('[App] persist session failed:', err);
+          if (opts?.strict) {
+            throw err;
+          }
+          return { ok: false, allDirtyPersisted: !store.getState().anyDirty };
+        }
+      };
+
+      const next = sessionPersistChainRef.current.then(run, run);
+      sessionPersistChainRef.current = next.catch(() => ({
+        ok: false,
+        allDirtyPersisted: false,
+      }));
+      return next;
+    },
+    [clearScheduledSessionTimers, notifyOverQuotaOnce, store],
+  );
+
+  const scheduleDraftBackup = useCallback(() => {
+    if (!startupRestoredRef.current || !licenseAllowedRef.current) return;
+    if (draftDebounceTimerRef.current !== null) {
+      clearTimeout(draftDebounceTimerRef.current);
+    }
+    draftDebounceTimerRef.current = setTimeout(() => {
+      draftDebounceTimerRef.current = null;
+      if (draftMaxWaitTimerRef.current !== null) {
+        clearTimeout(draftMaxWaitTimerRef.current);
+        draftMaxWaitTimerRef.current = null;
+      }
+      void flushSessionNow();
+    }, 1500);
+
+    if (draftMaxWaitTimerRef.current === null) {
+      draftMaxWaitTimerRef.current = setTimeout(() => {
+        draftMaxWaitTimerRef.current = null;
+        if (draftDebounceTimerRef.current !== null) {
+          clearTimeout(draftDebounceTimerRef.current);
+          draftDebounceTimerRef.current = null;
+        }
+        void flushSessionNow();
+      }, 5000);
+    }
+  }, [flushSessionNow]);
+
+  const scheduleViewStateSync = useCallback(() => {
+    if (!startupRestoredRef.current || !licenseAllowedRef.current) return;
+    if (viewDebounceTimerRef.current !== null) {
+      clearTimeout(viewDebounceTimerRef.current);
+    }
+    viewDebounceTimerRef.current = setTimeout(() => {
+      viewDebounceTimerRef.current = null;
+      void flushSessionNow();
+    }, 2000);
+  }, [flushSessionNow]);
+
+  useEffect(() => {
+    return () => {
+      clearScheduledSessionTimers();
+    };
+  }, [clearScheduledSessionTimers]);
 
   useEffect(() => {
     let cancelled = false;
@@ -502,6 +822,7 @@ export function App() {
         if (tabId === store.getState().activeTabId) return;
         const target = store.getTabById(tabId);
         if (!target) return;
+        editorRef.current?.captureViewState();
         const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
         const nextSessionId = store.getState().sessionId + 1;
         try {
@@ -522,17 +843,23 @@ export function App() {
       enqueueTabOp(async () => {
         if (activeDialogRef.current !== null) return;
         const currentTabs = store.getState().tabs;
-        // Last tab closes the window via the existing graceful close handshake (avoiding double prompts
-        // and never blocking enqueueTabOp while waiting for the close confirm modal).
-        if (currentTabs.length <= 1) {
-          void desktopApi.windowClose();
-          return;
-        }
         if (tabId === store.getState().activeTabId) {
           await editorRef.current?.waitUntilSettledAndSync();
         }
         const tab = store.getTabById(tabId);
         if (!tab) return;
+        // Option A: closing the sole remaining tab resets to a fresh clean Untitled-1 (no window close);
+        // if already an untouched blank Untitled tab, keep focus without churning editor remounts.
+        if (
+          currentTabs.length <= 1 &&
+          !tab.path &&
+          !tab.isDirty &&
+          tab.currentMarkdown === '' &&
+          !tab.orphanFileName
+        ) {
+          editorRef.current?.focusActiveEditor();
+          return;
+        }
         const label = getTabDisplayLabel(tab, store.getState().tabs);
         if (
           tab.isDirty &&
@@ -619,7 +946,11 @@ export function App() {
           const eolAtSave = tabSnap.eol;
           const bomAtSave = tabSnap.hasBom;
           const displayLabelAtSave = getTabDisplayLabel(tabSnap, store.getState().tabs);
-          const suggestedNameAtSave = getDisplayFileName(tabSnap.path, tabSnap.untitledIndex);
+          const suggestedNameAtSave = getDisplayFileName(
+            tabSnap.path,
+            tabSnap.untitledIndex,
+            tabSnap.orphanFileName,
+          );
           const existingPath = forceSaveAs ? null : tabSnap.path;
           const currentDocToken = tabSnap.docToken;
           const currentMtime = tabSnap.mtimeMs;
@@ -711,6 +1042,7 @@ export function App() {
           if (wasUntitledAtEnqueue || forceSaveAs) {
             setFolderRefreshSeq((n) => n + 1);
           }
+          void flushSessionNow();
           if (!silent) showTransientNotice('已保存');
           return true;
         } catch (err) {
@@ -726,7 +1058,131 @@ export function App() {
       saveChainRef.current = nextOp;
       return nextOp;
     },
-    [showAlert, showConfirm, store, showTransientNotice],
+    [flushSessionNow, showAlert, showConfirm, store, showTransientNotice],
+  );
+
+  const saveAllDirtyTabs = useCallback(async (): Promise<boolean> => {
+    await editorRef.current?.waitUntilSettledAndSync();
+    const originalActiveTabId = store.getState().activeTabId;
+    const dirtyTabIds = store
+      .getState()
+      .tabs.filter((t) => t.isDirty)
+      .map((t) => t.tabId);
+    for (const tid of dirtyTabIds) {
+      const tab = store.getTabById(tid);
+      if (!tab || !tab.isDirty) continue;
+      if (!tab.path || !tab.docToken) {
+        await handleSelectTab(tid);
+      }
+      const ok = await performSave(false, false, tid);
+      if (!ok) {
+        return false;
+      }
+    }
+    if (
+      store.getState().activeTabId !== originalActiveTabId &&
+      store.getTabById(originalActiveTabId)
+    ) {
+      await handleSelectTab(originalActiveTabId);
+    }
+    await editorRef.current?.waitUntilSettledAndSync();
+    return !store.getState().anyDirty;
+  }, [handleSelectTab, performSave, store]);
+
+  const runUpdateCheck = useCallback(
+    async (manual: boolean): Promise<UpdateCheckResult | null> => {
+      if (updateInstallingRef.current) {
+        if (manual) setUpdateModalOpen(true);
+        return updateInfo;
+      }
+      if (manual && !licenseLockedRef.current) {
+        showTransientNotice('正在检查更新…');
+      }
+      let inFlight = updateCheckInFlightRef.current;
+      if (!inFlight) {
+        const p = desktopApi.checkAppUpdate();
+        const wrapped = p.then(
+          (res) => res,
+          (err) => {
+            throw err;
+          },
+        );
+        updateCheckInFlightRef.current = wrapped;
+        inFlight = wrapped;
+      }
+      try {
+        const res = await inFlight;
+        if (!res) return null;
+        if (res.available && res.version) {
+          setUpdateInfo(res);
+          setUpdateError(null);
+          if (manual) {
+            setUpdateModalOpen(true);
+          }
+        } else {
+          setUpdateInfo(null);
+          if (manual) {
+            await showAlert(`当前已是最新版本（v${res.currentVersion}）。`, '检查更新');
+          }
+        }
+        return res;
+      } catch (err) {
+        if (manual) {
+          await showAlert(err instanceof Error ? err.message : String(err), '检查更新失败');
+        }
+        return null;
+      } finally {
+        if (updateCheckInFlightRef.current === inFlight) {
+          updateCheckInFlightRef.current = null;
+        }
+      }
+    },
+    [showAlert, showTransientNotice, updateInfo],
+  );
+
+  const handleInstallUpdate = useCallback(
+    async (choice: DirtyUpdateChoice): Promise<void> => {
+      if (!updateInfo?.available || !updateInfo.version || updateInstallingRef.current) {
+        return;
+      }
+      const targetVersion = updateInfo.version;
+      setUpdateError(null);
+      await editorRef.current?.waitUntilSettledAndSync();
+
+      if (choice === 'save' || (choice === 'clean' && store.getState().anyDirty)) {
+        const allSaved = await saveAllDirtyTabs();
+        if (!allSaved) {
+          return;
+        }
+      }
+
+      if (!licenseLockedRef.current) {
+        try {
+          await flushSessionNow({
+            forClose: true,
+            discardAllDirty: choice === 'discard',
+            strict: true,
+          });
+        } catch (err) {
+          setUpdateError(
+            `保存打开标签会话失败，已中止更新：${err instanceof Error ? err.message : String(err)}`,
+          );
+          return;
+        }
+      }
+
+      setUpdateInstalling(true);
+      setUpdateProgress({ phase: 'downloading', downloadedBytes: 0, totalBytes: null });
+      try {
+        await desktopApi.installAppUpdate(targetVersion);
+      } catch (err) {
+        setUpdateError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUpdateInstalling(false);
+        setUpdateProgress(null);
+      }
+    },
+    [flushSessionNow, saveAllDirtyTabs, store, updateInfo],
   );
 
   // Auto-Save: when enabled and editing an already-saved active tab, save quietly after 2s idle.
@@ -737,7 +1193,11 @@ export function App() {
     const timer = setTimeout(() => {
       if (closingTabIdsRef.current.has(activeId)) return;
       if (store.getTabById(activeId)?.hasUncommittedDraft) return;
-      void performSave(false, true, activeId);
+      void performSave(false, true, activeId).then((saved) => {
+        if (!saved && store.getTabById(activeId)?.isDirty) {
+          scheduleDraftBackup();
+        }
+      });
     }, 2000);
     return () => clearTimeout(timer);
   }, [
@@ -748,7 +1208,43 @@ export function App() {
     state.path,
     state.revision,
     performSave,
+    scheduleDraftBackup,
     store,
+  ]);
+
+  // Background incremental Hot Exit draft backup: 1.5s debounce (max 5s continuous wait).
+  // Suppressed for active named files while AutoSave is active and unblocked so we do not double-fsync.
+  useEffect(() => {
+    if (!sessionRestored) return;
+    if (!state.anyDirty) {
+      if (persistedDraftsRef.current.size > 0) {
+        void flushSessionNow();
+      }
+      return;
+    }
+    if (state.hasUncommittedDraft) return;
+    const activeAutoSaveWillHandle = Boolean(state.autoSave && state.path && state.isDirty);
+    const hasOtherUnpersistedDirty = state.tabs.some((t) => {
+      if (!t.isDirty || t.hasUncommittedDraft) return false;
+      if (activeAutoSaveWillHandle && t.tabId === state.activeTabId) return false;
+      return persistedDraftsRef.current.get(t.entryId)?.revision !== t.revision;
+    });
+    if (!hasOtherUnpersistedDirty && activeAutoSaveWillHandle) {
+      return;
+    }
+    scheduleDraftBackup();
+  }, [
+    flushSessionNow,
+    scheduleDraftBackup,
+    sessionRestored,
+    state.activeTabId,
+    state.anyDirty,
+    state.autoSave,
+    state.hasUncommittedDraft,
+    state.isDirty,
+    state.path,
+    state.revision,
+    state.tabs,
   ]);
 
   const handleOpenByPath = useCallback(
@@ -770,6 +1266,7 @@ export function App() {
           return;
         }
         await editorRef.current?.waitUntilSettledAndSync();
+        editorRef.current?.captureViewState();
         const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
         const sessionBeforeRead = store.getState().sessionId;
         try {
@@ -814,6 +1311,7 @@ export function App() {
           return;
         }
         await editorRef.current?.waitUntilSettledAndSync();
+        editorRef.current?.captureViewState();
         const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
         const sessionBeforeRead = store.getState().sessionId;
         try {
@@ -845,6 +1343,7 @@ export function App() {
     (parentDir: string, rawName: string): Promise<boolean> =>
       enqueueTabOp(async () => {
         await editorRef.current?.waitUntilSettledAndSync();
+        editorRef.current?.captureViewState();
         const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
         try {
           const nextSessionId = store.getState().sessionId + 1;
@@ -1132,6 +1631,7 @@ export function App() {
         case 'file.new': {
           await enqueueTabOp(async () => {
             await editorRef.current?.waitUntilSettledAndSync();
+            editorRef.current?.captureViewState();
             const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
             const nextSessionId = store.getState().sessionId + 1;
             await desktopApi.activateOpenTab(nextSessionId, null);
@@ -1147,6 +1647,7 @@ export function App() {
         case 'file.open': {
           await enqueueTabOp(async () => {
             await editorRef.current?.waitUntilSettledAndSync();
+            editorRef.current?.captureViewState();
             const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
             try {
               const sessionBefore = store.getState().sessionId;
@@ -1211,6 +1712,7 @@ export function App() {
             const cleanBaseName = getDisplayFileName(
               curSnap.path,
               exportTab?.untitledIndex ?? 1,
+              exportTab?.orphanFileName ?? null,
             );
             const htmlBody =
               (await editorRef.current?.getExportHtml((relPaths) => {
@@ -1393,6 +1895,9 @@ export function App() {
           showTransientNotice(`主题目录：${folder}`);
           break;
         }
+        case 'help.check_update':
+          await runUpdateCheck(true);
+          break;
         case 'help.license':
           setLicenseModalOpen(true);
           break;
@@ -1412,11 +1917,12 @@ export function App() {
       openFindBar,
       performSave,
       persistUiPrefsNow,
-      showAlert,
-      showTransientNotice,
-      store,
-    ],
-  );
+       showAlert,
+       showTransientNotice,
+       store,
+       runUpdateCheck,
+     ],
+   );
 
   const handleRevealInFileManager = useCallback(
     (targetPath: string) => {
@@ -1457,6 +1963,7 @@ export function App() {
             if (existing) {
               if (existing.tabId !== store.getState().activeTabId) {
                 await editorRef.current?.waitUntilSettledAndSync();
+                editorRef.current?.captureViewState();
                 const outLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
                 const nextSid = store.getState().sessionId + 1;
                 await desktopApi.activateOpenTab(nextSid, existing.docToken);
@@ -1469,6 +1976,7 @@ export function App() {
             }
             try {
               await editorRef.current?.waitUntilSettledAndSync();
+              editorRef.current?.captureViewState();
               const outLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
               const nextSid = store.getState().sessionId + 1;
               const doc = await desktopApi.openDroppedDocument(payload.batchId, docPath, nextSid);
@@ -1547,6 +2055,7 @@ export function App() {
     for (let i = 0; i < 64; i++) {
       if (!licenseAllowedRef.current) break;
       await editorRef.current?.waitUntilSettledAndSync();
+      editorRef.current?.captureViewState();
       const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
       const sessionBefore = store.getState().sessionId;
       const nextSid = sessionBefore + 1;
@@ -1608,39 +2117,69 @@ export function App() {
           try {
             const sessionBefore = store.getState().sessionId;
             const nextSessionId = sessionBefore + 1;
-            const restoredSession = await desktopApi.restoreLastOpenDocuments(nextSessionId);
-            if (restoredSession.documents.length > 0) {
+            const restoredSession = await desktopApi.restoreSession(nextSessionId);
+            sessionOwnedRef.current = restoredSession.sessionOwned;
+            if (restoredSession.tabs.length > 0) {
               if (store.getState().sessionId === sessionBefore) {
-                const applied = store.restoreOpenDocuments(
-                  restoredSession.documents,
-                  restoredSession.activeDocToken,
+                const applied = store.restoreSessionTabs(
+                  restoredSession.tabs,
+                  restoredSession.activeEntryId,
                   nextSessionId,
                 );
                 if (applied) {
                   restoredApplied = true;
+                  const seeded = new Map<
+                    string,
+                    { draftId: string; revision: number; byteLen: number }
+                  >();
+                  for (const t of restoredSession.tabs) {
+                    if (t.isDirty && t.draftId) {
+                      seeded.set(t.entryId, {
+                        draftId: t.draftId,
+                        revision: Math.max(1, t.draftRevision || 1),
+                        byteLen: t.byteLen,
+                      });
+                    }
+                  }
+                  persistedDraftsRef.current = seeded;
+                  if (restoredSession.forcedSafeSourceMode) {
+                    store.setStatusNotice('上次异常退出，已以安全源码模式恢复会话');
+                  } else if (restoredSession.downgradedMissingFiles.length > 0) {
+                    store.setStatusNotice(
+                      `原文件 ${restoredSession.downgradedMissingFiles.join('、')} 已移动或删除，未保存草稿已恢复为未命名文档`,
+                    );
+                  }
                   setDocSessionKey((k) => k + 1);
                 }
               } else {
-                for (const doc of restoredSession.documents) {
-                  await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+                for (const doc of restoredSession.tabs) {
+                  if (doc.docToken) {
+                    await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+                  }
                 }
               }
             }
           } catch (err) {
-            console.error('[App] restore last open documents failed:', err);
+            console.error('[App] restore last session failed:', err);
           }
         } finally {
-          const snap = buildOpenSessionSnapshot();
+          const snap = store.getState();
+          const curSig = computeSessionStructureSig(snap.tabs, snap.activeTabId);
+          const hasOnlyUntouchedEmpty =
+            !snap.anyDirty && snap.tabs.every((t) => !t.path && !t.docToken);
           lastPersistedSessionSigRef.current =
-            restoredApplied || snap.docTokens.length === 0 ? snap.sig : null;
+            restoredApplied || hasOnlyUntouchedEmpty ? curSig : null;
           startupRestoredRef.current = true;
           setSessionRestored(true);
         }
       }
       await drainExternalOpenedFilesBody();
+      if (sessionOwnedRef.current) {
+        await editorRef.current?.waitUntilEditorReady();
+        void desktopApi.markSessionCleanBoot().catch(() => {});
+      }
     });
   }, [
-    buildOpenSessionSnapshot,
     drainExternalOpenedFilesBody,
     enqueueTabOp,
     externalListenerReady,
@@ -1650,12 +2189,23 @@ export function App() {
   ]);
 
   useEffect(() => {
+    if (!sessionRestored && !licenseLocked) return;
+    const timer = window.setTimeout(() => {
+      void runUpdateCheck(false);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [licenseLocked, runUpdateCheck, sessionRestored]);
+
+  useEffect(() => {
     if (!sessionRestored) return;
-    void persistOpenSessionNow();
-  }, [openSessionSig, persistOpenSessionNow, sessionRestored]);
+    if (sessionStructureSig === lastPersistedSessionSigRef.current) return;
+    void flushSessionNow();
+  }, [flushSessionNow, sessionRestored, sessionStructureSig]);
 
   const handleMenuActionRef = useRef(handleMenuAction);
   handleMenuActionRef.current = handleMenuAction;
+  const saveAllDirtyTabsRef = useRef(saveAllDirtyTabs);
+  saveAllDirtyTabsRef.current = saveAllDirtyTabs;
   const performSaveRef = useRef(performSave);
   performSaveRef.current = performSave;
   const handleSelectTabRef = useRef(handleSelectTab);
@@ -1664,8 +2214,8 @@ export function App() {
   handleNativeFileDropRef.current = handleNativeFileDrop;
   const drainExternalOpenedFilesRef = useRef(drainExternalOpenedFiles);
   drainExternalOpenedFilesRef.current = drainExternalOpenedFiles;
-  const persistOpenSessionNowRef = useRef(persistOpenSessionNow);
-  persistOpenSessionNowRef.current = persistOpenSessionNow;
+  const flushSessionNowRef = useRef(flushSessionNow);
+  flushSessionNowRef.current = flushSessionNow;
 
   useEffect(() => {
     let disposed = false;
@@ -1676,11 +2226,16 @@ export function App() {
     let unlistenDrop: (() => void) | undefined;
     let unlistenDragHover: (() => void) | undefined;
     let unlistenExternalOpen: (() => void) | undefined;
+    let unlistenUpdateProgress: (() => void) | undefined;
 
     void desktopApi
       .onMenuAction((id) => {
         if (id === 'file.close_tab') {
-          if (activeDialogRef.current !== null) return;
+          if (activeDialogRef.current !== null || updateInstallingRef.current) return;
+          if (updateModalOpenRef.current) {
+            setUpdateModalOpen(false);
+            return;
+          }
           if (shortcutsOpenRef.current) {
             setShortcutsOpen(false);
             return;
@@ -1694,12 +2249,16 @@ export function App() {
             return;
           }
         }
-        if (licenseLockedRef.current && id !== 'help.license') return;
+        if (licenseLockedRef.current && id !== 'help.license' && id !== 'help.check_update') {
+          return;
+        }
         if (
           activeDialogRef.current !== null ||
           closeConfirmOpenRef.current ||
           shortcutsOpenRef.current ||
-          licenseModalOpenRef.current
+          licenseModalOpenRef.current ||
+          updateModalOpenRef.current ||
+          updateInstallingRef.current
         ) {
           return;
         }
@@ -1721,19 +2280,25 @@ export function App() {
               revision: snap.revision,
               savedRevision: snap.savedRevision,
               isDirty: snap.anyDirty,
+              needsConfirm: snap.anyDirty,
               quitWholeApp,
             });
             return;
           }
           await editorRef.current?.waitUntilSettledAndSync();
-          await waitBestEffort(persistOpenSessionNowRef.current(), 600);
+          editorRef.current?.captureViewState();
+          const flushRes = await flushSessionNowRef.current({ forClose: true });
           const snap = store.getState();
+          const needsConfirm =
+            snap.anyDirty &&
+            (!flushRes.ok || !flushRes.allDirtyPersisted || licenseLockedRef.current);
           await desktopApi.finishClosePrecheck({
             handshakeId,
             sessionId: snap.sessionId,
             revision: snap.revision,
             savedRevision: snap.savedRevision,
             isDirty: snap.anyDirty,
+            needsConfirm,
             quitWholeApp,
           });
         } catch {
@@ -1761,26 +2326,9 @@ export function App() {
     void desktopApi
       .onSaveAndCloseRequest(async (quitWholeApp) => {
         try {
-          await editorRef.current?.waitUntilSettledAndSync();
-          const dirtyTabIds = store
-            .getState()
-            .tabs.filter((t) => t.isDirty)
-            .map((t) => t.tabId);
-          let allSaved = true;
-          for (const tid of dirtyTabIds) {
-            const tab = store.getTabById(tid);
-            if (!tab || !tab.isDirty) continue;
-            if (!tab.path || !tab.docToken) {
-              await handleSelectTabRef.current(tid);
-            }
-            const ok = await performSaveRef.current(false, false, tid);
-            if (!ok) {
-              allSaved = false;
-              break;
-            }
-          }
-          await editorRef.current?.waitUntilSettledAndSync();
+          const allSaved = await saveAllDirtyTabsRef.current();
           if (allSaved && !store.getState().anyDirty) {
+            await flushSessionNowRef.current({ forClose: true });
             await desktopApi.confirmForceClose(quitWholeApp);
           } else {
             await desktopApi.cancelClosePrompt();
@@ -1831,6 +2379,17 @@ export function App() {
         setExternalListenerReady(true);
       });
 
+    void desktopApi
+      .onUpdateProgress((payload) => {
+        if (!disposed) {
+          setUpdateProgress(payload);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenUpdateProgress = fn;
+      });
+
     return () => {
       disposed = true;
       unlistenMenu?.();
@@ -1840,6 +2399,7 @@ export function App() {
       unlistenDrop?.();
       unlistenDragHover?.();
       unlistenExternalOpen?.();
+      unlistenUpdateProgress?.();
     };
   }, [store]);
 
@@ -1912,7 +2472,15 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (activeDialog !== null || shortcutsOpen || licenseModalOpen) return;
+      if (
+        activeDialog !== null ||
+        shortcutsOpen ||
+        licenseModalOpen ||
+        updateModalOpen ||
+        updateInstalling
+      ) {
+        return;
+      }
       if (closeConfirm.open) {
         if ((e.metaKey || e.ctrlKey) && (e.key === 'w' || e.key === 'W') && !e.shiftKey && !e.altKey) {
           e.preventDefault();
@@ -2096,6 +2664,8 @@ export function App() {
     licenseModalOpen,
     shortcutsOpen,
     store,
+    updateInstalling,
+    updateModalOpen,
   ]);
 
   useEffect(() => {
@@ -2161,6 +2731,7 @@ export function App() {
           ) {
             store.applyExternalReload(doc);
             setDocSessionKey((k) => k + 1);
+            void flushSessionNowRef.current();
             showTransientNotice('已同步外部文件更新');
           }
         } else if (
@@ -2191,6 +2762,7 @@ export function App() {
             dismissedExternalMtimeRef.current.delete(tokenAtStart);
             store.applyExternalReload(doc);
             setDocSessionKey((k) => k + 1);
+            void flushSessionNowRef.current();
             showTransientNotice('已重新加载磁盘版本');
           }
         } else if (diskMtime >= 0) {
@@ -2309,7 +2881,7 @@ export function App() {
           setCloseConfirm((prev) => ({ ...prev, saving: true }));
           void (async () => {
             try {
-              await waitBestEffort(persistOpenSessionNow(), 600);
+              await flushSessionNow({ forClose: true, discardAllDirty: true });
             } finally {
               setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
             }
@@ -2321,27 +2893,9 @@ export function App() {
           setCloseConfirm((prev) => ({ ...prev, saving: true }));
           void (async () => {
             try {
-              await editorRef.current?.waitUntilSettledAndSync();
-              const dirtyTabIds = store
-                .getState()
-                .tabs.filter((t) => t.isDirty)
-                .map((t) => t.tabId);
-              let allSaved = true;
-              for (const tid of dirtyTabIds) {
-                const tab = store.getTabById(tid);
-                if (!tab || !tab.isDirty) continue;
-                if (!tab.path || !tab.docToken) {
-                  await handleSelectTab(tid);
-                }
-                const ok = await performSave(false, false, tid);
-                if (!ok) {
-                  allSaved = false;
-                  break;
-                }
-              }
-              await editorRef.current?.waitUntilSettledAndSync();
+              const allSaved = await saveAllDirtyTabs();
               if (allSaved && !store.getState().anyDirty) {
-                await persistOpenSessionNow();
+                await flushSessionNow({ forClose: true });
                 setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
                 await desktopApi.confirmForceClose(quitApp);
               } else {
@@ -2357,6 +2911,22 @@ export function App() {
       />
 
       <AppDialogModal request={activeDialog} onResolve={resolveActiveDialog} />
+
+      <UpdateModal
+        open={updateModalOpen}
+        result={updateInfo}
+        dirtyCount={state.tabs.filter((t) => t.isDirty).length}
+        updating={updateInstalling}
+        progress={updateProgress}
+        errorMsg={updateError}
+        onInstall={(choice) => void handleInstallUpdate(choice)}
+        onOpenReleasePage={(url) => void desktopApi.openExternalUrl(url)}
+        onClose={() => {
+          if (!updateInstalling) {
+            setUpdateModalOpen(false);
+          }
+        }}
+      />
 
       <LicenseModal
         open={licenseLocked || licenseModalOpen}
@@ -2426,6 +2996,7 @@ export function App() {
               setActiveMatchIndex(s.activeIndex);
             }}
             onPasteImageFile={(file, ownerTabId) => void handlePasteImageFile(file, ownerTabId)}
+            onViewActivity={scheduleViewStateSync}
           />
         </div>
 
@@ -2473,6 +3044,11 @@ export function App() {
         zoomPercent={state.zoomPercent}
         stats={state.stats}
         notice={state.statusNotice}
+        availableUpdateVersion={updateInfo?.available ? updateInfo.version : null}
+        onOpenUpdate={() => {
+          setUpdateError(null);
+          setUpdateModalOpen(true);
+        }}
         licenseStatus={licenseStatus}
         onOpenLicense={() => setLicenseModalOpen(true)}
         onToggleSidebar={() => void handleMenuAction('view.toggle_sidebar')}

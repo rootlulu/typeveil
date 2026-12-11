@@ -1,4 +1,4 @@
-import type { CustomThemeItem, RenamedTabPayload } from '../bridge/tauri-api';
+import type { CustomThemeItem, RenamedTabPayload, RestoredTabPayload } from '../bridge/tauri-api';
 
 export type EditorMode = 'rich' | 'source';
 export type BuiltinThemeName = 'github' | 'newsprint' | 'vue' | 'lapis' | 'night' | 'nord';
@@ -31,9 +31,35 @@ export interface WordStats {
   readingMinutes: number;
 }
 
+export interface TabViewState {
+  mode: EditorMode;
+  cursorLine: number;
+  cursorCol: number;
+  pmPos: number | null;
+  scrollTop: number;
+  scrollRatio: number;
+}
+
+export function createDefaultTabViewState(
+  mode: EditorMode = 'rich',
+  cursorLine = 1,
+  scrollTop = 0,
+): TabViewState {
+  return {
+    mode,
+    cursorLine: Math.max(1, cursorLine),
+    cursorCol: 0,
+    pmPos: null,
+    scrollTop,
+    scrollRatio: 0,
+  };
+}
+
 export interface OpenDocTab {
   tabId: string;
+  entryId: string;
   untitledIndex: number;
+  orphanFileName: string | null;
   path: string | null;
   dirPath: string | null;
   docToken: string | null;
@@ -42,6 +68,7 @@ export interface OpenDocTab {
   eol: 'LF' | 'CRLF';
   hasBom: boolean;
   mtimeMs: number | null;
+  diskMtimeMs: number | null;
   revision: number;
   savedRevision: number;
   isDirty: boolean;
@@ -49,6 +76,7 @@ export interface OpenDocTab {
   richMutatedSinceSync: boolean;
   mode: EditorMode;
   anchorLine: number;
+  viewState: TabViewState;
   activeHeadingIndex: number;
   toc: TocHeading[];
   stats: WordStats;
@@ -208,8 +236,13 @@ export function normalizeFsPathForMatch(path: string): string {
   return isWinLike ? norm.toLowerCase() : norm;
 }
 
-export function getDisplayFileName(path: string | null, untitledIndex = 1): string {
+export function getDisplayFileName(
+  path: string | null,
+  untitledIndex = 1,
+  orphanFileName: string | null = null,
+): string {
   if (!path) {
+    if (orphanFileName) return orphanFileName;
     return untitledIndex <= 1 ? 'Untitled.md' : `Untitled-${untitledIndex}.md`;
   }
   const normalized = path.replace(/\\/g, '/');
@@ -219,6 +252,9 @@ export function getDisplayFileName(path: string | null, untitledIndex = 1): stri
 
 export function getTabDisplayLabel(tab: OpenDocTab, allTabs: OpenDocTab[]): string {
   if (!tab.path) {
+    if (tab.orphanFileName) {
+      return `${tab.orphanFileName} (原文件缺失)`;
+    }
     const base = getDisplayFileName(null, tab.untitledIndex);
     const diskCollision = allTabs.some(
       (other) =>
@@ -256,6 +292,7 @@ export class DocSessionStore {
   private listeners = new Set<() => void>();
   private uncommittedDraftsByTab = new Map<string, Set<symbol>>();
   private tabSeq = 1;
+  private entrySeq = 1;
   private untitledSeq = 1;
 
   constructor(initialMarkdown = '', initialTheme: ThemeId = 'github') {
@@ -303,15 +340,22 @@ export class DocSessionStore {
     );
   }
 
+  private allocEntryId(): string {
+    return `e-${Date.now().toString(36)}-${this.entrySeq++}`;
+  }
+
   private buildEmptyTab(markdown = '', explicitUntitledIdx?: number): OpenDocTab {
     const tabId = `tab-${this.tabSeq++}`;
+    const entryId = this.allocEntryId();
     const untitledIndex = explicitUntitledIdx ?? this.untitledSeq++;
     if (explicitUntitledIdx && explicitUntitledIdx >= this.untitledSeq) {
       this.untitledSeq = explicitUntitledIdx + 1;
     }
     return {
       tabId,
+      entryId,
       untitledIndex,
+      orphanFileName: null,
       path: null,
       dirPath: null,
       docToken: null,
@@ -320,6 +364,7 @@ export class DocSessionStore {
       eol: 'LF',
       hasBom: false,
       mtimeMs: null,
+      diskMtimeMs: null,
       revision: 0,
       savedRevision: 0,
       isDirty: false,
@@ -327,6 +372,7 @@ export class DocSessionStore {
       richMutatedSinceSync: false,
       mode: 'rich',
       anchorLine: 1,
+      viewState: createDefaultTabViewState('rich', 1, 0),
       activeHeadingIndex: 0,
       toc: extractMarkdownToc(markdown),
       stats: computeWordStats(markdown),
@@ -634,9 +680,12 @@ export class DocSessionStore {
       this.state.tabs.length === 1;
 
     // Always allocate a fresh tabId even when replacing the initial untouched Untitled tab!
+    const initMode: EditorMode = forceSource ? 'source' : 'rich';
     const newTab: OpenDocTab = {
       tabId: `tab-${this.tabSeq++}`,
+      entryId: this.allocEntryId(),
       untitledIndex: 1,
+      orphanFileName: null,
       path: doc.path,
       dirPath: doc.dirPath,
       docToken: doc.docToken,
@@ -645,13 +694,15 @@ export class DocSessionStore {
       eol: doc.eol,
       hasBom: doc.hasBom,
       mtimeMs: doc.mtimeMs,
+      diskMtimeMs: doc.mtimeMs,
       revision: 0,
       savedRevision: 0,
       isDirty: false,
       hasUncommittedDraft: false,
       richMutatedSinceSync: false,
-      mode: forceSource ? 'source' : 'rich',
+      mode: initMode,
       anchorLine: 1,
+      viewState: createDefaultTabViewState(initMode, 1, 0),
       activeHeadingIndex: 0,
       toc: extractMarkdownToc(doc.content),
       stats: computeWordStats(doc.content),
@@ -699,11 +750,13 @@ export class DocSessionStore {
       const nextRev = tab.revision + 1;
       return {
         ...tab,
+        orphanFileName: null,
         rawBaseline: doc.content,
         currentMarkdown: doc.content,
         eol: doc.eol,
         hasBom: doc.hasBom,
         mtimeMs: doc.mtimeMs,
+        diskMtimeMs: doc.mtimeMs,
         revision: nextRev,
         savedRevision: nextRev,
         isDirty: false,
@@ -752,12 +805,15 @@ export class DocSessionStore {
     const nextTabs = this.state.tabs.map((tab) => {
       if (tab.tabId !== tid) return tab;
       const nextRevision = tab.revision + 1;
-      const matchesBaseline = nextMarkdown === tab.rawBaseline;
+      const matchesBaseline = nextMarkdown === tab.rawBaseline && !tab.orphanFileName;
       const savedRevision = matchesBaseline ? nextRevision : tab.savedRevision;
       const hasDraft = (this.uncommittedDraftsByTab.get(tid)?.size ?? 0) > 0;
+      const nextMtimeMs =
+        matchesBaseline && tab.path && tab.diskMtimeMs !== null ? tab.diskMtimeMs : tab.mtimeMs;
       return {
         ...tab,
         currentMarkdown: nextMarkdown,
+        mtimeMs: nextMtimeMs,
         revision: nextRevision,
         savedRevision,
         isDirty: !matchesBaseline || hasDraft,
@@ -790,9 +846,10 @@ export class DocSessionStore {
       ) {
         nextMarkdown = serializedFromRich;
       }
-      const matchesBaseline = nextMarkdown === tab.rawBaseline;
+      const matchesBaseline = nextMarkdown === tab.rawBaseline && !tab.orphanFileName;
       const savedRevision = matchesBaseline ? tab.revision : tab.savedRevision;
       const hasDraft = (this.uncommittedDraftsByTab.get(targetTabId)?.size ?? 0) > 0;
+      const safeLine = Math.max(1, anchorLine);
       return {
         ...tab,
         currentMarkdown: nextMarkdown,
@@ -801,7 +858,8 @@ export class DocSessionStore {
         hasUncommittedDraft: hasDraft,
         richMutatedSinceSync: false,
         mode: targetMode,
-        anchorLine: Math.max(1, anchorLine),
+        anchorLine: safeLine,
+        viewState: createDefaultTabViewState(targetMode, safeLine, -1),
         toc: extractMarkdownToc(nextMarkdown),
         stats: computeWordStats(nextMarkdown),
       };
@@ -846,10 +904,12 @@ export class DocSessionStore {
       const hasDraft = (this.uncommittedDraftsByTab.get(targetTabId)?.size ?? 0) > 0;
       return {
         ...tab,
+        orphanFileName: null,
         path: params.path,
         dirPath: params.dirPath ?? tab.dirPath,
         docToken: params.docToken,
         mtimeMs: params.mtimeMs,
+        diskMtimeMs: params.mtimeMs,
         rawBaseline: params.savedSnapshot,
         savedRevision: effectiveSavedRevision,
         isDirty: !matchesSavedContent || hasDraft,
@@ -888,56 +948,107 @@ export class DocSessionStore {
     });
   }
 
-  restoreOpenDocuments(
-    docs: Array<{
-      path: string;
-      dirPath: string;
-      workspaceRoot?: string;
-      docToken: string;
-      content: string;
-      eol: 'LF' | 'CRLF';
-      hasBom: boolean;
-      mtimeMs: number;
-      byteLen: number;
-      lineCount: number;
-    }>,
-    activeDocToken: string | null,
+  updateTabViewState(tabId: string, viewState: TabViewState, emitChange = false): void {
+    const idx = this.state.tabs.findIndex((t) => t.tabId === tabId);
+    if (idx < 0) return;
+    const cur = this.state.tabs[idx];
+    const nextLine = Math.max(1, viewState.cursorLine);
+    const updatedTab: OpenDocTab = {
+      ...cur,
+      anchorLine: nextLine,
+      viewState: {
+        ...viewState,
+        cursorLine: nextLine,
+      },
+    };
+    const nextTabs = this.state.tabs.slice();
+    nextTabs[idx] = updatedTab;
+    const nextState =
+      tabId === this.state.activeTabId
+        ? { ...this.state, tabs: nextTabs, anchorLine: nextLine }
+        : { ...this.state, tabs: nextTabs };
+    if (emitChange) {
+      this.emit(nextState);
+    } else {
+      this.state = nextState;
+    }
+  }
+
+  restoreSessionTabs(
+    restoredTabs: RestoredTabPayload[],
+    activeEntryId: string | null,
     explicitSessionId?: number,
   ): boolean {
-    if (docs.length === 0) return false;
-    const seen = new Set<string>(
+    if (restoredTabs.length === 0) return false;
+    const seenEntries = new Set<string>(this.state.tabs.map((t) => t.entryId));
+    const seenPaths = new Set<string>(
       this.state.tabs
         .filter((t): t is OpenDocTab & { path: string } => Boolean(t.path))
         .map((t) => normalizeFsPathForMatch(t.path)),
     );
     const newTabs: OpenDocTab[] = [];
-    for (const doc of docs) {
-      const norm = normalizeFsPathForMatch(doc.path);
-      if (seen.has(norm)) continue;
-      seen.add(norm);
-      const forceSource =
-        doc.lineCount > LARGE_DOC_LINE_LIMIT || doc.byteLen > LARGE_DOC_BYTE_LIMIT;
+    for (const item of restoredTabs) {
+      if (!item.entryId || seenEntries.has(item.entryId)) continue;
+      if (item.path) {
+        const norm = normalizeFsPathForMatch(item.path);
+        if (seenPaths.has(norm)) continue;
+        seenPaths.add(norm);
+      }
+      seenEntries.add(item.entryId);
+      const forceLargeSource =
+        item.lineCount > LARGE_DOC_LINE_LIMIT || item.byteLen > LARGE_DOC_BYTE_LIMIT;
+      const mode: EditorMode =
+        forceLargeSource || item.view?.mode === 'source' ? 'source' : 'rich';
+      const cursorLine = Math.max(1, item.view?.cursorLine ?? 1);
+      const cursorCol = Math.max(0, item.view?.cursorCol ?? 0);
+      const pmPos = typeof item.view?.pmPos === 'number' ? item.view.pmPos : null;
+      const scrollTop =
+        typeof item.view?.scrollTop === 'number' && Number.isFinite(item.view.scrollTop)
+          ? Math.max(0, item.view.scrollTop)
+          : 0;
+      const scrollRatio =
+        typeof item.view?.scrollRatio === 'number' && Number.isFinite(item.view.scrollRatio)
+          ? Math.min(1, Math.max(0, item.view.scrollRatio))
+          : 0;
+      const untitledIdx = Math.max(1, item.untitledIndex || 1);
+      if (!item.path && untitledIdx >= this.untitledSeq) {
+        this.untitledSeq = untitledIdx + 1;
+      }
+      const isDirty = Boolean(item.isDirty);
+      const revision = isDirty ? Math.max(1, item.draftRevision || 1) : 0;
+
       newTabs.push({
         tabId: `tab-${this.tabSeq++}`,
-        untitledIndex: 1,
-        path: doc.path,
-        dirPath: doc.dirPath,
-        docToken: doc.docToken,
-        rawBaseline: doc.content,
-        currentMarkdown: doc.content,
-        eol: doc.eol,
-        hasBom: doc.hasBom,
-        mtimeMs: doc.mtimeMs,
-        revision: 0,
+        entryId: item.entryId,
+        untitledIndex: untitledIdx,
+        orphanFileName: item.path ? null : (item.orphanFileName ?? null),
+        path: item.path,
+        dirPath: item.dirPath,
+        docToken: item.docToken,
+        rawBaseline: item.rawBaseline,
+        currentMarkdown: item.currentMarkdown,
+        eol: item.eol === 'CRLF' ? 'CRLF' : 'LF',
+        hasBom: Boolean(item.hasBom),
+        mtimeMs: item.mtimeMs,
+        diskMtimeMs: item.diskMtimeMs ?? item.mtimeMs,
+        revision,
         savedRevision: 0,
-        isDirty: false,
+        isDirty,
         hasUncommittedDraft: false,
         richMutatedSinceSync: false,
-        mode: forceSource ? 'source' : 'rich',
-        anchorLine: 1,
+        mode,
+        anchorLine: cursorLine,
+        viewState: {
+          mode,
+          cursorLine,
+          cursorCol,
+          pmPos,
+          scrollTop,
+          scrollRatio,
+        },
         activeHeadingIndex: 0,
-        toc: extractMarkdownToc(doc.content),
-        stats: computeWordStats(doc.content),
+        toc: extractMarkdownToc(item.currentMarkdown),
+        stats: computeWordStats(item.currentMarkdown),
       });
     }
     if (newTabs.length === 0) return false;
@@ -952,18 +1063,26 @@ export class DocSessionStore {
 
     const nextTabs = replaceUntouchedInitial ? newTabs : [...this.state.tabs, ...newTabs];
     const targetActive =
-      (activeDocToken ? newTabs.find((t) => t.docToken === activeDocToken) : undefined) ??
+      (activeEntryId ? newTabs.find((t) => t.entryId === activeEntryId) : undefined) ??
       newTabs[newTabs.length - 1];
     const nextSessionId = explicitSessionId ?? this.state.sessionId + 1;
+    const fallbackWs =
+      this.state.workspaceDir ||
+      restoredTabs.find((d) => d.workspaceRoot)?.workspaceRoot ||
+      restoredTabs.find((d) => d.dirPath)?.dirPath ||
+      null;
+    const activeLargeForced =
+      targetActive.mode === 'source' &&
+      (targetActive.stats.lines > LARGE_DOC_LINE_LIMIT ||
+        targetActive.currentMarkdown.length > LARGE_DOC_BYTE_LIMIT);
 
     this.emit(
       this.composeStateWithTabs(
         {
           ...this.state,
           sessionId: nextSessionId,
-          workspaceDir: this.state.workspaceDir || docs[0].workspaceRoot || docs[0].dirPath,
-          statusNotice:
-            targetActive.mode === 'source' ? '大文档已自动启用低内存源码模式' : null,
+          workspaceDir: fallbackWs,
+          statusNotice: activeLargeForced ? '大文档已自动启用低内存源码模式' : null,
         },
         nextTabs,
         targetActive.tabId,

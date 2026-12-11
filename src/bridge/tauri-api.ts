@@ -15,9 +15,80 @@ export interface DocumentPayload {
   lineCount: number;
 }
 
-export interface RestoredSessionPayload {
-  documents: DocumentPayload[];
-  activeDocToken: string | null;
+export const MAX_SESSION_TABS = 32;
+export const MAX_SINGLE_DRAFT_BYTES = 8 * 1024 * 1024;
+export const MAX_TOTAL_DRAFT_BYTES = 32 * 1024 * 1024;
+
+export interface PersistedViewState {
+  mode: 'rich' | 'source';
+  cursorLine: number;
+  cursorCol: number;
+  pmPos: number | null;
+  scrollTop: number;
+  scrollRatio: number;
+}
+
+export type DraftSyncAction =
+  | { op: 'clean' }
+  | { op: 'keep'; expectedDraftId: string; revision: number }
+  | { op: 'upsert'; revision: number; content: string }
+  | { op: 'dropOverQuotaOrDiscarded' };
+
+export interface PersistSessionTabInput {
+  entryId: string;
+  docToken: string | null;
+  untitledIndex: number;
+  orphanFileName: string | null;
+  isDirty: boolean;
+  baseMtimeMs: number | null;
+  eol: 'LF' | 'CRLF';
+  hasBom: boolean;
+  view: PersistedViewState;
+  draftAction: DraftSyncAction;
+}
+
+export interface PersistedDraftAck {
+  entryId: string;
+  draftId: string;
+  revision: number;
+}
+
+export interface PersistSessionResult {
+  sessionOwned: boolean;
+  allDirtyPersisted: boolean;
+  persistedDrafts: PersistedDraftAck[];
+  missingEntryIds: string[];
+  overQuotaEntryIds: string[];
+}
+
+export interface RestoredTabPayload {
+  entryId: string;
+  path: string | null;
+  dirPath: string | null;
+  workspaceRoot: string | null;
+  docToken: string | null;
+  untitledIndex: number;
+  orphanFileName: string | null;
+  draftId: string | null;
+  draftRevision: number;
+  rawBaseline: string;
+  currentMarkdown: string;
+  eol: 'LF' | 'CRLF';
+  hasBom: boolean;
+  mtimeMs: number | null;
+  diskMtimeMs: number | null;
+  isDirty: boolean;
+  byteLen: number;
+  lineCount: number;
+  view: PersistedViewState;
+}
+
+export interface RestoreSessionPayload {
+  sessionOwned: boolean;
+  forcedSafeSourceMode: boolean;
+  tabs: RestoredTabPayload[];
+  activeEntryId: string | null;
+  downgradedMissingFiles: string[];
 }
 
 export interface SaveResultPayload {
@@ -57,8 +128,6 @@ export interface SaveDocumentArgs {
 export interface UserPreferences {
   recentFiles: string[];
   lastWorkspaceDir?: string | null;
-  lastOpenFiles?: string[];
-  lastActiveFile?: string | null;
   theme: string;
   sidebarOpen?: boolean;
   sidebarWidth?: number;
@@ -117,6 +186,23 @@ export interface LicenseStatusPayload {
   licenseId: string | null;
   expireDate: string | null;
   reason: string | null;
+}
+
+export interface UpdateCheckResult {
+  available: boolean;
+  currentVersion: string;
+  version: string | null;
+  pubDate: string | null;
+  notes: string | null;
+  releaseUrl: string;
+  canInPlaceUpdate: boolean;
+  unsupportedReason: string | null;
+}
+
+export interface UpdateProgressPayload {
+  phase: 'downloading' | 'verifying' | 'installing';
+  downloadedBytes: number;
+  totalBytes: number | null;
 }
 
 export function isTauriRuntime(): boolean {
@@ -485,6 +571,13 @@ declare global {
         quitWholeApp?: boolean,
       ) => Promise<{ isDirty: boolean; revision: number } | null>;
       simulateNativeFileDrop: (payload: Omit<NativeFileDropPayload, 'batchId'>) => void;
+      setMockUpdateState: (
+        next: Partial<UpdateCheckResult> & {
+          checkError?: string | null;
+          installError?: string | null;
+        },
+      ) => void;
+      getMockUpdateInstallCount: () => number;
     };
   }
 }
@@ -493,6 +586,20 @@ const mockMenuListeners = new Set<(actionId: string) => void>();
 const mockCloseCheckListeners = new Set<(payload: CloseCheckEventPayload) => void>();
 const mockShowCloseConfirmListeners = new Set<(quitWholeApp: boolean) => void>();
 const mockNativeDropListeners = new Set<(payload: NativeFileDropPayload) => void>();
+const mockUpdateProgressListeners = new Set<(payload: UpdateProgressPayload) => void>();
+let mockUpdateState: UpdateCheckResult = {
+  available: false,
+  currentVersion: '0.2.0',
+  version: null,
+  pubDate: null,
+  notes: null,
+  releaseUrl: 'https://github.com/rootlulu/typeveil/releases/latest',
+  canInPlaceUpdate: true,
+  unsupportedReason: null,
+};
+let mockUpdateCheckError: string | null = null;
+let mockUpdateInstallError: string | null = null;
+let mockUpdateInstallCount = 0;
 let mockWindowClosePending = false;
 let mockForceClosedCount = 0;
 const mockDroppedBatches = new Map<
@@ -528,10 +635,15 @@ if (typeof window !== 'undefined' && !isTauriRuntime()) {
       const captured = lastMockClosePrecheck as {
         handshakeId: number;
         isDirty: boolean;
+        needsConfirm?: boolean;
         revision: number;
       } | null;
       return captured && captured.handshakeId === handshakeId
-        ? { isDirty: captured.isDirty, revision: captured.revision }
+        ? {
+            isDirty: captured.isDirty,
+            needsConfirm: Boolean(captured.needsConfirm),
+            revision: captured.revision,
+          }
         : null;
     },
     simulateNativeFileDrop(payload) {
@@ -543,6 +655,15 @@ if (typeof window !== 'undefined' && !isTauriRuntime()) {
       });
       const fullPayload: NativeFileDropPayload = { batchId, ...payload };
       for (const fn of mockNativeDropListeners) fn(fullPayload);
+    },
+    setMockUpdateState(next) {
+      const { checkError, installError, ...rest } = next;
+      mockUpdateState = { ...mockUpdateState, ...rest };
+      if (checkError !== undefined) mockUpdateCheckError = checkError;
+      if (installError !== undefined) mockUpdateInstallError = installError;
+    },
+    getMockUpdateInstallCount() {
+      return mockUpdateInstallCount;
     },
   };
 }
@@ -809,74 +930,410 @@ export const desktopApi = {
     return stored || null;
   },
 
-  async persistOpenSession(docTokens: string[], activeDocToken: string | null): Promise<void> {
+  async persistSession(
+    entries: PersistSessionTabInput[],
+    activeEntryId: string | null,
+  ): Promise<PersistSessionResult> {
     if (isTauriRuntime()) {
-      await invoke('persist_open_session', { docTokens, activeDocToken });
-      return;
+      return invoke<PersistSessionResult>('persist_session', { entries, activeEntryId });
     }
-    if (typeof localStorage === 'undefined') return;
-    const files: string[] = [];
-    let active: string | null = null;
-    for (const tok of docTokens) {
-      const p = mockOpenDocs.get(tok);
-      if (!p) continue;
-      if (tok === activeDocToken) active = p;
-      if (!files.includes(p)) files.push(p);
+    if (typeof localStorage === 'undefined') {
+      return {
+        sessionOwned: true,
+        allDirtyPersisted: !entries.some((e) => e.isDirty),
+        persistedDrafts: [],
+        missingEntryIds: [],
+        overQuotaEntryIds: [],
+      };
+    }
+    const encoder = new TextEncoder();
+    let existingDrafts: Record<string, string> = {};
+    try {
+      const rawDrafts = localStorage.getItem('typeveil:sessionDraftsV1');
+      if (rawDrafts) existingDrafts = JSON.parse(rawDrafts) as Record<string, string>;
+    } catch {
+      existingDrafts = {};
+    }
+
+    let allDirtyPersisted = true;
+    const persistedDrafts: PersistedDraftAck[] = [];
+    const missingEntryIds: string[] = [];
+    const overQuotaEntryIds: string[] = [];
+    const seenIds = new Set<string>();
+    const seenCleanPaths = new Set<string>();
+
+    const candidates: Array<{
+      item: PersistSessionTabInput;
+      resolvedPath: string | null;
+      orphanName: string | null;
+    }> = [];
+
+    for (const item of entries) {
+      if (!item.entryId || seenIds.has(item.entryId)) continue;
+      seenIds.add(item.entryId);
+      let resolvedPath: string | null = null;
+      if (item.docToken) {
+        const mapped = mockOpenDocs.get(item.docToken) ?? null;
+        if (!mapped && !item.isDirty) continue;
+        resolvedPath = mapped;
+      }
+      if (!resolvedPath && !item.isDirty) continue;
+      if (resolvedPath && !item.isDirty) {
+        if (seenCleanPaths.has(resolvedPath)) continue;
+        seenCleanPaths.add(resolvedPath);
+      }
+      candidates.push({
+        item,
+        resolvedPath,
+        orphanName: resolvedPath ? null : item.orphanFileName,
+      });
+    }
+
+    const validActive =
+      activeEntryId && candidates.some((c) => c.item.entryId === activeEntryId)
+        ? activeEntryId
+        : null;
+
+    let selected = candidates;
+    if (candidates.length > MAX_SESSION_TABS) {
+      const chosen = new Set<number>();
+      if (validActive) {
+        const idx = candidates.findIndex((c) => c.item.entryId === validActive);
+        if (idx >= 0) chosen.add(idx);
+      }
+      candidates.forEach((c, idx) => {
+        if (c.item.isDirty) {
+          if (chosen.size < MAX_SESSION_TABS) chosen.add(idx);
+          else {
+            allDirtyPersisted = false;
+            overQuotaEntryIds.push(c.item.entryId);
+          }
+        }
+      });
+      for (let idx = candidates.length - 1; idx >= 0 && chosen.size < MAX_SESSION_TABS; idx--) {
+        if (!candidates[idx].item.isDirty) chosen.add(idx);
+      }
+      selected = candidates.filter((_, idx) => chosen.has(idx));
+    }
+
+    const quotaOrder = selected
+      .map((_, i) => i)
+      .sort((a, b) => {
+        const aAct = selected[a].item.entryId === validActive ? 0 : 1;
+        const bAct = selected[b].item.entryId === validActive ? 0 : 1;
+        return aAct - bAct || a - b;
+      });
+
+    let totalBytes = 0;
+    const nextDrafts: Record<string, string> = {};
+    const assigned = new Map<number, { draftId: string; revision: number } | null>();
+
+    for (const idx of quotaOrder) {
+      const { item } = selected[idx];
+      if (!item.isDirty || item.draftAction.op === 'clean') {
+        assigned.set(idx, null);
+        continue;
+      }
+      if (item.draftAction.op === 'dropOverQuotaOrDiscarded') {
+        allDirtyPersisted = false;
+        if (!overQuotaEntryIds.includes(item.entryId)) overQuotaEntryIds.push(item.entryId);
+        assigned.set(idx, null);
+        continue;
+      }
+      if (item.draftAction.op === 'keep') {
+        const { expectedDraftId, revision } = item.draftAction;
+        if (
+          !expectedDraftId.startsWith(`${item.entryId}-r`) ||
+          !(expectedDraftId in existingDrafts)
+        ) {
+          allDirtyPersisted = false;
+          missingEntryIds.push(item.entryId);
+          assigned.set(idx, null);
+          continue;
+        }
+        const body = existingDrafts[expectedDraftId];
+        const len = encoder.encode(body).length;
+        if (len > MAX_SINGLE_DRAFT_BYTES || totalBytes + len > MAX_TOTAL_DRAFT_BYTES) {
+          allDirtyPersisted = false;
+          if (!overQuotaEntryIds.includes(item.entryId)) overQuotaEntryIds.push(item.entryId);
+          assigned.set(idx, null);
+          continue;
+        }
+        totalBytes += len;
+        nextDrafts[expectedDraftId] = body;
+        persistedDrafts.push({ entryId: item.entryId, draftId: expectedDraftId, revision });
+        assigned.set(idx, { draftId: expectedDraftId, revision });
+        continue;
+      }
+      const { revision, content } = item.draftAction;
+      const len = content.length > MAX_SINGLE_DRAFT_BYTES ? content.length : encoder.encode(content).length;
+      if (len > MAX_SINGLE_DRAFT_BYTES || totalBytes + len > MAX_TOTAL_DRAFT_BYTES) {
+        allDirtyPersisted = false;
+        if (!overQuotaEntryIds.includes(item.entryId)) overQuotaEntryIds.push(item.entryId);
+        assigned.set(idx, null);
+        continue;
+      }
+      const nextDraftId = `${item.entryId}-r${revision}`;
+      totalBytes += len;
+      nextDrafts[nextDraftId] = content;
+      persistedDrafts.push({ entryId: item.entryId, draftId: nextDraftId, revision });
+      assigned.set(idx, { draftId: nextDraftId, revision });
+    }
+
+    const storedEntries = selected
+      .map((cand, idx) => {
+        const draftInfo = assigned.get(idx) ?? null;
+        if (!cand.resolvedPath && !draftInfo) return null;
+        return {
+          entryId: cand.item.entryId,
+          path: cand.resolvedPath,
+          untitledIndex: cand.item.untitledIndex,
+          orphanFileName: cand.orphanName,
+          draftId: draftInfo?.draftId ?? null,
+          draftRevision: draftInfo?.revision ?? null,
+          baseMtimeMs: draftInfo ? cand.item.baseMtimeMs : null,
+          eol: cand.item.eol,
+          hasBom: cand.item.hasBom,
+          view: cand.item.view,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const finalActive =
+      (validActive && storedEntries.some((e) => e.entryId === validActive) ? validActive : null) ??
+      (storedEntries.length > 0 ? storedEntries[storedEntries.length - 1].entryId : null);
+
+    try {
+      localStorage.setItem('typeveil:sessionDraftsV1', JSON.stringify(nextDrafts));
+      localStorage.setItem(
+        'typeveil:sessionV1',
+        JSON.stringify({ version: 1, uncleanRun: false, activeEntryId: finalActive, entries: storedEntries }),
+      );
+    } catch {
+      return {
+        sessionOwned: true,
+        allDirtyPersisted: !entries.some((e) => e.isDirty),
+        persistedDrafts: [],
+        missingEntryIds: [],
+        overQuotaEntryIds,
+      };
+    }
+
+    return {
+      sessionOwned: true,
+      allDirtyPersisted,
+      persistedDrafts,
+      missingEntryIds,
+      overQuotaEntryIds,
+    };
+  },
+
+  async restoreSession(nextSessionId: number): Promise<RestoreSessionPayload> {
+    if (isTauriRuntime()) {
+      return invoke<RestoreSessionPayload>('restore_session', { nextSessionId });
+    }
+    const empty: RestoreSessionPayload = {
+      sessionOwned: true,
+      forcedSafeSourceMode: false,
+      tabs: [],
+      activeEntryId: null,
+      downgradedMissingFiles: [],
+    };
+    if (
+      typeof localStorage === 'undefined' ||
+      mockOpenDocs.size > 0 ||
+      nextSessionId <= mockBackendSessionId
+    ) {
+      return empty;
     }
     try {
-      localStorage.setItem('typeveil:lastOpenSession', JSON.stringify({ files, active }));
+      const raw = localStorage.getItem('typeveil:sessionV1');
+      if (!raw) return empty;
+      const manifest = JSON.parse(raw) as {
+        version?: number;
+        uncleanRun?: boolean;
+        activeEntryId?: string | null;
+        entries?: Array<{
+          entryId: string;
+          path: string | null;
+          untitledIndex: number;
+          orphanFileName: string | null;
+          draftId: string | null;
+          draftRevision: number | null;
+          baseMtimeMs: number | null;
+          eol: 'LF' | 'CRLF';
+          hasBom: boolean;
+          view: PersistedViewState;
+        }>;
+      };
+      if (manifest.version !== 1 || !Array.isArray(manifest.entries) || manifest.entries.length === 0) {
+        return empty;
+      }
+      let drafts: Record<string, string> = {};
+      try {
+        const rawDrafts = localStorage.getItem('typeveil:sessionDraftsV1');
+        if (rawDrafts) drafts = JSON.parse(rawDrafts) as Record<string, string>;
+      } catch {
+        drafts = {};
+      }
+      const forcedSafeSourceMode = Boolean(manifest.uncleanRun);
+      const encoder = new TextEncoder();
+      const tabs: RestoredTabPayload[] = [];
+      const downgradedMissingFiles: string[] = [];
+
+      for (const entry of manifest.entries.slice(0, MAX_SESSION_TABS)) {
+        const hasDraft = Boolean(entry.draftId && entry.draftId in drafts);
+        const draftContent = hasDraft && entry.draftId ? drafts[entry.draftId] : null;
+        const view: PersistedViewState = {
+          ...entry.view,
+          mode: forcedSafeSourceMode || entry.view?.mode === 'source' ? 'source' : 'rich',
+        };
+
+        if (draftContent !== null) {
+          if (entry.path) {
+            const rec = mockFiles.get(entry.path);
+            if (rec) {
+              const docToken = `mock-token-${mockAssetCounter++}-${encodeURIComponent(entry.path)}`;
+              mockOpenDocs.set(docToken, entry.path);
+              const lastSlash = entry.path.lastIndexOf('/');
+              const dir = lastSlash > 0 ? entry.path.slice(0, lastSlash) : '/';
+              const isSame = draftContent === rec.content;
+              const body = isSame ? rec.content : draftContent;
+              tabs.push({
+                entryId: entry.entryId,
+                path: entry.path,
+                dirPath: dir,
+                workspaceRoot: mockLastWorkspaceDir || '/workspace',
+                docToken,
+                untitledIndex: entry.untitledIndex || 1,
+                orphanFileName: null,
+                draftId: isSame ? null : entry.draftId,
+                draftRevision: isSame ? 0 : Math.max(1, entry.draftRevision || 1),
+                rawBaseline: rec.content,
+                currentMarkdown: body,
+                eol: isSame ? rec.eol : entry.eol,
+                hasBom: isSame ? rec.hasBom : entry.hasBom,
+                mtimeMs: isSame ? rec.mtimeMs : (entry.baseMtimeMs ?? rec.mtimeMs),
+                diskMtimeMs: rec.mtimeMs,
+                isDirty: !isSame,
+                byteLen: encoder.encode(body).length,
+                lineCount: body.split('\n').length,
+                view,
+              });
+            } else {
+              const baseName =
+                entry.orphanFileName || entry.path.split('/').pop() || 'Untitled.md';
+              downgradedMissingFiles.push(baseName);
+              tabs.push({
+                entryId: entry.entryId,
+                path: null,
+                dirPath: null,
+                workspaceRoot: null,
+                docToken: null,
+                untitledIndex: entry.untitledIndex || 1,
+                orphanFileName: baseName,
+                draftId: entry.draftId,
+                draftRevision: Math.max(1, entry.draftRevision || 1),
+                rawBaseline: '',
+                currentMarkdown: draftContent,
+                eol: entry.eol,
+                hasBom: entry.hasBom,
+                mtimeMs: null,
+                diskMtimeMs: null,
+                isDirty: true,
+                byteLen: encoder.encode(draftContent).length,
+                lineCount: draftContent.split('\n').length,
+                view,
+              });
+            }
+          } else {
+            tabs.push({
+              entryId: entry.entryId,
+              path: null,
+              dirPath: null,
+              workspaceRoot: null,
+              docToken: null,
+              untitledIndex: entry.untitledIndex || 1,
+              orphanFileName: entry.orphanFileName,
+              draftId: entry.draftId,
+              draftRevision: Math.max(1, entry.draftRevision || 1),
+              rawBaseline: '',
+              currentMarkdown: draftContent,
+              eol: entry.eol,
+              hasBom: entry.hasBom,
+              mtimeMs: null,
+              diskMtimeMs: null,
+              isDirty: true,
+              byteLen: encoder.encode(draftContent).length,
+              lineCount: draftContent.split('\n').length,
+              view,
+            });
+          }
+        } else if (entry.path) {
+          const rec = mockFiles.get(entry.path);
+          if (!rec) continue;
+          const docToken = `mock-token-${mockAssetCounter++}-${encodeURIComponent(entry.path)}`;
+          mockOpenDocs.set(docToken, entry.path);
+          const lastSlash = entry.path.lastIndexOf('/');
+          const dir = lastSlash > 0 ? entry.path.slice(0, lastSlash) : '/';
+          tabs.push({
+            entryId: entry.entryId,
+            path: entry.path,
+            dirPath: dir,
+            workspaceRoot: mockLastWorkspaceDir || '/workspace',
+            docToken,
+            untitledIndex: entry.untitledIndex || 1,
+            orphanFileName: null,
+            draftId: null,
+            draftRevision: 0,
+            rawBaseline: rec.content,
+            currentMarkdown: rec.content,
+            eol: rec.eol,
+            hasBom: rec.hasBom,
+            mtimeMs: rec.mtimeMs,
+            diskMtimeMs: rec.mtimeMs,
+            isDirty: false,
+            byteLen: encoder.encode(rec.content).length,
+            lineCount: rec.content.split('\n').length,
+            view,
+          });
+        }
+      }
+
+      if (tabs.length === 0) return empty;
+      const activeTab =
+        (manifest.activeEntryId ? tabs.find((t) => t.entryId === manifest.activeEntryId) : null) ??
+        tabs[tabs.length - 1];
+      mockActiveDocToken = activeTab.docToken;
+      mockBackendSessionId = nextSessionId;
+      return {
+        sessionOwned: true,
+        forcedSafeSourceMode,
+        tabs,
+        activeEntryId: activeTab.entryId,
+        downgradedMissingFiles,
+      };
     } catch {
-      // Ignore storage errors in restricted browser contexts.
+      return empty;
     }
   },
 
-  async restoreLastOpenDocuments(nextSessionId: number): Promise<RestoredSessionPayload> {
+  async markSessionCleanBoot(): Promise<void> {
     if (isTauriRuntime()) {
-      return invoke<RestoredSessionPayload>('restore_last_open_documents', { nextSessionId });
+      await invoke('mark_session_clean_boot');
+      return;
     }
-    if (typeof localStorage === 'undefined' || mockOpenDocs.size > 0 || nextSessionId <= mockBackendSessionId) {
-      return { documents: [], activeDocToken: null };
-    }
+    if (typeof localStorage === 'undefined') return;
     try {
-      const raw = localStorage.getItem('typeveil:lastOpenSession');
-      if (!raw) return { documents: [], activeDocToken: null };
-      const parsed = JSON.parse(raw) as { files?: unknown; active?: unknown };
-      const files = Array.isArray(parsed.files)
-        ? parsed.files.filter((p): p is string => typeof p === 'string')
-        : [];
-      const activePath = typeof parsed.active === 'string' ? parsed.active : null;
-      const documents: DocumentPayload[] = [];
-      let matchedActiveToken: string | null = null;
-      for (const path of files) {
-        const rec = mockFiles.get(path);
-        if (!rec) continue;
-        const docToken = `mock-token-${mockAssetCounter++}-${encodeURIComponent(path)}`;
-        mockOpenDocs.set(docToken, path);
-        if (activePath === path) matchedActiveToken = docToken;
-        const lastSlash = path.lastIndexOf('/');
-        const dir = lastSlash > 0 ? path.slice(0, lastSlash) : '/';
-        documents.push({
-          path,
-          dirPath: dir,
-          workspaceRoot: mockLastWorkspaceDir || '/workspace',
-          content: rec.content,
-          eol: rec.eol,
-          hasBom: rec.hasBom,
-          mtimeMs: rec.mtimeMs,
-          docToken,
-          byteLen: new TextEncoder().encode(rec.content).length,
-          lineCount: rec.content.split('\n').length,
-        });
+      const raw = localStorage.getItem('typeveil:sessionV1');
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed.uncleanRun) {
+        parsed.uncleanRun = false;
+        localStorage.setItem('typeveil:sessionV1', JSON.stringify(parsed));
       }
-      if (documents.length === 0) {
-        return { documents: [], activeDocToken: null };
-      }
-      const activeDocToken = matchedActiveToken ?? documents[documents.length - 1].docToken;
-      mockActiveDocToken = activeDocToken;
-      mockBackendSessionId = nextSessionId;
-      return { documents, activeDocToken };
     } catch {
-      return { documents: [], activeDocToken: null };
+      // Ignore storage errors.
     }
   },
 
@@ -1310,6 +1767,7 @@ export const desktopApi = {
     revision: number;
     savedRevision: number;
     isDirty: boolean;
+    needsConfirm: boolean;
     quitWholeApp: boolean;
   }): Promise<void> {
     if (isTauriRuntime()) {
@@ -1318,7 +1776,7 @@ export const desktopApi = {
       lastMockClosePrecheck = params;
       if (mockWindowClosePending) {
         mockWindowClosePending = false;
-        if (params.isDirty) {
+        if (params.needsConfirm) {
           for (const fn of mockShowCloseConfirmListeners) fn(params.quitWholeApp);
         } else {
           mockForceClosedCount += 1;
@@ -1535,6 +1993,51 @@ export const desktopApi = {
       return activated;
     }
     throw new Error('激活码无效，或与当前电脑的机器码不匹配');
+  },
+
+  async checkAppUpdate(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateCheckResult>('check_app_update');
+    }
+    if (mockUpdateCheckError) {
+      throw new Error(mockUpdateCheckError);
+    }
+    return { ...mockUpdateState };
+  },
+
+  async installAppUpdate(expectedVersion: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke<void>('install_app_update', { expectedVersion });
+      return;
+    }
+    if (!mockUpdateState.canInPlaceUpdate) {
+      throw new Error(
+        mockUpdateState.unsupportedReason ?? '当前安装形态不支持原地自动更新，请前往发布页下载',
+      );
+    }
+    if (!mockUpdateState.available || mockUpdateState.version !== expectedVersion) {
+      throw new Error('当前未检测到匹配的待更新版本');
+    }
+    for (const fn of mockUpdateProgressListeners) {
+      fn({ phase: 'downloading', downloadedBytes: 512 * 1024, totalBytes: 1024 * 1024 });
+    }
+    if (mockUpdateInstallError) {
+      throw new Error(mockUpdateInstallError);
+    }
+    for (const fn of mockUpdateProgressListeners) {
+      fn({ phase: 'installing', downloadedBytes: 1024 * 1024, totalBytes: 1024 * 1024 });
+    }
+    mockUpdateInstallCount += 1;
+  },
+
+  async onUpdateProgress(handler: (payload: UpdateProgressPayload) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<UpdateProgressPayload>('app://update-progress', (ev) => handler(ev.payload));
+    }
+    mockUpdateProgressListeners.add(handler);
+    return () => {
+      mockUpdateProgressListeners.delete(handler);
+    };
   },
 
   async windowMinimize(): Promise<void> {

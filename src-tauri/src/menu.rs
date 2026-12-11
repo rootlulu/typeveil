@@ -183,6 +183,8 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     let theme_nord = MenuItem::with_id(app, "theme.nord", "主题：Nord 极光", true, None::<&str>)?;
     let theme_folder =
         MenuItem::with_id(app, "theme.open_folder", "自定义主题目录路径…", true, None::<&str>)?;
+    let help_check_update =
+        MenuItem::with_id(app, "help.check_update", "检查更新…", true, None::<&str>)?;
     let help_license =
         MenuItem::with_id(app, "help.license", "输入激活码 / 授权信息…", true, None::<&str>)?;
     let help_shortcuts =
@@ -209,12 +211,15 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         .item(&theme_nord)
         .separator()
         .item(&theme_folder)
+        .item(&help_check_update)
         .item(&help_license)
         .item(&help_shortcuts)
         .build()?;
 
     #[cfg(target_os = "macos")]
     {
+        let app_check_update =
+            MenuItem::with_id(app, "help.check_update", "检查更新…", true, None::<&str>)?;
         let app_license = MenuItem::with_id(
             app,
             "help.license",
@@ -226,6 +231,7 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
             MenuItem::with_id(app, "app.quit", "退出 Typeveil", true, Some("CmdOrCtrl+Q"))?;
         let app_menu = SubmenuBuilder::new(app, "Typeveil")
             .item(&PredefinedMenuItem::about(app, Some("关于 Typeveil"), None)?)
+            .item(&app_check_update)
             .separator()
             .item(&app_license)
             .separator()

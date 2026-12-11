@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveMdAssetUrl } from '../../src/bridge/tauri-api';
+import {
+  desktopApi,
+  MAX_SINGLE_DRAFT_BYTES,
+  resolveMdAssetUrl,
+} from '../../src/bridge/tauri-api';
 import { ImeAndInputGuard } from '../../src/editor/ime-guard';
 import {
   computeWordStats,
   DocSessionStore,
   extractMarkdownToc,
+  getDisplayFileName,
   getTabDisplayLabel,
   LARGE_DOC_LINE_LIMIT,
 } from '../../src/store/doc-session';
@@ -103,72 +108,185 @@ describe('DocSessionStore & Markdown utilities', () => {
     expect(store.getState().folderPanelOpen).toBe(false);
   });
 
-  it('restores last open documents in order, activates target tab, and preserves workspaceDir & recentFiles', () => {
+  it('restores session tabs (clean, dirty with external diskMtime alignment, orphan, untitled, and viewState)', () => {
     const store = new DocSessionStore('');
     store.setRecentFiles(['/projects/docs/recent.md']);
     store.restoreWorkspaceFolder('/projects/docs', true);
 
-    const applied = store.restoreOpenDocuments(
+    const applied = store.restoreSessionTabs(
       [
         {
+          entryId: 'e-clean',
           path: '/projects/docs/a.md',
           dirPath: '/projects/docs',
           workspaceRoot: '/projects/docs',
           docToken: 'tok-a',
-          content: '# Doc A\n',
+          untitledIndex: 1,
+          orphanFileName: null,
+          draftId: null,
+          draftRevision: 0,
+          rawBaseline: '# Doc A\n',
+          currentMarkdown: '# Doc A\n',
           eol: 'LF',
           hasBom: false,
           mtimeMs: 100,
+          diskMtimeMs: 100,
+          isDirty: false,
           byteLen: 8,
           lineCount: 2,
+          view: {
+            mode: 'rich',
+            cursorLine: 4,
+            cursorCol: 0,
+            pmPos: 18,
+            scrollTop: 240,
+            scrollRatio: 0.4,
+          },
         },
         {
+          entryId: 'e-dirty',
           path: '/outside/b.md',
           dirPath: '/outside',
           workspaceRoot: '/projects/docs',
           docToken: 'tok-b',
-          content: '# Doc B\n',
+          untitledIndex: 1,
+          orphanFileName: null,
+          draftId: 'e-dirty-r3',
+          draftRevision: 3,
+          rawBaseline: '# New Disk Content\n',
+          currentMarkdown: '# My Unsaved Draft\n',
           eol: 'CRLF',
           hasBom: true,
           mtimeMs: 200,
-          byteLen: 8,
+          diskMtimeMs: 550,
+          isDirty: true,
+          byteLen: 19,
           lineCount: 2,
+          view: {
+            mode: 'source',
+            cursorLine: 12,
+            cursorCol: 5,
+            pmPos: null,
+            scrollTop: 360,
+            scrollRatio: 0.75,
+          },
+        },
+        {
+          entryId: 'e-orphan',
+          path: null,
+          dirPath: null,
+          workspaceRoot: null,
+          docToken: null,
+          untitledIndex: 3,
+          orphanFileName: 'deleted-note.md',
+          draftId: 'e-orphan-r1',
+          draftRevision: 1,
+          rawBaseline: '',
+          currentMarkdown: 'precious text',
+          eol: 'LF',
+          hasBom: false,
+          mtimeMs: null,
+          diskMtimeMs: null,
+          isDirty: true,
+          byteLen: 13,
+          lineCount: 1,
+          view: {
+            mode: 'rich',
+            cursorLine: 1,
+            cursorCol: 0,
+            pmPos: 5,
+            scrollTop: 0,
+            scrollRatio: 0,
+          },
         },
       ],
-      'tok-a',
+      'e-dirty',
       2,
     );
 
     expect(applied).toBe(true);
     expect(store.getState().sessionId).toBe(2);
-    expect(store.getState().tabs.map((t) => t.path)).toEqual([
-      '/projects/docs/a.md',
-      '/outside/b.md',
-    ]);
-    expect(store.getState().path).toBe('/projects/docs/a.md');
-    expect(store.getState().docToken).toBe('tok-a');
+    expect(store.getState().tabs.map((t) => t.entryId)).toEqual(['e-clean', 'e-dirty', 'e-orphan']);
+    expect(store.getState().path).toBe('/outside/b.md');
+    expect(store.getState().docToken).toBe('tok-b');
+    expect(store.getState().mode).toBe('source');
+    expect(store.getState().anchorLine).toBe(12);
+    expect(store.getState().isDirty).toBe(true);
+    expect(store.getState().revision).toBe(3);
+    expect(store.getState().mtimeMs).toBe(200);
     expect(store.getState().workspaceDir).toBe('/projects/docs');
     expect(store.getState().recentFiles).toEqual(['/projects/docs/recent.md']);
+
+    // Editing dirty tab back to match current disk rawBaseline advances mtimeMs to diskMtimeMs (550) cleanly.
+    store.applyUserEdit('# New Disk Content\n', 'source');
     expect(store.getState().isDirty).toBe(false);
+    expect(store.getState().mtimeMs).toBe(550);
+
+    // Orphaned missing-file tab preserves suggested filename for Cmd+S and distinct display label.
+    const orphanTab = store.getState().tabs[2];
+    expect(getDisplayFileName(orphanTab.path, orphanTab.untitledIndex, orphanTab.orphanFileName)).toBe(
+      'deleted-note.md',
+    );
+    expect(getTabDisplayLabel(orphanTab, store.getState().tabs)).toBe('deleted-note.md (原文件缺失)');
+
+    // Restoring untitledIndex=3 bumps untitledSeq so new tabs allocate non-colliding indices.
+    const created = store.createNewTab();
+    expect(created.untitledIndex).toBe(1);
+    const created2 = store.createNewTab();
+    expect(created2.untitledIndex).toBe(2);
+    const created4 = store.createNewTab();
+    expect(created4.untitledIndex).toBe(4);
+
+    // Quiet viewState updates do not emit superfluous store notifications.
+    let notifyCount = 0;
+    const unsub = store.subscribe(() => {
+      notifyCount += 1;
+    });
+    store.updateTabViewState(
+      created4.tabId,
+      { mode: 'source', cursorLine: 22, cursorCol: 4, pmPos: null, scrollTop: 512, scrollRatio: 0.5 },
+      false,
+    );
+    expect(notifyCount).toBe(0);
+    expect(store.getTabById(created4.tabId)?.viewState.scrollTop).toBe(512);
+    expect(store.getTabById(created4.tabId)?.anchorLine).toBe(22);
+    unsub();
 
     // If user already edited the initial Untitled tab, restore keeps it and appends restored tabs.
     const dirtyStore = new DocSessionStore('');
     dirtyStore.applyUserEdit('draft text', 'source');
-    dirtyStore.restoreOpenDocuments(
+    dirtyStore.restoreSessionTabs(
       [
         {
+          entryId: 'e-c',
           path: '/projects/docs/c.md',
           dirPath: '/projects/docs',
+          workspaceRoot: '/projects/docs',
           docToken: 'tok-c',
-          content: '# Doc C\n',
+          untitledIndex: 1,
+          orphanFileName: null,
+          draftId: null,
+          draftRevision: 0,
+          rawBaseline: '# Doc C\n',
+          currentMarkdown: '# Doc C\n',
           eol: 'LF',
           hasBom: false,
           mtimeMs: 300,
+          diskMtimeMs: 300,
+          isDirty: false,
           byteLen: 8,
           lineCount: 2,
+          view: {
+            mode: 'rich',
+            cursorLine: 1,
+            cursorCol: 0,
+            pmPos: null,
+            scrollTop: 0,
+            scrollRatio: 0,
+          },
         },
       ],
-      'tok-c',
+      'e-c',
       2,
     );
     expect(dirtyStore.getState().tabs).toHaveLength(2);
@@ -176,6 +294,189 @@ describe('DocSessionStore & Markdown utilities', () => {
     expect(dirtyStore.getState().tabs[0].currentMarkdown).toBe('draft text');
     expect(dirtyStore.getState().tabs[1].path).toBe('/projects/docs/c.md');
     expect(dirtyStore.getState().path).toBe('/projects/docs/c.md');
+  });
+
+  it('persists CoW drafts, downgrades deleted dirty files, and rejects oversized drafts without stale resurrection', async () => {
+    const mem = new Map<string, string>();
+    const storageStub = {
+      getItem: (k: string) => (mem.has(k) ? mem.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        mem.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        mem.delete(k);
+      },
+      clear: () => {
+        mem.clear();
+      },
+    };
+    vi.stubGlobal('localStorage', storageStub);
+    try {
+    const hooks = window.__TYPEVEIL_TEST_HOOKS__;
+    hooks?.putMockFile('/workspace/keep.md', '# Keep Clean\n');
+    hooks?.putMockFile('/workspace/edit.md', '# Original\n');
+
+    const docKeep = await desktopApi.readDocumentByPath('/workspace/keep.md', 10);
+    const docEdit = await desktopApi.readDocumentByPath('/workspace/edit.md', 11);
+
+    // 1. Persist clean file + dirty file (rev 1) + dirty Untitled
+    const res1 = await desktopApi.persistSession(
+      [
+        {
+          entryId: 'e-keep',
+          docToken: docKeep.docToken,
+          untitledIndex: 1,
+          orphanFileName: null,
+          isDirty: false,
+          baseMtimeMs: docKeep.mtimeMs,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'rich', cursorLine: 2, cursorCol: 0, pmPos: 4, scrollTop: 50, scrollRatio: 0.1 },
+          draftAction: { op: 'clean' },
+        },
+        {
+          entryId: 'e-edit',
+          docToken: docEdit.docToken,
+          untitledIndex: 1,
+          orphanFileName: null,
+          isDirty: true,
+          baseMtimeMs: docEdit.mtimeMs,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'source', cursorLine: 8, cursorCol: 3, pmPos: null, scrollTop: 180, scrollRatio: 0.5 },
+          draftAction: { op: 'upsert', revision: 1, content: '# Draft V1\n' },
+        },
+        {
+          entryId: 'e-untitled',
+          docToken: null,
+          untitledIndex: 2,
+          orphanFileName: null,
+          isDirty: true,
+          baseMtimeMs: null,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'rich', cursorLine: 1, cursorCol: 0, pmPos: 2, scrollTop: 0, scrollRatio: 0 },
+          draftAction: { op: 'upsert', revision: 1, content: 'scratch v1' },
+        },
+      ],
+      'e-edit',
+    );
+    expect(res1.allDirtyPersisted).toBe(true);
+    expect(res1.persistedDrafts).toEqual([
+      { entryId: 'e-edit', draftId: 'e-edit-r1', revision: 1 },
+      { entryId: 'e-untitled', draftId: 'e-untitled-r1', revision: 1 },
+    ]);
+
+    // 2. Copy-on-Write update e-edit to rev 2 while keeping e-untitled-r1 via Keep watermark -> e-edit-r1 is GC'd!
+    const res2 = await desktopApi.persistSession(
+      [
+        {
+          entryId: 'e-keep',
+          docToken: docKeep.docToken,
+          untitledIndex: 1,
+          orphanFileName: null,
+          isDirty: false,
+          baseMtimeMs: docKeep.mtimeMs,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'rich', cursorLine: 2, cursorCol: 0, pmPos: 4, scrollTop: 50, scrollRatio: 0.1 },
+          draftAction: { op: 'clean' },
+        },
+        {
+          entryId: 'e-edit',
+          docToken: docEdit.docToken,
+          untitledIndex: 1,
+          orphanFileName: null,
+          isDirty: true,
+          baseMtimeMs: docEdit.mtimeMs,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'source', cursorLine: 9, cursorCol: 1, pmPos: null, scrollTop: 200, scrollRatio: 0.6 },
+          draftAction: { op: 'upsert', revision: 2, content: '# Draft V2\n' },
+        },
+        {
+          entryId: 'e-untitled',
+          docToken: null,
+          untitledIndex: 2,
+          orphanFileName: null,
+          isDirty: true,
+          baseMtimeMs: null,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'rich', cursorLine: 1, cursorCol: 0, pmPos: 2, scrollTop: 0, scrollRatio: 0 },
+          draftAction: { op: 'keep', expectedDraftId: 'e-untitled-r1', revision: 1 },
+        },
+      ],
+      'e-edit',
+    );
+    expect(res2.allDirtyPersisted).toBe(true);
+    const storedDrafts = JSON.parse(localStorage.getItem('typeveil:sessionDraftsV1') || '{}') as Record<
+      string,
+      string
+    >;
+    expect(storedDrafts['e-edit-r1']).toBeUndefined();
+    expect(storedDrafts['e-edit-r2']).toBe('# Draft V2\n');
+    expect(storedDrafts['e-untitled-r1']).toBe('scratch v1');
+
+    // 3. Oversized (> 8 MiB) draft on e-edit must report allDirtyPersisted = false AND purge stale e-edit-r2!
+    const huge = 'a'.repeat(MAX_SINGLE_DRAFT_BYTES + 32);
+    const overRes = await desktopApi.persistSession(
+      [
+        {
+          entryId: 'e-edit',
+          docToken: docEdit.docToken,
+          untitledIndex: 1,
+          orphanFileName: null,
+          isDirty: true,
+          baseMtimeMs: docEdit.mtimeMs,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'source', cursorLine: 1, cursorCol: 0, pmPos: null, scrollTop: 0, scrollRatio: 0 },
+          draftAction: { op: 'upsert', revision: 3, content: huge },
+        },
+      ],
+      'e-edit',
+    );
+    expect(overRes.allDirtyPersisted).toBe(false);
+    expect(overRes.overQuotaEntryIds).toEqual(['e-edit']);
+    const afterOverDrafts = JSON.parse(
+      localStorage.getItem('typeveil:sessionDraftsV1') || '{}',
+    ) as Record<string, string>;
+    expect(afterOverDrafts['e-edit-r2']).toBeUndefined();
+
+    // 4. Write valid draft again, delete underlying mock file externally, release open tokens, and restore -> downgrades cleanly!
+    await desktopApi.persistSession(
+      [
+        {
+          entryId: 'e-edit',
+          docToken: docEdit.docToken,
+          untitledIndex: 1,
+          orphanFileName: null,
+          isDirty: true,
+          baseMtimeMs: docEdit.mtimeMs,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'source', cursorLine: 4, cursorCol: 2, pmPos: null, scrollTop: 88, scrollRatio: 0.3 },
+          draftAction: { op: 'upsert', revision: 4, content: 'survives external delete' },
+        },
+      ],
+      'e-edit',
+    );
+    hooks?.deleteMockFile('/workspace/edit.md');
+    await desktopApi.releaseClosedTab(docKeep.docToken);
+    await desktopApi.releaseClosedTab(docEdit.docToken);
+
+    const restored = await desktopApi.restoreSession(20);
+    expect(restored.tabs).toHaveLength(1);
+    expect(restored.tabs[0].path).toBeNull();
+    expect(restored.tabs[0].orphanFileName).toBe('edit.md');
+    expect(restored.tabs[0].isDirty).toBe(true);
+    expect(restored.tabs[0].currentMarkdown).toBe('survives external delete');
+    expect(restored.tabs[0].view.scrollTop).toBe(88);
+    expect(restored.downgradedMissingFiles).toEqual(['edit.md']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('tracks uncommitted HTML drafts per tab idempotently and keeps isDirty until cleared', () => {

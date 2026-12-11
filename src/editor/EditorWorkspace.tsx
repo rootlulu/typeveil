@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
-import type { DocSessionStore, EditorMode } from '../store/doc-session';
+import type { DocSessionStore, EditorMode, TabViewState } from '../store/doc-session';
 import { ImeAndInputGuard } from './ime-guard';
 import { MilkdownHeadlessController, type RichOrSourceCommand } from './milkdown-headless';
 import type { SearchQuerySpec } from './search-highlight';
@@ -8,6 +8,7 @@ import { SourceCm6Controller } from './source-cm6';
 export interface EditorWorkspaceHandle {
   syncNow: (expectedTabId?: string) => string;
   getCurrentAnchorLine: () => number;
+  captureViewState: () => TabViewState | null;
   waitUntilEditorReady: () => Promise<void>;
   waitForImeSettled: () => Promise<void>;
   waitUntilSettledAndSync: (expectedTabId?: string) => Promise<string>;
@@ -40,6 +41,7 @@ interface EditorWorkspaceProps {
   activeSearchSpec: SearchQuerySpec | null;
   onSearchStatsUpdate: (stats: { total: number; activeIndex: number }) => void;
   onPasteImageFile: (file: File, ownerTabId: string) => void;
+  onViewActivity?: () => void;
 }
 
 export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspaceProps>(
@@ -54,6 +56,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
       activeSearchSpec,
       onSearchStatsUpdate,
       onPasteImageFile,
+      onViewActivity,
     },
     ref,
   ) {
@@ -69,6 +72,8 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
     searchSpecRef.current = activeSearchSpec;
     const onSearchStatsRef = useRef(onSearchStatsUpdate);
     onSearchStatsRef.current = onSearchStatsUpdate;
+    const onViewActivityRef = useRef(onViewActivity);
+    onViewActivityRef.current = onViewActivity;
 
     if (!imeGuardRef.current) {
       imeGuardRef.current = new ImeAndInputGuard();
@@ -105,9 +110,16 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           const tabSnap = store.getTabById(ownerTabId);
           if (!tabSnap) return;
 
+          const matchingView =
+            tabSnap.viewState && tabSnap.viewState.mode === mode ? tabSnap.viewState : null;
+
           if (mode === 'rich') {
             const controller = new MilkdownHeadlessController(mountEl, {
               initialMarkdown: tabSnap.currentMarkdown,
+              initialAnchorBlock: matchingView ? matchingView.cursorLine : tabSnap.anchorLine,
+              initialPmPos: matchingView ? matchingView.pmPos : null,
+              initialScrollTop: matchingView ? matchingView.scrollTop : -1,
+              initialScrollRatio: matchingView ? matchingView.scrollRatio : 0,
               imeGuard,
               getDocToken: () => store.getTabById(ownerTabId)?.docToken ?? null,
               isTypewriterEnabled: () => store.getState().typewriterMode,
@@ -128,6 +140,9 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
                 if (dirty) mountDraftTokens.add(token);
                 else mountDraftTokens.delete(token);
                 store.setTabUncommittedDraft(ownerTabId, token, dirty);
+              },
+              onViewActivity: () => {
+                if (!cancelled) onViewActivityRef.current?.();
               },
             });
             localRich = controller;
@@ -174,16 +189,20 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
               }
             } else {
               try {
-                controller.focus();
+                controller.focus(true);
               } catch (focusErr) {
                 console.error('[EditorWorkspace] rich editor focus failed:', focusErr);
               }
             }
+            controller.restoreInitialViewportScroll();
           } else {
             try {
               const controller = new SourceCm6Controller(mountEl, {
                 initialMarkdown: tabSnap.currentMarkdown,
-                anchorLine: tabSnap.anchorLine,
+                anchorLine: matchingView ? matchingView.cursorLine : tabSnap.anchorLine,
+                initialCursorCol: matchingView ? matchingView.cursorCol : 0,
+                initialScrollTop: matchingView ? matchingView.scrollTop : -1,
+                initialScrollRatio: matchingView ? matchingView.scrollRatio : 0,
                 imeGuard,
                 isTypewriterEnabled: () => store.getState().typewriterMode,
                 onUserMarkdownChange: (md) => {
@@ -200,6 +219,9 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
                     else break;
                   }
                   store.setActiveHeadingIndex(activeIdx, ownerTabId);
+                },
+                onViewActivity: () => {
+                  if (!cancelled) onViewActivityRef.current?.();
                 },
                 onPasteImageFile: (file) => {
                   if (cancelled) return;
@@ -281,6 +303,39 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
             if (richRef.current) return richRef.current.getApproxBlockIndex();
           }
           return store.getState().anchorLine;
+        },
+
+        captureViewState(): TabViewState | null {
+          const curTabId = store.getState().activeTabId;
+          if (mountedTabIdRef.current === curTabId) {
+            if (richRef.current) {
+              const snap = richRef.current.getViewSnapshot();
+              const viewState: TabViewState = {
+                mode: 'rich',
+                cursorLine: snap.cursorLine,
+                cursorCol: 0,
+                pmPos: snap.pmPos,
+                scrollTop: snap.scrollTop,
+                scrollRatio: snap.scrollRatio,
+              };
+              store.updateTabViewState(curTabId, viewState, false);
+              return viewState;
+            }
+            if (sourceRef.current) {
+              const snap = sourceRef.current.getViewSnapshot();
+              const viewState: TabViewState = {
+                mode: 'source',
+                cursorLine: snap.cursorLine,
+                cursorCol: snap.cursorCol,
+                pmPos: null,
+                scrollTop: snap.scrollTop,
+                scrollRatio: snap.scrollRatio,
+              };
+              store.updateTabViewState(curTabId, viewState, false);
+              return viewState;
+            }
+          }
+          return store.getTabById(curTabId)?.viewState ?? null;
         },
 
         async waitUntilEditorReady() {

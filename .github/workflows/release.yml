@@ -2,6 +2,12 @@ name: Release Desktop (Windows, Linux & macOS)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '构建校验通过后直接公开 Release（默认保留为 Draft 供预演核对）'
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - 'v*'
@@ -10,20 +16,41 @@ permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    runs-on: ubuntu-22.04
+    outputs:
+      release_id: ${{ steps.prepare.outputs.release_id }}
+      tag_name: ${{ steps.prepare.outputs.tag_name }}
+      version: ${{ steps.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify version & prepare draft release with changelog notes
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: node .github/scripts/build-update-manifest.mjs prepare
+
   build-desktop:
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
             artifact_name: typeveil-macos-universal
-            args: --target universal-apple-darwin
+            args: --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
           - platform: windows-latest
             artifact_name: typeveil-windows-x64
-            args: ''
+            args: --config src-tauri/tauri.release.conf.json
           - platform: ubuntu-22.04
             artifact_name: typeveil-linux-x64
-            args: ''
+            args: --config src-tauri/tauri.release.conf.json
     runs-on: ${{ matrix.platform }}
 
     steps:
@@ -76,22 +103,44 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: v__VERSION__
-          releaseName: 'Typeveil v__VERSION__'
-          releaseBody: 'Cross-platform low-memory Markdown editor (Windows x64 NSIS, macOS Universal .dmg, Linux x64 .deb & .AppImage).'
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
-          if-no-files-found: ignore
+          if-no-files-found: error
           path: |
             src-tauri/target/**/release/bundle/dmg/*.dmg
+            src-tauri/target/**/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/**/release/bundle/macos/*.app.tar.gz.sig
             src-tauri/target/**/release/bundle/nsis/*-setup.exe
+            src-tauri/target/**/release/bundle/nsis/*-setup.exe.sig
             src-tauri/target/release/typeveil.exe
             src-tauri/target/**/release/bundle/deb/*.deb
-            src-tauri/target/**/release/bundle/appimage/*.AppImage
+            src-tauri/target/**/release/bundle/appimage/*.AppImage*
+
+  publish-release:
+    needs: [prepare-release, build-desktop]
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: publish-typeveil-latest-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Assemble verified latest.json & publish release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+          PUBLISH_RELEASE: ${{ github.event_name == 'push' || inputs.publish_release == true }}
+        run: node .github/scripts/build-update-manifest.mjs publish

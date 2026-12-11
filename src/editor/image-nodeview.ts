@@ -2,6 +2,7 @@ import type { Node as ProseNode } from '@milkdown/kit/prose/model';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
 import { resolveMdAssetUrl } from '../bridge/tauri-api';
+import type { MathDraftRegistry } from './math-plugin';
 
 /**
  * Seamless Image NodeView:
@@ -20,6 +21,10 @@ export class SafeImageNodeView implements NodeView {
   private view: ProseEditorView;
   private getPos: () => number | undefined;
   private getDocToken: () => string | null;
+  private onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
+  private readonly draftToken = Symbol('imageDraft');
+  private reportedDraftDirty = false;
+  private unregisterDraft: (() => void) | null = null;
   private editing = false;
   private onOutsideDown: (e: MouseEvent) => void;
 
@@ -28,11 +33,14 @@ export class SafeImageNodeView implements NodeView {
     view: ProseEditorView,
     getPos: () => number | undefined,
     getDocToken: () => string | null,
+    draftRegistry?: MathDraftRegistry,
+    onDraftDirtyChange?: (token: symbol, dirty: boolean) => void,
   ) {
     this.node = node;
     this.view = view;
     this.getPos = getPos;
     this.getDocToken = getDocToken;
+    this.onDraftDirtyChange = onDraftDirtyChange;
 
     this.dom = document.createElement('span');
     this.dom.className = 'typeveil-image-wrapper';
@@ -98,6 +106,13 @@ export class SafeImageNodeView implements NodeView {
     });
 
     for (const inp of [this.altInput, this.srcInput]) {
+      inp.addEventListener('input', () => {
+        if (!this.editing) return;
+        const modified =
+          this.altInput.value !== String(this.node.attrs.alt || '') ||
+          this.srcInput.value.trim() !== String(this.node.attrs.src || '');
+        this.setReportedDraftDirty(modified);
+      });
       inp.addEventListener('keydown', (e) => {
         if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter') {
@@ -151,6 +166,18 @@ export class SafeImageNodeView implements NodeView {
       }
     };
     window.addEventListener('mousedown', this.onOutsideDown, true);
+    this.unregisterDraft =
+      draftRegistry?.register(() => {
+        if (this.editing) {
+          this.commitChanges(false);
+        }
+      }) ?? null;
+  }
+
+  private setReportedDraftDirty(dirty: boolean): void {
+    if (this.reportedDraftDirty === dirty) return;
+    this.reportedDraftDirty = dirty;
+    this.onDraftDirtyChange?.(this.draftToken, dirty);
   }
 
   private openEditor(): void {
@@ -164,6 +191,7 @@ export class SafeImageNodeView implements NodeView {
 
   private closeEditor(refocusEditor: boolean): void {
     this.editing = false;
+    this.setReportedDraftDirty(false);
     this.dom.classList.remove('selected');
     this.editorBar.hidden = true;
     if (refocusEditor) {
@@ -237,7 +265,11 @@ export class SafeImageNodeView implements NodeView {
 
   stopEvent(e: Event): boolean {
     if (e.target instanceof Node && this.editorBar.contains(e.target)) {
-      if (e instanceof KeyboardEvent && (e.metaKey || e.ctrlKey) && ['s', 'S', '/'].includes(e.key)) {
+      if (
+        e instanceof KeyboardEvent &&
+        (e.metaKey || e.ctrlKey) &&
+        ['s', 'S', '/', 'w', 'W', 'q', 'Q'].includes(e.key)
+      ) {
         return false;
       }
       return true;
@@ -257,6 +289,9 @@ export class SafeImageNodeView implements NodeView {
   }
 
   destroy(): void {
+    this.setReportedDraftDirty(false);
+    this.unregisterDraft?.();
+    this.unregisterDraft = null;
     window.removeEventListener('mousedown', this.onOutsideDown, true);
   }
 }

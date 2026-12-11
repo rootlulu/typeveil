@@ -15,6 +15,8 @@ interface StatusBarProps {
   zoomPercent: number;
   stats: WordStats;
   notice: string | null;
+  availableUpdateVersion?: string | null;
+  onOpenUpdate?: () => void;
   licenseStatus?: LicenseStatusPayload | null;
   onOpenLicense?: () => void;
   onToggleSidebar: () => void;
@@ -41,6 +43,8 @@ export function StatusBar({
   zoomPercent,
   stats,
   notice,
+  availableUpdateVersion,
+  onOpenUpdate,
   licenseStatus,
   onOpenLicense,
   onToggleSidebar,
@@ -113,6 +117,18 @@ export function StatusBar({
       </div>
 
       <div className="statusbar-right">
+        {availableUpdateVersion && onOpenUpdate && (
+          <button
+            type="button"
+            className="status-ghost-btn update-status-btn"
+            title={`发现新版本 v${availableUpdateVersion}，点击查看更新日志`}
+            data-testid="update-status-btn"
+            onClick={onOpenUpdate}
+          >
+            <span className="update-status-dot" />
+            <span>发现新版本 v{availableUpdateVersion}</span>
+          </button>
+        )}
         {licenseStatus?.status === 'trial' && onOpenLicense && (
           <button
             type="button"

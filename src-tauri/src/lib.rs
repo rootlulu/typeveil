@@ -1,34 +1,37 @@
 pub mod commands {
     pub mod fs_atomic;
     pub mod prefs;
+    pub mod session;
 }
 pub mod license;
 pub mod menu;
 pub mod protocol {
     pub mod mdasset;
 }
+pub mod updater;
 pub mod window_setup;
 
 use commands::fs_atomic::{
     activate_open_tab, check_external_change, copy_dropped_image, create_document_in_workspace,
     create_folder_in_workspace, delete_workspace_entry, export_standalone_html, list_workspace_dir,
-    open_dropped_document, open_dropped_folder, peek_current_document, persist_open_session,
+    open_dropped_document, open_dropped_folder, open_external_url, peek_current_document,
     pick_and_copy_local_image, pick_and_open_folder, pick_and_read_document, read_document_by_path,
     release_closed_tab, release_dropped_batch, rename_workspace_entry, reset_document_scope,
-    resolve_export_images_base64, restore_last_open_documents, restore_last_workspace_folder,
-    reveal_in_file_manager,
-    open_external_url, save_document_atomic, save_pasted_image, take_pending_opened_document,
-    DroppedPathAllowlist, PendingOpenedFiles, SingleWindowSaveLock,
+    resolve_export_images_base64, restore_last_workspace_folder, reveal_in_file_manager,
+    save_document_atomic, save_pasted_image, take_pending_opened_document, DroppedPathAllowlist,
+    PendingOpenedFiles, SingleWindowSaveLock,
 };
 use commands::prefs::{
     clear_recent_files, get_themes_folder_path, list_custom_themes, load_user_preferences,
     open_recent_document, persist_theme_preference, persist_ui_preferences, read_custom_theme_css,
     PrefsManager,
 };
+use commands::session::{mark_session_clean_boot, persist_session, restore_session, SessionManager};
 use license::{activate_license, get_license_status, LicenseManager};
 use menu::{bind_menu_events, build_unified_menu, popup_app_menu, AppMenuState};
 use protocol::mdasset::{handle_mdasset_request, MdAssetRegistry};
 use tauri::{Emitter, Manager, RunEvent};
+use updater::{check_app_update, install_app_update, AppUpdaterState};
 use window_setup::{
     cancel_close_prompt, confirm_force_close, create_main_window, finish_close_precheck,
     handle_close_request_step, sync_dirty_state, WindowLifecycleRegistry,
@@ -44,10 +47,13 @@ pub fn run() {
     let dropped_for_setup = dropped_allowlist.clone();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(asset_registry)
         .manage(SingleWindowSaveLock::default())
         .manage(PrefsManager::default())
+        .manage(SessionManager::default())
         .manage(LicenseManager::default())
+        .manage(AppUpdaterState::default())
         .manage(lifecycle)
         .manage(dropped_allowlist)
         .manage(PendingOpenedFiles::default())
@@ -83,8 +89,9 @@ pub fn run() {
             pick_and_copy_local_image,
             pick_and_open_folder,
             restore_last_workspace_folder,
-            persist_open_session,
-            restore_last_open_documents,
+            persist_session,
+            restore_session,
+            mark_session_clean_boot,
             pick_and_read_document,
             read_document_by_path,
             open_recent_document,
@@ -109,6 +116,8 @@ pub fn run() {
             confirm_force_close,
             get_license_status,
             activate_license,
+            check_app_update,
+            install_app_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Typeveil");

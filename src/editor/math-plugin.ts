@@ -263,9 +263,7 @@ class MathInlineNodeView implements NodeView {
     });
 
     this.unregisterDraft = draftRegistry.register(() => {
-      if (!this.imeGuard.isComposing) {
-        this.commitDraft(false);
-      }
+      this.commitDraft(false);
     });
 
     void this.renderFormula(String(node.attrs.value || ''));
@@ -541,9 +539,7 @@ class MathBlockNodeView implements NodeView {
     });
 
     this.unregisterDraft = draftRegistry.register(() => {
-      if (!this.imeGuard.isComposing) {
-        this.commitDraft();
-      }
+      this.commitDraft();
     });
 
     void this.renderPreview(initialVal);

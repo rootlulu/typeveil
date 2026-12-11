@@ -11,31 +11,6 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State, Window};
 
 const MAX_RECENT_FILES: usize = 10;
-pub(crate) const MAX_OPEN_SESSION_FILES: usize = 32;
-
-fn normalize_open_session(
-    files: Vec<String>,
-    active: Option<String>,
-) -> (Vec<String>, Option<String>) {
-    let mut deduped = Vec::with_capacity(files.len());
-    for p in files {
-        if !p.is_empty() && !deduped.contains(&p) {
-            deduped.push(p);
-        }
-    }
-    let valid_active = active.filter(|a| deduped.contains(a));
-    if deduped.len() > MAX_OPEN_SESSION_FILES {
-        let split_idx = deduped.len() - MAX_OPEN_SESSION_FILES;
-        let mut kept = deduped.split_off(split_idx);
-        if let Some(ref act) = valid_active {
-            if !kept.contains(act) {
-                kept[0] = act.clone();
-            }
-        }
-        deduped = kept;
-    }
-    (deduped, valid_active)
-}
 
 #[derive(Default)]
 pub struct PrefsManager {
@@ -49,10 +24,6 @@ pub struct UserPreferences {
     pub recent_files: Vec<String>,
     #[serde(default)]
     pub last_workspace_dir: Option<String>,
-    #[serde(default)]
-    pub last_open_files: Vec<String>,
-    #[serde(default)]
-    pub last_active_file: Option<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_sidebar_open")]
@@ -94,8 +65,6 @@ impl Default for UserPreferences {
         Self {
             recent_files: Vec::new(),
             last_workspace_dir: None,
-            last_open_files: Vec::new(),
-            last_active_file: None,
             theme: default_theme(),
             sidebar_open: default_sidebar_open(),
             sidebar_width: default_sidebar_width(),
@@ -115,7 +84,7 @@ pub struct CustomThemeItem {
     pub file_name: String,
 }
 
-fn resolve_canonical_config_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn resolve_canonical_config_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_config_dir()
@@ -395,38 +364,6 @@ impl PrefsManager {
             prefs.last_workspace_dir = None;
             let _ = Self::write_unlocked(&prefs_path, &prefs);
         }
-    }
-
-    pub fn get_last_open_session(&self, app: &AppHandle) -> (Vec<String>, Option<String>) {
-        let Ok(_g) = self.lock.lock() else {
-            return (Vec::new(), None);
-        };
-        let Ok(prefs_path) = resolve_prefs_file(app) else {
-            return (Vec::new(), None);
-        };
-        let prefs = Self::read_unlocked(&prefs_path);
-        (prefs.last_open_files, prefs.last_active_file)
-    }
-
-    pub fn save_open_session(
-        &self,
-        app: &AppHandle,
-        files: Vec<String>,
-        active: Option<String>,
-    ) -> Result<(), String> {
-        let _g = self
-            .lock
-            .lock()
-            .map_err(|_| "偏好存储锁异常".to_string())?;
-        let prefs_path = resolve_prefs_file(app)?;
-        let mut prefs = Self::read_unlocked(&prefs_path);
-        let (deduped, next_active) = normalize_open_session(files, active);
-        if prefs.last_open_files == deduped && prefs.last_active_file == next_active {
-            return Ok(());
-        }
-        prefs.last_open_files = deduped;
-        prefs.last_active_file = next_active;
-        Self::write_unlocked(&prefs_path, &prefs)
     }
 
     pub fn is_exact_authorized_recent(&self, app: &AppHandle, canonical_str: &str) -> bool {
@@ -945,50 +882,11 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_legacy_preferences_with_safe_folder_panel_defaults() {
+    fn deserializes_preferences_with_safe_folder_panel_defaults() {
         let prefs: UserPreferences = serde_json::from_str("{}").unwrap();
         assert_eq!(prefs.last_workspace_dir, None);
-        assert!(prefs.last_open_files.is_empty());
-        assert_eq!(prefs.last_active_file, None);
         assert!(!prefs.folder_panel_open);
         assert_eq!(prefs.folder_panel_width, 248);
         assert_eq!(prefs.sidebar_width, 256);
-
-        let with_session: UserPreferences = serde_json::from_str(
-            r#"{"lastOpenFiles":["/ws/a.md","/ws/b.md"],"lastActiveFile":"/ws/b.md"}"#,
-        )
-        .unwrap();
-        assert_eq!(with_session.last_open_files, vec!["/ws/a.md", "/ws/b.md"]);
-        assert_eq!(with_session.last_active_file.as_deref(), Some("/ws/b.md"));
-    }
-
-    #[test]
-    fn normalizes_open_session_dedupes_and_preserves_active_beyond_limit() {
-        let mut files: Vec<String> = (0..35).map(|i| format!("/ws/doc-{i}.md")).collect();
-        files.insert(0, String::new());
-        files.push("/ws/doc-1.md".to_string());
-
-        // Active tab in trailing window -> keeps last 32 tabs and active tab.
-        let (tail_files, tail_active) =
-            normalize_open_session(files.clone(), Some("/ws/doc-34.md".to_string()));
-        assert_eq!(tail_files.len(), MAX_OPEN_SESSION_FILES);
-        assert_eq!(tail_files.first().map(String::as_str), Some("/ws/doc-3.md"));
-        assert_eq!(tail_files.last().map(String::as_str), Some("/ws/doc-34.md"));
-        assert_eq!(tail_active.as_deref(), Some("/ws/doc-34.md"));
-
-        // Active tab in dropped prefix -> replaces window head to preserve tab order and active tab.
-        let (head_files, head_active) =
-            normalize_open_session(files.clone(), Some("/ws/doc-1.md".to_string()));
-        assert_eq!(head_files.len(), MAX_OPEN_SESSION_FILES);
-        assert_eq!(head_files[0], "/ws/doc-1.md");
-        assert_eq!(head_files[1], "/ws/doc-4.md");
-        assert_eq!(head_files.last().map(String::as_str), Some("/ws/doc-34.md"));
-        assert_eq!(head_active.as_deref(), Some("/ws/doc-1.md"));
-
-        // Unknown active path is dropped cleanly.
-        let (none_files, none_active) =
-            normalize_open_session(files, Some("/ws/not-open.md".to_string()));
-        assert_eq!(none_files.len(), MAX_OPEN_SESSION_FILES);
-        assert_eq!(none_active, None);
     }
 }

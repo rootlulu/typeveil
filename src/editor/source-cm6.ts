@@ -38,10 +38,14 @@ const cmFocusActiveLineField = StateField.define<DecorationSet>({
 export interface SourceCm6Callbacks {
   initialMarkdown: string;
   anchorLine: number;
+  initialCursorCol?: number;
+  initialScrollTop?: number;
+  initialScrollRatio?: number;
   imeGuard: ImeAndInputGuard;
   isTypewriterEnabled: () => boolean;
   onUserMarkdownChange: (markdown: string) => void;
   onActiveLineChange: (line: number) => void;
+  onViewActivity?: () => void;
   onPasteImageFile?: (file: File) => void;
 }
 
@@ -97,6 +101,7 @@ export class SourceCm6Controller {
           } else if (update.selectionSet) {
             const line = update.state.doc.lineAt(update.state.selection.main.head).number;
             callbacks.onActiveLineChange(line);
+            callbacks.onViewActivity?.();
           }
         }),
       ],
@@ -126,6 +131,7 @@ export class SourceCm6Controller {
         const block = this.view.lineBlockAtHeight(Math.max(0, docOffset));
         const topLine = this.view.state.doc.lineAt(block.from).number;
         this.callbacks.onActiveLineChange(topLine);
+        this.callbacks.onViewActivity?.();
       } catch {
         // Ignore measurement errors during unmount.
       }
@@ -168,8 +174,72 @@ export class SourceCm6Controller {
       viewport?.removeEventListener('touchstart', clearProgrammaticLock);
     };
 
-    this.scrollToLine(callbacks.anchorLine);
+    if (
+      typeof callbacks.initialScrollTop === 'number' &&
+      Number.isFinite(callbacks.initialScrollTop) &&
+      callbacks.initialScrollTop >= 0
+    ) {
+      this.placeInitialCursor(callbacks.anchorLine, callbacks.initialCursorCol ?? 0);
+      this.restoreViewportScroll(callbacks.initialScrollTop, callbacks.initialScrollRatio ?? 0);
+    } else {
+      this.scrollToLine(callbacks.anchorLine);
+    }
     this.focusWithoutScroll();
+  }
+
+  private placeInitialCursor(lineNumber: number, col: number): void {
+    const clampedLine = Math.max(1, Math.min(lineNumber, this.view.state.doc.lines));
+    const line = this.view.state.doc.line(clampedLine);
+    const clampedCol = Math.max(0, Math.min(col, line.length));
+    this.suppressScrollSyncUntil = Date.now() + 350;
+    this.view.dispatch({
+      selection: { anchor: line.from + clampedCol },
+    });
+  }
+
+  private restoreViewportScroll(scrollTop: number, scrollRatio: number): void {
+    const vp = this.mountEl.parentElement;
+    if (!vp) return;
+    this.suppressScrollSyncUntil = Date.now() + 350;
+    const apply = () => {
+      if (this.destroyed) return;
+      const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+      if (scrollTop > 0 && (scrollTop <= maxScroll || maxScroll === 0)) {
+        vp.scrollTop = scrollTop;
+      } else if (scrollRatio > 0 && maxScroll > 0) {
+        vp.scrollTop = Math.round(maxScroll * Math.min(1, Math.max(0, scrollRatio)));
+      } else {
+        vp.scrollTop = Math.max(0, Math.min(scrollTop, maxScroll));
+      }
+    };
+    apply();
+    if (this.scrollAlignRaf !== null) {
+      cancelAnimationFrame(this.scrollAlignRaf);
+    }
+    this.scrollAlignRaf = requestAnimationFrame(() => {
+      this.scrollAlignRaf = null;
+      apply();
+    });
+  }
+
+  getViewSnapshot(): {
+    cursorLine: number;
+    cursorCol: number;
+    scrollTop: number;
+    scrollRatio: number;
+  } {
+    const head = this.view.state.selection.main.head;
+    const line = this.view.state.doc.lineAt(head);
+    const vp = this.mountEl.parentElement;
+    const scrollTop = vp ? Math.max(0, vp.scrollTop) : 0;
+    const maxScroll = vp ? Math.max(0, vp.scrollHeight - vp.clientHeight) : 0;
+    const scrollRatio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
+    return {
+      cursorLine: line.number,
+      cursorCol: Math.max(0, head - line.from),
+      scrollTop,
+      scrollRatio,
+    };
   }
 
   private scheduleTypewriterScroll(): void {

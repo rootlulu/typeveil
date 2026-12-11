@@ -39,5 +39,16 @@
       "icons/icon.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYwOEI5MDRERTJBQjMzODkKUldTSk02dmlUWkNMOEZUTG9lSDNBK01IanVDZXAxMkZaVy9HODlFeUVwTkZIWmRvamhTcmRVdW4K",
+      "endpoints": [
+        "https://github.com/rootlulu/typeveil/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

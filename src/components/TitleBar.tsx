@@ -248,6 +248,8 @@ export function TitleBar({
       }
       case 'help':
         return [
+          { kind: 'item', id: 'help.check_update', label: '检查更新…' },
+          { kind: 'sep' },
           { kind: 'item', id: 'help.license', label: '输入激活码 / 授权信息…' },
           { kind: 'sep' },
           { kind: 'item', id: 'help.shortcuts', label: '快捷键一览…', shortcut: 'F1' },
