@@ -239,6 +239,15 @@ impl WindowLifecycleRegistry {
         false
     }
 
+    pub fn is_quit_whole_app(&self, label: &str) -> bool {
+        if let Ok(guard) = self.records.lock() {
+            if let Some(rec) = guard.get(label) {
+                return rec.quit_whole_app;
+            }
+        }
+        false
+    }
+
     pub fn revoke_force_close(&self, label: &str) {
         if let Ok(mut guard) = self.records.lock() {
             if let Some(rec) = guard.get_mut(label) {
@@ -280,6 +289,7 @@ fn trigger_native_timeout_confirm<R: Runtime>(
                 "取消".to_string(),
             ));
         if let Some(win) = app_for_main.get_webview_window(&label_for_main) {
+            let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
             dialog = dialog.set_parent(&win);
@@ -329,6 +339,7 @@ pub fn handle_close_request_step<R: Runtime>(
     match lifecycle.begin_close_handshake(&label, quit_whole_app) {
         CloseHandshakeStep::AllowImmediate => true,
         CloseHandshakeStep::RefocusConfirmDialog(quit_flag) => {
+            let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
             let _ = win.emit("app://show-close-confirm", quit_flag);
@@ -444,6 +455,30 @@ pub fn sync_dirty_state(
     }
 }
 
+pub fn reveal_main_window<R: Runtime>(win: &tauri::WebviewWindow<R>) {
+    let _ = win.show();
+    let _ = win.unminimize();
+    let _ = win.set_focus();
+}
+
+fn complete_approved_close(
+    app: &AppHandle,
+    window: &Window,
+    quit_whole_app: bool,
+    lifecycle: &WindowLifecycleRegistry,
+) {
+    let should_quit = quit_whole_app || lifecycle.is_quit_whole_app(window.label());
+    #[cfg(target_os = "macos")]
+    if !should_quit {
+        let _ = window.hide();
+        lifecycle.revoke_force_close(window.label());
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, lifecycle, should_quit);
+    app.exit(0);
+}
+
 #[tauri::command]
 pub fn finish_close_precheck(
     app: AppHandle,
@@ -469,12 +504,14 @@ pub fn finish_close_precheck(
     ) {
         PrecheckOutcome::Ignore => {}
         PrecheckOutcome::CloseClean => {
-            app.exit(0);
+            complete_approved_close(&app, &window, quit_whole_app, &lifecycle);
         }
         PrecheckOutcome::ShowDirtyDialog => {
+            let eff_quit = quit_whole_app || lifecycle.is_quit_whole_app(label);
+            let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
-            if window.emit("app://show-close-confirm", quit_whole_app).is_err() {
+            if window.emit("app://show-close-confirm", eff_quit).is_err() {
                 lifecycle.clear_prompt(label);
             }
         }
@@ -490,11 +527,11 @@ pub fn cancel_close_prompt(window: Window, lifecycle: State<'_, WindowLifecycleR
 pub fn confirm_force_close(
     app: AppHandle,
     window: Window,
-    _quit_whole_app: bool,
+    quit_whole_app: bool,
     lifecycle: State<'_, WindowLifecycleRegistry>,
 ) {
     if lifecycle.approve_force_close(window.label(), false) {
-        app.exit(0);
+        complete_approved_close(&app, &window, quit_whole_app, &lifecycle);
     }
 }
 
@@ -568,9 +605,43 @@ mod tests {
         ));
 
         lc.revoke_force_close("main");
+        assert!(!lc.is_quit_whole_app("main"));
         assert!(matches!(
             lc.begin_close_handshake("main", false),
             CloseHandshakeStep::AskFrontendFlush(_)
         ));
+    }
+
+    #[test]
+    fn window_close_upgrades_to_quit_whole_app_and_resets_after_macos_hide() {
+        let lc = WindowLifecycleRegistry::default();
+        let hid = match lc.begin_close_handshake("main", false) {
+            CloseHandshakeStep::AskFrontendFlush(id) => id,
+            _ => panic!("expected AskFrontendFlush"),
+        };
+        assert!(!lc.is_quit_whole_app("main"));
+        assert!(matches!(
+            lc.consume_close_precheck("main", hid, 1, 0, 0, false, false),
+            PrecheckOutcome::CloseClean
+        ));
+        assert!(!lc.is_quit_whole_app("main"));
+        // After macOS hides the window without exiting, revoking restores Idle for subsequent Cmd+Q.
+        lc.revoke_force_close("main");
+
+        let hid_close = match lc.begin_close_handshake("main", false) {
+            CloseHandshakeStep::AskFrontendFlush(id) => id,
+            _ => panic!("expected AskFrontendFlush"),
+        };
+        // Re-entrant Cmd+Q while window-close precheck is in flight upgrades quit_whole_app to true.
+        assert!(matches!(
+            lc.begin_close_handshake("main", true),
+            CloseHandshakeStep::AlreadyInProgress
+        ));
+        assert!(lc.is_quit_whole_app("main"));
+        assert!(matches!(
+            lc.consume_close_precheck("main", hid_close, 1, 0, 0, false, false),
+            PrecheckOutcome::CloseClean
+        ));
+        assert!(lc.is_quit_whole_app("main"));
     }
 }

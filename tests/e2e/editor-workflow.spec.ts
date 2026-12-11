@@ -409,6 +409,12 @@ test.describe('Typeveil core desktop workflow', () => {
   test('displays Outline by default with folding, toggles task checkboxes on click, creates note in folder, opens context menu, zooms, and opens shortcuts modal', async ({
     page,
   }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
     await page.goto('/');
 
     // 1. Outline sidebar MUST be visible immediately on startup without clicking any toggle!
@@ -514,6 +520,12 @@ test.describe('Typeveil core desktop workflow', () => {
   test('shows 7-day trial indicator, locks editor when expired, rejects invalid keys, and unlocks on valid activation', async ({
     page,
   }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
     // 1. Default 7-day trial mode: editor usable + trial button visible in StatusBar
     await page.goto('/');
     await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
@@ -565,6 +577,12 @@ test.describe('Typeveil core desktop workflow', () => {
   test('hot-exits dirty untitled doc without prompt, restores on reload, and prompts on Option A single-tab Ctrl+W', async ({
     page,
   }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
     await page.goto('/');
     await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
@@ -870,7 +888,7 @@ test.describe('Typeveil core desktop workflow', () => {
     await expect(page.locator('.typeveil-prosemirror')).toContainText('普通字');
   });
 
-  test('renders full in-window top menubar with Cmd shortcuts and license activation entry on macOS', async ({
+  test('hides in-window top menubar on macOS in favor of system menu bar while keeping centered title and menu actions', async ({
     page,
   }) => {
     await page.addInitScript(() => {
@@ -882,13 +900,13 @@ test.describe('Typeveil core desktop workflow', () => {
     await page.goto('/');
 
     await expect(page.getByTestId('titlebar')).toHaveClass(/titlebar-mac/);
-    await expect(page.getByTestId('flat-menubar')).toBeVisible();
+    await expect(page.getByTestId('flat-menubar')).toHaveCount(0);
+    await expect(page.locator('.win-controls')).toHaveCount(0);
+    await expect(page.locator('.titlebar-app-caption')).toHaveText('Untitled.md — Typeveil');
 
-    await page.getByTestId('menubar-file').click();
-    await expect(page.getByTestId('dropdown-file')).toContainText('Cmd+N');
-
-    await page.getByTestId('menubar-help').click();
-    await page.getByTestId('dropdown-help').getByRole('menuitem', { name: /输入激活码/ }).click();
+    await page.evaluate(() => {
+      window.__TYPEVEIL_TEST_HOOKS__?.emitMenuAction('help.license');
+    });
     await expect(page.getByTestId('license-dialog')).toBeVisible();
   });
 
@@ -1008,9 +1026,15 @@ test.describe('Typeveil core desktop workflow', () => {
     expect(exportedCheck.rowspanText).toBe('bob');
   });
 
-  test('Cmd/Ctrl+W closes window on last tab (triggering close confirm when dirty) and reload restores last workspace folder', async ({
+  test('macOS Cmd/Ctrl+W closes tabs one by one and closes window on last tab, and reload restores last workspace folder', async ({
     page,
   }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'MacIntel',
+        configurable: true,
+      });
+    });
     await page.goto('/');
     await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
@@ -1021,12 +1045,76 @@ test.describe('Typeveil core desktop workflow', () => {
     await page.reload();
     await expect(page.getByTestId('file-tree')).toBeVisible();
 
-    // Make single remaining tab dirty and press Ctrl+W -> opens close confirm modal (no duplicate tab confirm)
-    await page.locator('.typeveil-prosemirror p').first().click();
-    await page.keyboard.type(' unsaved');
+    // Open Welcome.md (replaces initial tab) + Notes.md (2nd tab) -> 1st Cmd/Ctrl+W closes only Notes.md without closing window
+    await page.getByTestId('file-tree').getByRole('button', { name: /Welcome\.md/ }).click();
+    await page.getByTestId('file-tree').getByRole('button', { name: /Notes\.md/ }).click();
+    await expect(page.getByTestId('doc-tab')).toHaveCount(2);
+
     await page.keyboard.press('Control+w');
-    await expect(page.getByTestId('close-confirm-modal')).toBeVisible();
+    await expect(page.getByTestId('doc-tab')).toHaveCount(1);
+    await expect(page.getByTestId('titlebar-filename')).toHaveText('Welcome.md');
+    const closedAfterFirst = await page.evaluate(
+      () =>
+        (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number })
+          .__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
+    );
+    expect(closedAfterFirst).toBe(0);
+
+    // 2nd Cmd/Ctrl+W on sole clean tab (Welcome.md) closes the tab AND triggers window close (macOS background window hide)
+    await page.keyboard.press('Control+w');
+    await expect(page.getByTestId('titlebar-filename')).toHaveText('Untitled.md');
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number })
+              .__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
+        ),
+      )
+      .toBe(1);
+
+    // Reopening via Cmd+N (`file.new_from_reopen`) when hidden tab is already blank Untitled does NOT spawn a 2nd tab,
+    // and pressing Cmd/Ctrl+W on untouched blank Untitled also closes the window
+    await page.evaluate(() => {
+      window.__TYPEVEIL_TEST_HOOKS__?.emitMenuAction('file.new_from_reopen');
+    });
+    await expect(page.getByTestId('doc-tab')).toHaveCount(1);
+    await page.keyboard.press('Control+w');
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number })
+              .__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
+        ),
+      )
+      .toBe(2);
+
+    // Dirty sole tab + Cmd/Ctrl+W prompts discard confirm; confirming discards and closes window without double prompt
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.type('unsaved mac draft');
+    await expect(page.getByTestId('dirty-indicator')).toBeVisible();
+
+    await page.keyboard.press('Control+w');
+    await expect(page.getByTestId('app-dialog-modal')).toBeVisible();
+    await page.getByTestId('app-dialog-cancel').click();
     await expect(page.getByTestId('app-dialog-modal')).toHaveCount(0);
+
+    await page.keyboard.press('Control+w');
+    await expect(page.getByTestId('app-dialog-modal')).toBeVisible();
+    await page.getByTestId('app-dialog-confirm').click();
+    await expect(page.getByTestId('close-confirm-modal')).toHaveCount(0);
+    await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number })
+              .__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
+        ),
+      )
+      .toBe(3);
   });
 
   test('Source Mode outline jump keeps active heading accurate and gutter click places cursor on clicked line without jumping', async ({

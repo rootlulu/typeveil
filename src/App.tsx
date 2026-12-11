@@ -848,8 +848,8 @@ export function App() {
         }
         const tab = store.getTabById(tabId);
         if (!tab) return;
-        // Option A: closing the sole remaining tab resets to a fresh clean Untitled-1 (no window close);
-        // if already an untouched blank Untitled tab, keep focus without churning editor remounts.
+        // On macOS (Typora behavior), closing the sole remaining tab closes the window (keeping app alive in Dock);
+        // on Windows/Linux (Option A), reset to a fresh clean Untitled-1 without closing the app.
         if (
           currentTabs.length <= 1 &&
           !tab.path &&
@@ -857,7 +857,11 @@ export function App() {
           tab.currentMarkdown === '' &&
           !tab.orphanFileName
         ) {
-          editorRef.current?.focusActiveEditor();
+          if (isMacPlatform()) {
+            void desktopApi.windowClose();
+          } else {
+            editorRef.current?.focusActiveEditor();
+          }
           return;
         }
         const label = getTabDisplayLabel(tab, store.getState().tabs);
@@ -877,8 +881,10 @@ export function App() {
         const latestTab = store.getTabById(tabId);
         if (!latestTab) return;
 
-        const closingActive = store.getState().activeTabId === tabId;
-        const nextSessionIfSwitched = store.getState().sessionId + 1;
+        const snapBeforeClose = store.getState();
+        const closingSoleTabOnMac = isMacPlatform() && snapBeforeClose.tabs.length <= 1;
+        const closingActive = snapBeforeClose.activeTabId === tabId;
+        const nextSessionIfSwitched = snapBeforeClose.sessionId + 1;
         const closedTok = latestTab.docToken;
         closingTabIdsRef.current.add(tabId);
 
@@ -899,6 +905,9 @@ export function App() {
           }
           if (closedTok && !store.hasOtherTabWithToken(closedTok)) {
             await desktopApi.releaseClosedTab(closedTok).catch(() => {});
+          }
+          if (closingSoleTabOnMac) {
+            void desktopApi.windowClose();
           }
         } catch (err) {
           await showAlert(err instanceof Error ? err.message : String(err));
@@ -1628,8 +1637,23 @@ export function App() {
         return;
       }
       switch (actionId) {
+        case 'file.new_from_reopen':
         case 'file.new': {
           await enqueueTabOp(async () => {
+            if (actionId === 'file.new_from_reopen') {
+              const snap = store.getState();
+              const onlyTab = snap.tabs.length === 1 ? snap.tabs[0] : null;
+              if (
+                onlyTab &&
+                !onlyTab.path &&
+                !onlyTab.isDirty &&
+                onlyTab.currentMarkdown === '' &&
+                !onlyTab.orphanFileName
+              ) {
+                editorRef.current?.focusActiveEditor();
+                return;
+              }
+            }
             await editorRef.current?.waitUntilSettledAndSync();
             editorRef.current?.captureViewState();
             const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;

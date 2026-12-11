@@ -34,7 +34,7 @@ use tauri::{Emitter, Manager, RunEvent};
 use updater::{check_app_update, install_app_update, AppUpdaterState};
 use window_setup::{
     cancel_close_prompt, confirm_force_close, create_main_window, finish_close_precheck,
-    handle_close_request_step, sync_dirty_state, WindowLifecycleRegistry,
+    handle_close_request_step, reveal_main_window, sync_dirty_state, WindowLifecycleRegistry,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -123,6 +123,13 @@ pub fn run() {
         .expect("error while building Typeveil");
 
     app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { .. } = event {
+            if let Some(win) = app_handle.get_webview_window("main") {
+                reveal_main_window(&win);
+            }
+            return;
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let RunEvent::Opened { urls } = event {
             let file_paths: Vec<std::path::PathBuf> = urls
@@ -133,8 +140,7 @@ pub fn run() {
                 if let Some(pending) = app_handle.try_state::<PendingOpenedFiles>() {
                     if pending.enqueue_external_paths(&file_paths) > 0 {
                         if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
+                            reveal_main_window(&win);
                             let _ = win.emit("app://open-external-files", true);
                         }
                     }

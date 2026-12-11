@@ -272,7 +272,7 @@ export function TitleBar({
       className={`titlebar ${isMac ? 'titlebar-mac' : 'titlebar-win'}`}
       data-testid="titlebar"
     >
-      {!locked && (
+      {!isMac && !locked && (
         <div
           ref={menuBarRef}
           className="flat-menubar"

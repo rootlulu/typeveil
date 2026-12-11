@@ -273,6 +273,17 @@ pub fn bind_menu_events<R: Runtime>(app: &AppHandle<R>) {
             return;
         }
         if let Some(win) = app_handle.get_webview_window("main") {
+            #[cfg(target_os = "macos")]
+            if !win.is_visible().unwrap_or(true) {
+                if id == "file.close_tab" {
+                    return;
+                }
+                crate::window_setup::reveal_main_window(&win);
+                if id == "file.new" {
+                    let _ = win.emit("app://menu-action", "file.new_from_reopen".to_string());
+                    return;
+                }
+            }
             let _ = win.emit("app://menu-action", id.to_string());
         }
     });

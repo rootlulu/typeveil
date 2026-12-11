@@ -229,17 +229,11 @@ body,
 }
 
 .titlebar-mac .titlebar-app-caption {
-  max-width: min(340px, calc(100vw - 780px));
-}
-
-@media (max-width: 900px) {
-  .titlebar-mac .titlebar-app-caption {
-    display: none;
-  }
+  max-width: min(340px, calc(100vw - 180px));
 }
 
 @media (max-width: 820px) {
-  .titlebar-app-caption {
+  .titlebar-win .titlebar-app-caption {
     display: none;
   }
 }
