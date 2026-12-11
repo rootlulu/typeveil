@@ -1,6 +1,6 @@
 [package]
 name = "typeveil"
-version = "0.3.1"
+version = "0.3.2"
 description = "Cross-platform low-memory seamless Markdown editor"
 authors = ["typeveil"]
 edition = "2021"

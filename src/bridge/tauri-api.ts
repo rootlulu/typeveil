@@ -589,7 +589,7 @@ const mockNativeDropListeners = new Set<(payload: NativeFileDropPayload) => void
 const mockUpdateProgressListeners = new Set<(payload: UpdateProgressPayload) => void>();
 let mockUpdateState: UpdateCheckResult = {
   available: false,
-  currentVersion: '0.3.1',
+  currentVersion: '0.3.2',
   version: null,
   pubDate: null,
   notes: null,
