@@ -529,7 +529,7 @@ function pruneEmptySplittableAncestors(startParent: Element | null, root: HTMLEl
 }
 
 /**
- * Unwraps `[data-typora-html-node]` wrappers inside a detached export DOM clone into valid HTML5:
+ * Unwraps `[data-typeveil-html-node]` wrappers inside a detached export DOM clone into valid HTML5:
  * - Strips toolbars, lazy source editors, ProseMirror sentinel nodes, and fragment/truncated badges.
  * - Splits phrasing/textblock ancestors (`p`, `h1`–`h6`, `strong`, `em`, `a`, ...) around block HTML
  *   stopping cleanly at the nearest flow container (`root`, `li`, `blockquote`, `td`, `th`, ...).
@@ -538,11 +538,11 @@ function pruneEmptySplittableAncestors(startParent: Element | null, root: HTMLEl
 export function unwrapHtmlNodesForExport(root: HTMLElement): void {
   root
     .querySelectorAll(
-      '.typora-html-toolbar, .typora-html-editor, img.ProseMirror-separator, br.ProseMirror-trailingBreak',
+      '.typeveil-html-toolbar, .typeveil-html-editor, img.ProseMirror-separator, br.ProseMirror-trailingBreak',
     )
     .forEach((el) => el.remove());
 
-  const htmlNodes = Array.from(root.querySelectorAll<HTMLElement>('[data-typora-html-node]'));
+  const htmlNodes = Array.from(root.querySelectorAll<HTMLElement>('[data-typeveil-html-node]'));
   for (const htmlNode of htmlNodes) {
     if (!root.contains(htmlNode)) continue;
 
@@ -554,7 +554,7 @@ export function unwrapHtmlNodesForExport(root: HTMLElement): void {
       continue;
     }
 
-    const preview = htmlNode.querySelector<HTMLElement>('[data-typora-html-preview]');
+    const preview = htmlNode.querySelector<HTMLElement>('[data-typeveil-html-preview]');
     if (!preview) {
       const parent = htmlNode.parentElement;
       htmlNode.remove();

@@ -15,6 +15,11 @@ export interface DocumentPayload {
   lineCount: number;
 }
 
+export interface RestoredSessionPayload {
+  documents: DocumentPayload[];
+  activeDocToken: string | null;
+}
+
 export interface SaveResultPayload {
   saved: boolean;
   path: string | null;
@@ -52,6 +57,8 @@ export interface SaveDocumentArgs {
 export interface UserPreferences {
   recentFiles: string[];
   lastWorkspaceDir?: string | null;
+  lastOpenFiles?: string[];
+  lastActiveFile?: string | null;
   theme: string;
   sidebarOpen?: boolean;
   sidebarWidth?: number;
@@ -411,7 +418,7 @@ const mockFiles = new Map<
   [
     '/workspace/Welcome.md',
     {
-      content: `# Typora Lite\n\n安静、纯粹、低内存的跨平台 Markdown 写作空间。\n`,
+      content: `# Typeveil\n\n安静、纯粹、低内存的跨平台 Markdown 写作空间。\n`,
       eol: 'LF',
       hasBom: false,
       mtimeMs: 1700000000000,
@@ -466,7 +473,7 @@ function recordMockRecent(path: string): void {
 
 declare global {
   interface Window {
-    __TYPORA_LITE_TEST_HOOKS__?: {
+    __TYPEVEIL_TEST_HOOKS__?: {
       putMockFile: (path: string, content: string, eol?: 'LF' | 'CRLF', hasBom?: boolean) => void;
       deleteMockFile: (path: string) => void;
       getMockFile: (
@@ -495,7 +502,7 @@ const mockDroppedBatches = new Map<
 let mockDropBatchSeq = 1;
 
 if (typeof window !== 'undefined' && !isTauriRuntime()) {
-  window.__TYPORA_LITE_TEST_HOOKS__ = {
+  window.__TYPEVEIL_TEST_HOOKS__ = {
     putMockFile(path, content, eol = 'LF', hasBom = false) {
       mockFiles.set(path, { content, eol, hasBom, mtimeMs: Date.now() });
     },
@@ -782,7 +789,7 @@ export const desktopApi = {
     mockLastWorkspaceDir = '/workspace';
     if (typeof localStorage !== 'undefined') {
       try {
-        localStorage.setItem('typora-lite:lastWorkspaceDir', '/workspace');
+        localStorage.setItem('typeveil:lastWorkspaceDir', '/workspace');
       } catch {
         // Ignore storage errors in restricted browser contexts.
       }
@@ -797,9 +804,80 @@ export const desktopApi = {
     const stored =
       mockLastWorkspaceDir ??
       (typeof localStorage !== 'undefined'
-        ? localStorage.getItem('typora-lite:lastWorkspaceDir')
+        ? localStorage.getItem('typeveil:lastWorkspaceDir')
         : null);
     return stored || null;
+  },
+
+  async persistOpenSession(docTokens: string[], activeDocToken: string | null): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('persist_open_session', { docTokens, activeDocToken });
+      return;
+    }
+    if (typeof localStorage === 'undefined') return;
+    const files: string[] = [];
+    let active: string | null = null;
+    for (const tok of docTokens) {
+      const p = mockOpenDocs.get(tok);
+      if (!p) continue;
+      if (tok === activeDocToken) active = p;
+      if (!files.includes(p)) files.push(p);
+    }
+    try {
+      localStorage.setItem('typeveil:lastOpenSession', JSON.stringify({ files, active }));
+    } catch {
+      // Ignore storage errors in restricted browser contexts.
+    }
+  },
+
+  async restoreLastOpenDocuments(nextSessionId: number): Promise<RestoredSessionPayload> {
+    if (isTauriRuntime()) {
+      return invoke<RestoredSessionPayload>('restore_last_open_documents', { nextSessionId });
+    }
+    if (typeof localStorage === 'undefined' || mockOpenDocs.size > 0 || nextSessionId <= mockBackendSessionId) {
+      return { documents: [], activeDocToken: null };
+    }
+    try {
+      const raw = localStorage.getItem('typeveil:lastOpenSession');
+      if (!raw) return { documents: [], activeDocToken: null };
+      const parsed = JSON.parse(raw) as { files?: unknown; active?: unknown };
+      const files = Array.isArray(parsed.files)
+        ? parsed.files.filter((p): p is string => typeof p === 'string')
+        : [];
+      const activePath = typeof parsed.active === 'string' ? parsed.active : null;
+      const documents: DocumentPayload[] = [];
+      let matchedActiveToken: string | null = null;
+      for (const path of files) {
+        const rec = mockFiles.get(path);
+        if (!rec) continue;
+        const docToken = `mock-token-${mockAssetCounter++}-${encodeURIComponent(path)}`;
+        mockOpenDocs.set(docToken, path);
+        if (activePath === path) matchedActiveToken = docToken;
+        const lastSlash = path.lastIndexOf('/');
+        const dir = lastSlash > 0 ? path.slice(0, lastSlash) : '/';
+        documents.push({
+          path,
+          dirPath: dir,
+          workspaceRoot: mockLastWorkspaceDir || '/workspace',
+          content: rec.content,
+          eol: rec.eol,
+          hasBom: rec.hasBom,
+          mtimeMs: rec.mtimeMs,
+          docToken,
+          byteLen: new TextEncoder().encode(rec.content).length,
+          lineCount: rec.content.split('\n').length,
+        });
+      }
+      if (documents.length === 0) {
+        return { documents: [], activeDocToken: null };
+      }
+      const activeDocToken = matchedActiveToken ?? documents[documents.length - 1].docToken;
+      mockActiveDocToken = activeDocToken;
+      mockBackendSessionId = nextSessionId;
+      return { documents, activeDocToken };
+    } catch {
+      return { documents: [], activeDocToken: null };
+    }
   },
 
   async pickAndReadDocument(nextSessionId: number): Promise<DocumentPayload | null> {
@@ -1098,7 +1176,7 @@ export const desktopApi = {
     const safeCss = sanitizeExportStylesheetText(params.themeCss);
     const outPath = `/workspace/${params.suggestedName.replace(/\.md$/i, '') || 'Document'}.html`;
     mockFiles.set(outPath, {
-      content: `<!doctype html><html lang="zh-CN" class="exported-doc" data-theme="${safeTheme}"><head><style>${safeCss}</style></head><body class="exported-paper"><main class="paper-column"><div class="typora-prosemirror">${params.htmlBody}</div></main></body></html>`,
+      content: `<!doctype html><html lang="zh-CN" class="exported-doc" data-theme="${safeTheme}"><head><style>${safeCss}</style></head><body class="exported-paper"><main class="paper-column"><div class="typeveil-prosemirror">${params.htmlBody}</div></main></body></html>`,
       eol: 'LF',
       hasBom: false,
       mtimeMs: Date.now(),
@@ -1111,12 +1189,12 @@ export const desktopApi = {
       return invoke<UserPreferences>('load_user_preferences');
     }
     const savedTheme =
-      (typeof localStorage !== 'undefined' && localStorage.getItem('typora-lite:theme')) ||
+      (typeof localStorage !== 'undefined' && localStorage.getItem('typeveil:theme')) ||
       mockPersistedTheme;
     let persistedUi = mockUiPrefs;
     if (typeof localStorage !== 'undefined') {
       try {
-        const rawUi = localStorage.getItem('typora-lite:uiPrefs');
+        const rawUi = localStorage.getItem('typeveil:uiPrefs');
         if (rawUi) persistedUi = { ...mockUiPrefs, ...JSON.parse(rawUi) };
       } catch {
         // Ignore corrupt mock localStorage.
@@ -1125,7 +1203,7 @@ export const desktopApi = {
     const savedWs =
       mockLastWorkspaceDir ??
       (typeof localStorage !== 'undefined'
-        ? localStorage.getItem('typora-lite:lastWorkspaceDir')
+        ? localStorage.getItem('typeveil:lastWorkspaceDir')
         : null);
     return {
       recentFiles: [...mockRecentFiles],
@@ -1146,7 +1224,7 @@ export const desktopApi = {
     mockUiPrefs = { ...params };
     if (typeof localStorage !== 'undefined') {
       try {
-        localStorage.setItem('typora-lite:uiPrefs', JSON.stringify(params));
+        localStorage.setItem('typeveil:uiPrefs', JSON.stringify(params));
       } catch {
         // Ignore storage errors.
       }
@@ -1160,7 +1238,7 @@ export const desktopApi = {
     mockPersistedTheme = theme;
     if (typeof localStorage !== 'undefined') {
       try {
-        localStorage.setItem('typora-lite:theme', theme);
+        localStorage.setItem('typeveil:theme', theme);
       } catch {
         // Ignore storage write errors.
       }
@@ -1202,7 +1280,7 @@ export const desktopApi = {
     if (isTauriRuntime()) {
       return invoke<string>('get_themes_folder_path');
     }
-    return '~/.config/app.typoralite.desktop/themes';
+    return '~/.config/app.typeveil.desktop/themes';
   },
 
   async popupAppMenu(): Promise<void> {
@@ -1244,7 +1322,7 @@ export const desktopApi = {
           for (const fn of mockShowCloseConfirmListeners) fn(params.quitWholeApp);
         } else {
           mockForceClosedCount += 1;
-          (window as unknown as { __TYPORA_MOCK_FORCE_CLOSED__?: number }).__TYPORA_MOCK_FORCE_CLOSED__ =
+          (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number }).__TYPEVEIL_MOCK_FORCE_CLOSED__ =
             mockForceClosedCount;
         }
       }
@@ -1265,7 +1343,7 @@ export const desktopApi = {
     } else {
       mockWindowClosePending = false;
       mockForceClosedCount += 1;
-      (window as unknown as { __TYPORA_MOCK_FORCE_CLOSED__?: number }).__TYPORA_MOCK_FORCE_CLOSED__ =
+      (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number }).__TYPEVEIL_MOCK_FORCE_CLOSED__ =
         mockForceClosedCount;
     }
   },
@@ -1366,7 +1444,7 @@ export const desktopApi = {
     mockLastWorkspaceDir = path;
     if (typeof localStorage !== 'undefined') {
       try {
-        localStorage.setItem('typora-lite:lastWorkspaceDir', path);
+        localStorage.setItem('typeveil:lastWorkspaceDir', path);
       } catch {
         // Ignore storage errors.
       }
@@ -1422,9 +1500,9 @@ export const desktopApi = {
     if (isTauriRuntime()) {
       return invoke<LicenseStatusPayload>('get_license_status');
     }
-    const w = window as unknown as { __TYPORA_MOCK_LICENSE__?: LicenseStatusPayload };
-    if (w.__TYPORA_MOCK_LICENSE__) {
-      return { ...w.__TYPORA_MOCK_LICENSE__ };
+    const w = window as unknown as { __TYPEVEIL_MOCK_LICENSE__?: LicenseStatusPayload };
+    if (w.__TYPEVEIL_MOCK_LICENSE__) {
+      return { ...w.__TYPEVEIL_MOCK_LICENSE__ };
     }
     return {
       status: 'trial',
@@ -1442,7 +1520,7 @@ export const desktopApi = {
       return invoke<LicenseStatusPayload>('activate_license', { code });
     }
     const cleaned = code.replace(/\s+/g, '');
-    if (cleaned === 'TL1-MOCK-VALID-ACTIVATE') {
+    if (cleaned === 'TV1-MOCK-VALID-ACTIVATE') {
       const activated: LicenseStatusPayload = {
         status: 'activated',
         allowed: true,
@@ -1452,7 +1530,7 @@ export const desktopApi = {
         expireDate: '永久授权',
         reason: null,
       };
-      (window as unknown as { __TYPORA_MOCK_LICENSE__?: LicenseStatusPayload }).__TYPORA_MOCK_LICENSE__ =
+      (window as unknown as { __TYPEVEIL_MOCK_LICENSE__?: LicenseStatusPayload }).__TYPEVEIL_MOCK_LICENSE__ =
         activated;
       return activated;
     }

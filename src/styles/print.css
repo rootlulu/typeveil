@@ -54,23 +54,23 @@ body.exported-paper {
   .folder-drawer,
   .statusbar,
   .find-replace-bar,
-  .typora-context-menu,
+  .typeveil-context-menu,
   .modal-backdrop,
-  .typora-table-toolbar,
-  .typora-heading-picker,
-  .typora-image-editor-bar,
-  .typora-link-popover,
-  .typora-math-block-editor,
-  .typora-math-inline-input,
-  .typora-html-toolbar,
-  .typora-html-editor,
-  .typora-html-badge,
-  .typora-html-truncated,
-  .typora-codeblock-toptools,
-  .typora-codeblock-footer,
-  .typora-codeblock:not(.typora-codeblock-mermaid) .typora-codeblock-cm,
-  .typora-codeblock-mermaid .typora-codeblock-cm,
-  .typora-codeblock-mermaid .typora-codeblock-print-only {
+  .typeveil-table-toolbar,
+  .typeveil-heading-picker,
+  .typeveil-image-editor-bar,
+  .typeveil-link-popover,
+  .typeveil-math-block-editor,
+  .typeveil-math-inline-input,
+  .typeveil-html-toolbar,
+  .typeveil-html-editor,
+  .typeveil-html-badge,
+  .typeveil-html-truncated,
+  .typeveil-codeblock-toptools,
+  .typeveil-codeblock-footer,
+  .typeveil-codeblock:not(.typeveil-codeblock-mermaid) .typeveil-codeblock-cm,
+  .typeveil-codeblock-mermaid .typeveil-codeblock-cm,
+  .typeveil-codeblock-mermaid .typeveil-codeblock-print-only {
     display: none !important;
   }
 
@@ -93,8 +93,8 @@ body.exported-paper {
   }
 
   /* Ensure Focus Mode never fades paragraphs or mid-transition frames on printed PDF pages */
-  .paper-column.focus-mode-enabled .typora-prosemirror > *,
-  .paper-column.focus-mode-enabled .typora-source-host .cm-line {
+  .paper-column.focus-mode-enabled .typeveil-prosemirror > *,
+  .paper-column.focus-mode-enabled .typeveil-source-host .cm-line {
     opacity: 1 !important;
     transition: none !important;
   }
@@ -103,7 +103,7 @@ body.exported-paper {
     padding-bottom: 0 !important;
   }
 
-  .typora-codeblock:not(.typora-codeblock-mermaid) .typora-codeblock-print-only {
+  .typeveil-codeblock:not(.typeveil-codeblock-mermaid) .typeveil-codeblock-print-only {
     display: block !important;
     margin: 0;
     font-family: var(--font-mono);
@@ -113,47 +113,47 @@ body.exported-paper {
     word-break: break-word;
   }
 
-  .typora-mermaid-preview {
+  .typeveil-mermaid-preview {
     display: flex !important;
   }
 
-  .typora-html-preview {
+  .typeveil-html-preview {
     overflow: visible !important;
     white-space: normal !important;
   }
 
-  .typora-html-node.editing {
+  .typeveil-html-node.editing {
     padding: 0 !important;
     margin: 0 !important;
     border: none !important;
     background: transparent !important;
   }
 
-  .typora-html-node.typora-html-inline.editing {
+  .typeveil-html-node.typeveil-html-inline.editing {
     display: inline !important;
   }
 
-  .typora-html-node.typora-html-block.editing {
+  .typeveil-html-node.typeveil-html-block.editing {
     display: block !important;
   }
 
-  .typora-html-node.typora-html-fragment {
+  .typeveil-html-node.typeveil-html-fragment {
     display: none !important;
   }
 
-  .typora-html-node.typora-html-block:not(.typora-html-fragment) > .typora-html-preview {
+  .typeveil-html-node.typeveil-html-block:not(.typeveil-html-fragment) > .typeveil-html-preview {
     display: block !important;
     opacity: 1 !important;
   }
 
-  .typora-html-node.typora-html-inline:not(.typora-html-fragment) > .typora-html-preview {
+  .typeveil-html-node.typeveil-html-inline:not(.typeveil-html-fragment) > .typeveil-html-preview {
     display: inline !important;
     opacity: 1 !important;
   }
 
-  .typora-prosemirror .typora-active-heading::before,
-  .typora-prosemirror .typora-active-mark::before,
-  .typora-prosemirror .typora-active-mark::after {
+  .typeveil-prosemirror .typeveil-active-heading::before,
+  .typeveil-prosemirror .typeveil-active-mark::before,
+  .typeveil-prosemirror .typeveil-active-mark::after {
     content: none !important;
     display: none !important;
   }

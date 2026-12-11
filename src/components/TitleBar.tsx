@@ -335,7 +335,7 @@ export function TitleBar({
 
       <div className="titlebar-drag-center" data-tauri-drag-region="">
         <span className="titlebar-app-caption" data-tauri-drag-region="">
-          {activeFileName} — Typora Lite
+          {activeFileName} — Typeveil
         </span>
       </div>
 

@@ -1,4 +1,4 @@
-use crate::commands::prefs::PrefsManager;
+use crate::commands::prefs::{PrefsManager, MAX_OPEN_SESSION_FILES};
 use crate::license::LicenseManager;
 use crate::protocol::mdasset::{
     infer_safe_image_mime, MdAssetRegistry, RenamedTabPayload, VerifiedNodeId,
@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
-use tauri::{AppHandle, State, Window};
+use tauri::{AppHandle, Manager, State, Window};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static DROP_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -442,7 +442,7 @@ fn write_reader_atomic<R: Read>(target: &Path, reader: &mut R) -> Result<(), Str
         .unwrap_or("asset");
     let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.typora-lite-{pid}-{nonce}.tmp"));
+    let tmp_path = parent.join(format!(".{file_name}.typeveil-{pid}-{nonce}.tmp"));
 
     let mut open_opts = OpenOptions::new();
     open_opts.write(true).create_new(true);
@@ -484,6 +484,13 @@ pub struct DocumentPayload {
     pub doc_token: String,
     pub byte_len: usize,
     pub line_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredSessionPayload {
+    pub documents: Vec<DocumentPayload>,
+    pub active_doc_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -597,7 +604,7 @@ pub fn write_bytes_atomic(target: &Path, data: &[u8]) -> Result<(), String> {
 
     let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.typora-lite-{pid}-{nonce}.tmp"));
+    let tmp_path = parent.join(format!(".{file_name}.typeveil-{pid}-{nonce}.tmp"));
 
     let mut open_opts = OpenOptions::new();
     open_opts.write(true).create_new(true);
@@ -1287,6 +1294,23 @@ fn load_verified_external_handle_document(
     raw_path: &Path,
     asset_registry: &MdAssetRegistry,
 ) -> Result<(DocumentPayload, PathBuf), String> {
+    let (doc, canonical, _) = load_verified_handle_document_with_opts(
+        window_label,
+        raw_path,
+        asset_registry,
+        false,
+        true,
+    )?;
+    Ok((doc, canonical))
+}
+
+fn load_verified_handle_document_with_opts(
+    window_label: &str,
+    raw_path: &Path,
+    asset_registry: &MdAssetRegistry,
+    inherit_workspace_root: bool,
+    promote_active: bool,
+) -> Result<(DocumentPayload, PathBuf, VerifiedNodeId), String> {
     #[cfg(unix)]
     let (mut file, fh_meta, canonical_target, canonical_dir, verified_dir_id) = {
         let (f, m, target, dir, dir_id) = unix_openat::open_verified_file_from_root(raw_path)?;
@@ -1306,6 +1330,35 @@ fn load_verified_external_handle_document(
             .ok_or_else(|| "外部打开文档缺少父目录".to_string())?
             .to_path_buf();
         (file, fh_meta, canonical_target, canonical_dir, None)
+    };
+
+    let file_node_id = VerifiedNodeId::from_open_file(&file, &fh_meta)?;
+
+    #[cfg(target_os = "macos")]
+    let (canonical_target, canonical_dir) = {
+        let mut resolved = (canonical_target, canonical_dir);
+        if let Ok(disk_canon) = fs::canonicalize(&resolved.0) {
+            if verify_full_path_chain_no_symlinks(&disk_canon).is_ok() {
+                if let Some(disk_dir) = disk_canon.parent() {
+                    if let (Ok(file_meta), Ok(dir_meta)) = (
+                        fs::symlink_metadata(&disk_canon),
+                        fs::symlink_metadata(disk_dir),
+                    ) {
+                        if !is_symlink_or_reparse(&file_meta)
+                            && file_meta.is_file()
+                            && VerifiedNodeId::from_unix_metadata(&file_meta) == file_node_id
+                            && !is_symlink_or_reparse(&dir_meta)
+                            && dir_meta.is_dir()
+                            && Some(VerifiedNodeId::from_unix_metadata(&dir_meta))
+                                == verified_dir_id
+                        {
+                            resolved = (disk_canon.clone(), disk_dir.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        resolved
     };
 
     if fh_meta.len() > MAX_EXTERNAL_DOC_BYTES {
@@ -1341,8 +1394,8 @@ fn load_verified_external_handle_document(
         canonical_target.clone(),
         canonical_dir.clone(),
         verified_dir_id,
-        false,
-        true,
+        inherit_workspace_root,
+        promote_active,
     )?;
     let scope = asset_registry.get_doc_scope_by_token(window_label, &doc_token);
     let workspace_root = scope
@@ -1365,6 +1418,7 @@ fn load_verified_external_handle_document(
             line_count,
         },
         canonical_target,
+        file_node_id,
     ))
 }
 
@@ -1907,6 +1961,183 @@ pub fn restore_last_workspace_folder(
     }
 }
 
+fn is_permanently_invalid_restorable_file(raw_stored: &str) -> bool {
+    let raw_path = Path::new(raw_stored);
+    if !raw_path.is_absolute() {
+        return true;
+    }
+    let normalized = normalize_macos_system_symlink_prefix(raw_path);
+    match fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return true;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    verify_full_path_chain_no_symlinks(&normalized).is_err()
+}
+
+struct SessionRestoreOutcome {
+    documents: Vec<DocumentPayload>,
+    active_doc_token: Option<String>,
+    kept_paths: Vec<String>,
+    kept_active: Option<String>,
+    needs_session_sync: bool,
+}
+
+fn restore_open_documents_from_list(
+    window_label: &str,
+    stored_files: &[String],
+    stored_active: Option<&str>,
+    asset_registry: &MdAssetRegistry,
+) -> Result<SessionRestoreOutcome, String> {
+    let mut documents: Vec<DocumentPayload> = Vec::new();
+    let mut seen_nodes: Vec<(VerifiedNodeId, String, String)> = Vec::new();
+    let mut matched_active_token: Option<String> = None;
+    let mut kept_paths: Vec<String> = Vec::new();
+    let mut kept_active: Option<String> = None;
+    let mut needs_session_sync = false;
+
+    for raw in stored_files.iter().take(MAX_OPEN_SESSION_FILES) {
+        let is_stored_active = stored_active == Some(raw.as_str());
+        match load_verified_handle_document_with_opts(
+            window_label,
+            Path::new(raw),
+            asset_registry,
+            true,
+            false,
+        ) {
+            Ok((doc, _canonical, node_id)) => {
+                if let Some((_, first_tok, first_path)) =
+                    seen_nodes.iter().find(|(id, _, _)| id == &node_id)
+                {
+                    if (is_stored_active || stored_active == Some(doc.path.as_str()))
+                        && matched_active_token.is_none()
+                    {
+                        matched_active_token = Some(first_tok.clone());
+                        kept_active = Some(first_path.clone());
+                    }
+                    asset_registry.release_tab_token(window_label, &doc.doc_token);
+                    needs_session_sync = true;
+                    continue;
+                }
+                if doc.path != *raw {
+                    needs_session_sync = true;
+                }
+                seen_nodes.push((node_id, doc.doc_token.clone(), doc.path.clone()));
+                if is_stored_active || stored_active == Some(doc.path.as_str()) {
+                    matched_active_token = Some(doc.doc_token.clone());
+                    kept_active = Some(doc.path.clone());
+                }
+                kept_paths.push(doc.path.clone());
+                documents.push(doc);
+            }
+            Err(_) => {
+                if is_permanently_invalid_restorable_file(raw) {
+                    needs_session_sync = true;
+                } else {
+                    if is_stored_active {
+                        kept_active = Some(raw.clone());
+                    }
+                    kept_paths.push(raw.clone());
+                }
+            }
+        }
+    }
+
+    let active_doc_token =
+        matched_active_token.or_else(|| documents.last().map(|d| d.doc_token.clone()));
+    if let Some(ref tok) = active_doc_token {
+        asset_registry.activate_tab_token(window_label, Some(tok.as_str()))?;
+    }
+    if kept_active.is_none() {
+        kept_active = documents.last().map(|d| d.path.clone());
+    }
+    if kept_active.as_deref() != stored_active {
+        needs_session_sync = true;
+    }
+
+    Ok(SessionRestoreOutcome {
+        documents,
+        active_doc_token,
+        kept_paths,
+        kept_active,
+        needs_session_sync,
+    })
+}
+
+#[tauri::command]
+pub async fn persist_open_session(
+    app: AppHandle,
+    window: Window,
+    doc_tokens: Vec<String>,
+    active_doc_token: Option<String>,
+    asset_registry: State<'_, MdAssetRegistry>,
+) -> Result<(), String> {
+    let (paths, active_path) = asset_registry.resolve_open_doc_paths(
+        window.label(),
+        &doc_tokens,
+        active_doc_token.as_deref(),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<LicenseManager>().ensure_allowed(&app)?;
+        app.state::<PrefsManager>().save_open_session(&app, paths, active_path)
+    })
+    .await
+    .map_err(|e| format!("会话持久化后台任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn restore_last_open_documents(
+    app: AppHandle,
+    window: Window,
+    next_session_id: u64,
+    save_lock: State<'_, SingleWindowSaveLock>,
+    asset_registry: State<'_, MdAssetRegistry>,
+    lifecycle: State<'_, WindowLifecycleRegistry>,
+    prefs_mgr: State<'_, PrefsManager>,
+    license_mgr: State<'_, LicenseManager>,
+) -> Result<RestoredSessionPayload, String> {
+    license_mgr.ensure_allowed(&app)?;
+    let _guard = save_lock
+        .0
+        .lock()
+        .map_err(|_| "文件保存队列锁异常".to_string())?;
+    if !lifecycle.is_newer_session(window.label(), next_session_id)
+        || asset_registry.has_any_open_docs(window.label())
+    {
+        return Ok(RestoredSessionPayload {
+            documents: Vec::new(),
+            active_doc_token: None,
+        });
+    }
+    let (stored_files, stored_active) = prefs_mgr.get_last_open_session(&app);
+    if stored_files.is_empty() {
+        return Ok(RestoredSessionPayload {
+            documents: Vec::new(),
+            active_doc_token: None,
+        });
+    }
+    let outcome = restore_open_documents_from_list(
+        window.label(),
+        &stored_files,
+        stored_active.as_deref(),
+        &asset_registry,
+    )?;
+    if outcome.needs_session_sync {
+        let _ = prefs_mgr.save_open_session(&app, outcome.kept_paths, outcome.kept_active);
+    }
+    if !outcome.documents.is_empty() {
+        lifecycle.reset_for_new_session(window.label(), next_session_id);
+    }
+    Ok(RestoredSessionPayload {
+        documents: outcome.documents,
+        active_doc_token: outcome.active_doc_token,
+    })
+}
+
 #[tauri::command]
 pub async fn pick_and_open_folder(
     app: AppHandle,
@@ -1942,7 +2173,7 @@ pub async fn pick_and_open_folder(
     }
     let folder = asset_registry.authorize_workspace_folder(window.label(), picked.path())?;
     if let Err(err) = prefs_mgr.save_last_workspace_dir(&app, Path::new(&folder)) {
-        eprintln!("[typora-lite] persist last workspace dir failed: {err}");
+        eprintln!("[typeveil] persist last workspace dir failed: {err}");
     }
     Ok(Some(folder))
 }
@@ -2529,7 +2760,7 @@ pub async fn export_standalone_html(
         .replace('>', "&gt;");
     let safe_css = crate::commands::prefs::sanitize_export_stylesheet(&theme_css);
     let full_doc = format!(
-        "<!doctype html>\n<html lang=\"zh-CN\" class=\"exported-doc\" data-theme=\"{safe_theme}\">\n<head>\n<meta charset=\"UTF-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n<title>{escaped_title}</title>\n<style>\n{safe_css}\n</style>\n</head>\n<body class=\"exported-paper\">\n<main class=\"paper-column\">\n<div class=\"typora-prosemirror\">\n{html_body}\n</div>\n</main>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"zh-CN\" class=\"exported-doc\" data-theme=\"{safe_theme}\">\n<head>\n<meta charset=\"UTF-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n<title>{escaped_title}</title>\n<style>\n{safe_css}\n</style>\n</head>\n<body class=\"exported-paper\">\n<main class=\"paper-column\">\n<div class=\"typeveil-prosemirror\">\n{html_body}\n</div>\n</main>\n</body>\n</html>\n"
     );
     write_bytes_atomic(target.path(), full_doc.as_bytes())?;
     Ok(Some(target.path().to_string_lossy().to_string()))
@@ -2660,7 +2891,7 @@ pub fn open_dropped_folder(
         actual_dir_id,
     )?;
     if let Err(err) = prefs_mgr.save_last_workspace_dir(&app, Path::new(&folder)) {
-        eprintln!("[typora-lite] persist dropped workspace dir failed: {err}");
+        eprintln!("[typeveil] persist dropped workspace dir failed: {err}");
     }
     Ok(Some(folder))
 }
@@ -2879,7 +3110,7 @@ mod tests {
 
     #[test]
     fn writes_atomically_and_preserves_unix_permissions() {
-        let dir = std::env::temp_dir().join(format!("typora_lite_atomic_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("typeveil_atomic_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("test.md");
@@ -2906,7 +3137,7 @@ mod tests {
 
     #[test]
     fn reads_authorized_data_uri_and_blocks_traversal() {
-        let dir = std::env::temp_dir().join(format!("typora_lite_html_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("typeveil_html_{}", std::process::id()));
         let assets = dir.join("assets");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&assets).unwrap();
@@ -2942,7 +3173,7 @@ mod tests {
 
     #[test]
     fn pending_opened_files_filters_dedupes_and_reads_verified_handle() {
-        let dir = std::env::temp_dir().join(format!("typora_lite_pending_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("typeveil_pending_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let md_a = dir.join("a.md");
@@ -3007,7 +3238,7 @@ mod tests {
 
     #[test]
     fn verifies_restorable_workspace_dir_and_rejects_invalid_or_symlink() {
-        let dir = std::env::temp_dir().join(format!("typora_lite_ws_restore_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("typeveil_ws_restore_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("note.md");
@@ -3043,5 +3274,170 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restores_open_session_in_order_preserves_workspace_and_skips_missing_or_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "typeveil_session_restore_{}",
+            std::process::id()
+        ));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let file_a = ws.join("a.md");
+        let file_b = outside.join("b.md");
+        let missing = ws.join("deleted.md");
+        fs::write(&file_a, "# File A\n").unwrap();
+        fs::write(&file_b, "# File B\n").unwrap();
+
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        let canonical_a = fs::canonicalize(&file_a).unwrap();
+        let canonical_b = fs::canonicalize(&file_b).unwrap();
+        let a_str = canonical_a.to_string_lossy().to_string();
+        let b_str = canonical_b.to_string_lossy().to_string();
+
+        let registry = MdAssetRegistry::default();
+        registry.authorize_workspace_folder("main", &ws).unwrap();
+
+        let mut stored = vec![
+            a_str.clone(),
+            missing.to_string_lossy().to_string(),
+            b_str.clone(),
+            a_str.clone(),
+        ];
+
+        #[cfg(unix)]
+        {
+            let link = ws.join("link.md");
+            std::os::unix::fs::symlink(&file_a, &link).unwrap();
+            stored.push(link.to_string_lossy().to_string());
+        }
+
+        let outcome =
+            restore_open_documents_from_list("main", &stored, Some(a_str.as_str()), &registry)
+                .unwrap();
+
+        assert_eq!(outcome.documents.len(), 2);
+        assert_eq!(outcome.documents[0].path, a_str);
+        assert_eq!(outcome.documents[1].path, b_str);
+        assert_eq!(
+            outcome.active_doc_token.as_deref(),
+            Some(outcome.documents[0].doc_token.as_str())
+        );
+        assert!(outcome.needs_session_sync);
+        assert_eq!(outcome.kept_paths, vec![a_str.clone(), b_str.clone()]);
+        assert_eq!(outcome.kept_active.as_deref(), Some(a_str.as_str()));
+
+        // Pre-authorized workspace folder must stay intact even when restoring a file outside it.
+        let scope = registry.get_scope("main").unwrap();
+        assert_eq!(scope.workspace_root, canonical_ws);
+        assert_eq!(
+            scope.doc_token.as_deref(),
+            Some(outcome.documents[0].doc_token.as_str())
+        );
+
+        // Resolving tab tokens back to canonical paths honors UI order and ignores unknown tokens.
+        let (resolved_paths, resolved_active) = registry.resolve_open_doc_paths(
+            "main",
+            &[
+                outcome.documents[1].doc_token.clone(),
+                "forged-token".to_string(),
+                outcome.documents[0].doc_token.clone(),
+            ],
+            Some(&outcome.documents[0].doc_token),
+        );
+        assert_eq!(resolved_paths, vec![b_str, a_str.clone()]);
+        assert_eq!(resolved_active.as_deref(), Some(a_str.as_str()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preserves_transient_unreadable_entries_dedupes_hard_links_and_falls_back_when_active_missing()
+    {
+        let base = std::env::temp_dir().join(format!(
+            "typeveil_session_edge_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let canonical_base = fs::canonicalize(&base).unwrap();
+
+        let file_a = canonical_base.join("a.md");
+        let file_b = canonical_base.join("b.md");
+        let hardlink_a = canonical_base.join("a_hardlink.md");
+        let bad_utf8 = canonical_base.join("bad_utf8.md");
+        let missing = canonical_base.join("missing.md");
+        fs::write(&file_a, "# A\n").unwrap();
+        fs::write(&file_b, "# B\n").unwrap();
+        fs::hard_link(&file_a, &hardlink_a).unwrap();
+        fs::write(&bad_utf8, [0xC3u8, 0x28, 0xFF]).unwrap();
+
+        let a_str = file_a.to_string_lossy().to_string();
+        let b_str = file_b.to_string_lossy().to_string();
+        let hl_str = hardlink_a.to_string_lossy().to_string();
+        let bad_str = bad_utf8.to_string_lossy().to_string();
+        let missing_str = missing.to_string_lossy().to_string();
+
+        // 1. Hard-link duplicate inherits stored_active onto first kept doc; transient non-UTF-8 file is retained.
+        let reg1 = MdAssetRegistry::default();
+        let out1 = restore_open_documents_from_list(
+            "main",
+            &[a_str.clone(), b_str.clone(), hl_str.clone(), bad_str.clone()],
+            Some(hl_str.as_str()),
+            &reg1,
+        )
+        .unwrap();
+        assert_eq!(out1.documents.len(), 2);
+        assert_eq!(out1.documents[0].path, a_str);
+        assert_eq!(out1.documents[1].path, b_str);
+        assert_eq!(
+            out1.active_doc_token.as_deref(),
+            Some(out1.documents[0].doc_token.as_str())
+        );
+        assert_eq!(out1.kept_paths, vec![a_str.clone(), b_str.clone(), bad_str.clone()]);
+        assert_eq!(out1.kept_active.as_deref(), Some(a_str.as_str()));
+        assert!(out1.needs_session_sync);
+
+        // 2. When stored_active itself is transiently unreadable, kept_active stays untouched without rewriting prefs.
+        let reg2 = MdAssetRegistry::default();
+        let out2 = restore_open_documents_from_list(
+            "main",
+            &[a_str.clone(), bad_str.clone()],
+            Some(bad_str.as_str()),
+            &reg2,
+        )
+        .unwrap();
+        assert_eq!(out2.documents.len(), 1);
+        assert_eq!(
+            out2.active_doc_token.as_deref(),
+            Some(out2.documents[0].doc_token.as_str())
+        );
+        assert_eq!(out2.kept_paths, vec![a_str.clone(), bad_str.clone()]);
+        assert_eq!(out2.kept_active.as_deref(), Some(bad_str.as_str()));
+        assert!(!out2.needs_session_sync);
+
+        // 3. When stored_active points to a missing file, falls back to last valid file and requests sync.
+        let reg3 = MdAssetRegistry::default();
+        let out3 = restore_open_documents_from_list(
+            "main",
+            &[a_str.clone(), b_str.clone()],
+            Some(missing_str.as_str()),
+            &reg3,
+        )
+        .unwrap();
+        assert_eq!(out3.documents.len(), 2);
+        assert_eq!(
+            out3.active_doc_token.as_deref(),
+            Some(out3.documents[1].doc_token.as_str())
+        );
+        assert_eq!(out3.kept_active.as_deref(), Some(b_str.as_str()));
+        assert!(out3.needs_session_sync);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

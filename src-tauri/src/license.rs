@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
-use typora_license_core::{
+use typeveil_license_core::{
     clean_code_input, current_unix_secs, evaluate_license_in_dirs, resolve_device_identity,
     verify_activation_code_with_key, LicenseStatusPayload, LICENSE_PUBLIC_KEY,
 };

@@ -12,7 +12,7 @@ import {
 import type { EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
 
 /**
- * Typora-grade monochrome floating table toolbar positioned strictly with `position: absolute`
+ * Typeveil-grade monochrome floating table toolbar positioned strictly with `position: absolute`
  * above the active `<table>` (zero layout shift): shows live `R × C` dimensions, active alignment,
  * insert row above/below, insert column left/right, delete row/col, and delete table.
  */
@@ -30,7 +30,7 @@ export class TableFloatingToolbar {
   constructor(hostContainer: HTMLElement) {
     this.hostContainer = hostContainer;
     this.el = document.createElement('div');
-    this.el.className = 'typora-table-toolbar';
+    this.el.className = 'typeveil-table-toolbar';
     this.el.setAttribute('data-testid', 'table-toolbar');
     this.el.hidden = true;
 
@@ -42,7 +42,7 @@ export class TableFloatingToolbar {
     ): HTMLButtonElement => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'typora-table-tool-btn';
+      btn.className = 'typeveil-table-tool-btn';
       btn.title = title;
       btn.setAttribute('aria-label', title);
       btn.setAttribute('data-testid', testId);
@@ -59,12 +59,12 @@ export class TableFloatingToolbar {
 
     const mkSep = (): HTMLSpanElement => {
       const s = document.createElement('span');
-      s.className = 'typora-table-tool-sep';
+      s.className = 'typeveil-table-tool-sep';
       return s;
     };
 
     this.dimBadge = document.createElement('span');
-    this.dimBadge.className = 'typora-table-dim-badge';
+    this.dimBadge.className = 'typeveil-table-dim-badge';
     this.dimBadge.setAttribute('data-testid', 'table-dim-badge');
     this.dimBadge.title = '当前表格行列数（列 × 行）';
     this.dimBadge.textContent = '3 × 3';

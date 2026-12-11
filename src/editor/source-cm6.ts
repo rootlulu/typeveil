@@ -3,7 +3,7 @@ import { markdown } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
 import { EditorState, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, drawSelection, EditorView, keymap, lineNumbers } from '@codemirror/view';
-import { COMMON_EDITOR_CONTENT_ATTRS, minimalCmBaseTheme, typoraSyntaxHighlight } from './cm6-theme';
+import { COMMON_EDITOR_CONTENT_ATTRS, minimalCmBaseTheme, typeveilSyntaxHighlight } from './cm6-theme';
 import type { ImeAndInputGuard } from './ime-guard';
 import type { RichOrSourceCommand } from './milkdown-headless';
 import {
@@ -61,7 +61,7 @@ export class SourceCm6Controller {
     this.mountEl = mountEl;
     this.callbacks = callbacks;
     const wrapper = document.createElement('div');
-    wrapper.className = 'typora-source-host';
+    wrapper.className = 'typeveil-source-host';
     this.wrapper = wrapper;
     mountEl.appendChild(wrapper);
 
@@ -75,7 +75,7 @@ export class SourceCm6Controller {
         EditorView.contentAttributes.of(COMMON_EDITOR_CONTENT_ATTRS),
         markdown({ codeLanguages: languages }),
         minimalCmBaseTheme,
-        typoraSyntaxHighlight,
+        typeveilSyntaxHighlight,
         cmFocusActiveLineField,
         cmSearchField,
         keymap.of([

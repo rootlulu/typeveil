@@ -38,13 +38,13 @@ html[data-theme='lapis'] {
   --code-token-comment: #768496;
 }
 
-/* Signature Typora Lapis academic/editorial heading & quote polish */
-html[data-theme='lapis'] .typora-prosemirror h1 {
+/* Signature Typeveil Lapis academic/editorial heading & quote polish */
+html[data-theme='lapis'] .typeveil-prosemirror h1 {
   color: #315386;
   border-bottom-color: rgba(72, 112, 172, 0.28);
 }
 
-html[data-theme='lapis'] .typora-prosemirror h2 {
+html[data-theme='lapis'] .typeveil-prosemirror h2 {
   color: #3b6096;
   border-bottom: none;
   border-left: 4px solid #4870ac;
@@ -52,19 +52,19 @@ html[data-theme='lapis'] .typora-prosemirror h2 {
   padding-bottom: 0;
 }
 
-html[data-theme='lapis'] .typora-prosemirror h3 {
+html[data-theme='lapis'] .typeveil-prosemirror h3 {
   color: #3f5d87;
 }
 
-html[data-theme='lapis'] .typora-prosemirror code {
+html[data-theme='lapis'] .typeveil-prosemirror code {
   color: #35588c;
 }
 
-html[data-theme='lapis'] .typora-prosemirror pre code {
+html[data-theme='lapis'] .typeveil-prosemirror pre code {
   color: inherit;
 }
 
-html[data-theme='lapis'] .typora-prosemirror blockquote:not(.typora-callout) {
+html[data-theme='lapis'] .typeveil-prosemirror blockquote:not(.typeveil-callout) {
   background-color: #f5f8fc;
   padding: 0.55em 1em;
   border-radius: 0 6px 6px 0;

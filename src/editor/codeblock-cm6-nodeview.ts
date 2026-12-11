@@ -5,7 +5,7 @@ import { EditorView, keymap } from '@codemirror/view';
 import type { Node as ProseNode } from '@milkdown/kit/prose/model';
 import { Selection, TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
-import { COMMON_EDITOR_CONTENT_ATTRS, minimalCmBaseTheme, typoraSyntaxHighlight } from './cm6-theme';
+import { COMMON_EDITOR_CONTENT_ATTRS, minimalCmBaseTheme, typeveilSyntaxHighlight } from './cm6-theme';
 import { renderMermaidDiagram } from './mermaid-renderer';
 
 // Exclude Mod-/ from CodeMirror's defaultKeymap so Cmd/Ctrl+/ exclusively triggers Mode Toggle.
@@ -62,19 +62,19 @@ export class CodeBlockCm6NodeView implements NodeView {
     this.currentLang = String(node.attrs.language || '');
 
     this.dom = document.createElement('div');
-    this.dom.className = 'typora-codeblock';
+    this.dom.className = 'typeveil-codeblock';
     this.dom.setAttribute('data-code-block', 'true');
     this.dom.setAttribute('data-code-lang', this.currentLang.toLowerCase());
 
     this.editorMount = document.createElement('div');
-    this.editorMount.className = 'typora-codeblock-cm';
+    this.editorMount.className = 'typeveil-codeblock-cm';
 
     this.printPre = document.createElement('pre');
-    this.printPre.className = 'typora-codeblock-print-only';
+    this.printPre.className = 'typeveil-codeblock-print-only';
     this.printPre.textContent = node.textContent;
 
     this.mermaidPreview = document.createElement('div');
-    this.mermaidPreview.className = 'typora-mermaid-preview';
+    this.mermaidPreview.className = 'typeveil-mermaid-preview';
     this.mermaidPreview.hidden = true;
     this.mermaidPreview.addEventListener('mousedown', (e) => {
       if (!this.isMermaid()) return;
@@ -84,11 +84,11 @@ export class CodeBlockCm6NodeView implements NodeView {
     });
 
     const topToolbar = document.createElement('div');
-    topToolbar.className = 'typora-codeblock-toptools';
+    topToolbar.className = 'typeveil-codeblock-toptools';
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
-    copyBtn.className = 'typora-codeblock-copy-btn';
+    copyBtn.className = 'typeveil-codeblock-copy-btn';
     copyBtn.textContent = '复制';
     copyBtn.title = '复制代码';
     copyBtn.addEventListener('mousedown', (e) => {
@@ -111,15 +111,15 @@ export class CodeBlockCm6NodeView implements NodeView {
     topToolbar.appendChild(copyBtn);
 
     const footer = document.createElement('div');
-    footer.className = 'typora-codeblock-footer';
+    footer.className = 'typeveil-codeblock-footer';
     this.footer = footer;
 
     const langWrap = document.createElement('div');
-    langWrap.className = 'typora-codeblock-lang-wrap';
+    langWrap.className = 'typeveil-codeblock-lang-wrap';
 
     this.langInput = document.createElement('input');
     this.langInput.type = 'text';
-    this.langInput.className = 'typora-codeblock-lang';
+    this.langInput.className = 'typeveil-codeblock-lang';
     this.langInput.placeholder = '选择语言…';
     this.langInput.value = this.currentLang;
     this.langInput.setAttribute('aria-label', '代码块语言');
@@ -128,14 +128,14 @@ export class CodeBlockCm6NodeView implements NodeView {
 
     this.langClearBtn = document.createElement('button');
     this.langClearBtn.type = 'button';
-    this.langClearBtn.className = 'typora-codeblock-lang-clear';
+    this.langClearBtn.className = 'typeveil-codeblock-lang-clear';
     this.langClearBtn.title = '清除语言';
     this.langClearBtn.setAttribute('aria-label', '清除语言');
     this.langClearBtn.textContent = '×';
     this.langClearBtn.hidden = !this.currentLang;
 
     this.langMenu = document.createElement('div');
-    this.langMenu.className = 'typora-codeblock-lang-menu';
+    this.langMenu.className = 'typeveil-codeblock-lang-menu';
     this.langMenu.setAttribute('role', 'listbox');
     this.langMenu.hidden = true;
 
@@ -178,7 +178,7 @@ export class CodeBlockCm6NodeView implements NodeView {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.role = 'option';
-        btn.className = 'typora-codeblock-lang-option';
+        btn.className = 'typeveil-codeblock-lang-option';
         if (item.value === this.currentLang.toLowerCase()) {
           btn.classList.add('selected');
         }
@@ -247,7 +247,7 @@ export class CodeBlockCm6NodeView implements NodeView {
       this.commitLanguage(trimmed);
       closeLangMenu();
     });
-    this.langInput.addEventListener('typora-flush-lang', () => {
+    this.langInput.addEventListener('typeveil-flush-lang', () => {
       const trimmed = this.langInput.value.trim();
       this.commitLanguage(trimmed);
     });
@@ -312,7 +312,7 @@ export class CodeBlockCm6NodeView implements NodeView {
           EditorView.lineWrapping,
           EditorView.contentAttributes.of(COMMON_EDITOR_CONTENT_ATTRS),
           minimalCmBaseTheme,
-          typoraSyntaxHighlight,
+          typeveilSyntaxHighlight,
           this.langCompartment.of([]),
           EditorView.domEventHandlers({
             focus: () => {
@@ -427,7 +427,7 @@ export class CodeBlockCm6NodeView implements NodeView {
   private syncMermaidState(immediate: boolean): void {
     const mmd = this.isMermaid();
     this.dom.setAttribute('data-code-lang', this.currentLang.trim().toLowerCase());
-    this.dom.classList.toggle('typora-codeblock-mermaid', mmd);
+    this.dom.classList.toggle('typeveil-codeblock-mermaid', mmd);
     if (!mmd) {
       this.mermaidSeq++;
       if (this.mermaidDebounce) {
@@ -470,7 +470,7 @@ export class CodeBlockCm6NodeView implements NodeView {
       this.mermaidPreview.innerHTML = '';
       this.dom.classList.remove('mermaid-has-svg');
       const hint = document.createElement('div');
-      hint.className = 'typora-mermaid-empty';
+      hint.className = 'typeveil-mermaid-empty';
       hint.textContent = '输入 Mermaid 图表源码（如 flowchart LR）';
       this.mermaidPreview.appendChild(hint);
       return;
@@ -486,7 +486,7 @@ export class CodeBlockCm6NodeView implements NodeView {
       this.dom.classList.remove('mermaid-has-svg');
       this.dom.classList.add('mermaid-editing');
       const errBox = document.createElement('div');
-      errBox.className = 'typora-mermaid-error';
+      errBox.className = 'typeveil-mermaid-error';
       errBox.textContent = `Mermaid 语法待修正：${res.error || '解析失败'}`;
       this.mermaidPreview.appendChild(errBox);
     }

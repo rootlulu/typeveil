@@ -12,10 +12,11 @@ pub mod window_setup;
 use commands::fs_atomic::{
     activate_open_tab, check_external_change, copy_dropped_image, create_document_in_workspace,
     create_folder_in_workspace, delete_workspace_entry, export_standalone_html, list_workspace_dir,
-    open_dropped_document, open_dropped_folder, peek_current_document,
+    open_dropped_document, open_dropped_folder, peek_current_document, persist_open_session,
     pick_and_copy_local_image, pick_and_open_folder, pick_and_read_document, read_document_by_path,
     release_closed_tab, release_dropped_batch, rename_workspace_entry, reset_document_scope,
-    resolve_export_images_base64, restore_last_workspace_folder, reveal_in_file_manager,
+    resolve_export_images_base64, restore_last_open_documents, restore_last_workspace_folder,
+    reveal_in_file_manager,
     open_external_url, save_document_atomic, save_pasted_image, take_pending_opened_document,
     DroppedPathAllowlist, PendingOpenedFiles, SingleWindowSaveLock,
 };
@@ -82,6 +83,8 @@ pub fn run() {
             pick_and_copy_local_image,
             pick_and_open_folder,
             restore_last_workspace_folder,
+            persist_open_session,
+            restore_last_open_documents,
             pick_and_read_document,
             read_document_by_path,
             open_recent_document,
@@ -108,7 +111,7 @@ pub fn run() {
             activate_license,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Typora Lite");
+        .expect("error while building Typeveil");
 
     app.run(|app_handle, event| {
         #[cfg(any(target_os = "macos", target_os = "ios"))]

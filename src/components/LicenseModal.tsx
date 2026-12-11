@@ -74,7 +74,7 @@ export function LicenseModal({
     >
       <div className="license-header">
         <div className="license-title-row">
-          <strong>Typora Lite 授权激活</strong>
+          <strong>Typeveil 授权激活</strong>
           {isActivated ? (
             <span className="license-pill activated" data-testid="license-state-pill">
               已激活
@@ -161,7 +161,7 @@ export function LicenseModal({
               data-testid="license-code-input"
               rows={3}
               spellCheck={false}
-              placeholder="粘贴以 TL1- 开头的激活码…"
+              placeholder="粘贴以 TV1- 开头的激活码…"
               value={codeInput}
               onChange={(e) => {
                 setCodeInput(e.target.value);

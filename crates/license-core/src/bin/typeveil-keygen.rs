@@ -3,7 +3,7 @@ use ed25519_dalek::SigningKey;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use typora_license_core::{
+use typeveil_license_core::{
     current_unix_secs, format_epoch_day, normalize_machine_code, sign_activation_code,
     unix_to_epoch_day, verify_activation_code_with_key,
 };
@@ -146,7 +146,7 @@ fn resolve_default_key_path() -> PathBuf {
 
 fn run_interactive(key_path: &Path) {
     println!("================================================");
-    println!("       Typora Lite 离线激活码生成器 (卖家专用)       ");
+    println!("       Typeveil 离线激活码生成器 (卖家专用)       ");
     println!("================================================");
     println!("私钥路径：{}\n", key_path.display());
 
@@ -221,12 +221,12 @@ fn run_interactive(key_path: &Path) {
 }
 
 fn print_usage() {
-    println!("Typora Lite 离线激活码生成器");
+    println!("Typeveil 离线激活码生成器");
     println!("用法：");
-    println!("  typora-keygen                                         进入交互式发码模式（双击可用）");
-    println!("  typora-keygen init --out <private.key>                生成新的 Ed25519 密钥对");
-    println!("  typora-keygen generate --machine <CODE> [--key <file>] [--days <N>] [--note <text>]");
-    println!("  typora-keygen verify --machine <CODE> --code <TL1-...> [--key <file>]");
+    println!("  typeveil-keygen                                         进入交互式发码模式（双击可用）");
+    println!("  typeveil-keygen init --out <private.key>                生成新的 Ed25519 密钥对");
+    println!("  typeveil-keygen generate --machine <CODE> [--key <file>] [--days <N>] [--note <text>]");
+    println!("  typeveil-keygen verify --machine <CODE> --code <TV1-...> [--key <file>]");
 }
 
 fn main() {

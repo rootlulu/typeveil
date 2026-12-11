@@ -40,13 +40,13 @@ html[data-theme='nord'] {
 
 /* Signature Nord Frost heading tint (screen only so @media print uses dark ink) */
 @media screen {
-  html[data-theme='nord'] .typora-prosemirror h1,
-  html[data-theme='nord'] .typora-prosemirror h2 {
+  html[data-theme='nord'] .typeveil-prosemirror h1,
+  html[data-theme='nord'] .typeveil-prosemirror h2 {
     color: #e5e9f0;
     border-bottom-color: #434c5e;
   }
 
-  html[data-theme='nord'] .typora-prosemirror blockquote.typora-callout-tip {
+  html[data-theme='nord'] .typeveil-prosemirror blockquote.typeveil-callout-tip {
     border-left-color: #a3be8c;
     background-color: rgba(163, 190, 140, 0.1);
   }
@@ -54,7 +54,7 @@ html[data-theme='nord'] {
 
 html[data-theme='nord'] .theme-pill.active,
 html[data-theme='nord'] .license-primary-btn,
-html[data-theme='nord'] .typora-link-popover-btn {
+html[data-theme='nord'] .typeveil-link-popover-btn {
   color: #1f242e;
   font-weight: 600;
 }

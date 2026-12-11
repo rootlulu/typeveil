@@ -118,7 +118,7 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         .item(&para_hr)
         .build()?;
 
-    // 4. 格式 (Format — everyday inline formatting just like Typora)
+    // 4. 格式 (Format — everyday inline formatting)
     let fmt_bold = MenuItem::with_id(app, "fmt.bold", "加粗", true, Some("CmdOrCtrl+B"))?;
     let fmt_italic = MenuItem::with_id(app, "fmt.italic", "斜体", true, Some("CmdOrCtrl+I"))?;
     let fmt_strike =
@@ -223,13 +223,13 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
             None::<&str>,
         )?;
         let app_menu_quit =
-            MenuItem::with_id(app, "app.quit", "退出 Typora Lite", true, Some("CmdOrCtrl+Q"))?;
-        let app_menu = SubmenuBuilder::new(app, "Typora Lite")
-            .item(&PredefinedMenuItem::about(app, Some("关于 Typora Lite"), None)?)
+            MenuItem::with_id(app, "app.quit", "退出 Typeveil", true, Some("CmdOrCtrl+Q"))?;
+        let app_menu = SubmenuBuilder::new(app, "Typeveil")
+            .item(&PredefinedMenuItem::about(app, Some("关于 Typeveil"), None)?)
             .separator()
             .item(&app_license)
             .separator()
-            .item(&PredefinedMenuItem::hide(app, Some("隐藏 Typora Lite"))?)
+            .item(&PredefinedMenuItem::hide(app, Some("隐藏 Typeveil"))?)
             .item(&PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?)
             .item(&PredefinedMenuItem::show_all(app, Some("全部显示"))?)
             .separator()

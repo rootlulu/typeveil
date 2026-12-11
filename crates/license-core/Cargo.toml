@@ -1,15 +1,15 @@
 [package]
-name = "typora-license-core"
+name = "typeveil-license-core"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "typora_license_core"
+name = "typeveil_license_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "typora-keygen"
-path = "src/bin/typora-keygen.rs"
+name = "typeveil-keygen"
+path = "src/bin/typeveil-keygen.rs"
 
 [dependencies]
 base64 = "0.22"

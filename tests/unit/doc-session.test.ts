@@ -14,7 +14,7 @@ describe('DocSessionStore & Markdown utilities', () => {
     const md = [
       '# 第一章 架构概览',
       '',
-      '这是 Typora Lite 的 core engine 测试。',
+      '这是 Typeveil 的 core engine 测试。',
       '',
       '```bash',
       '# comment inside code block must not appear in TOC',
@@ -101,6 +101,81 @@ describe('DocSessionStore & Markdown utilities', () => {
     store.restoreWorkspaceFolder('/projects/other', true);
     expect(store.getState().workspaceDir).toBe('/projects/docs');
     expect(store.getState().folderPanelOpen).toBe(false);
+  });
+
+  it('restores last open documents in order, activates target tab, and preserves workspaceDir & recentFiles', () => {
+    const store = new DocSessionStore('');
+    store.setRecentFiles(['/projects/docs/recent.md']);
+    store.restoreWorkspaceFolder('/projects/docs', true);
+
+    const applied = store.restoreOpenDocuments(
+      [
+        {
+          path: '/projects/docs/a.md',
+          dirPath: '/projects/docs',
+          workspaceRoot: '/projects/docs',
+          docToken: 'tok-a',
+          content: '# Doc A\n',
+          eol: 'LF',
+          hasBom: false,
+          mtimeMs: 100,
+          byteLen: 8,
+          lineCount: 2,
+        },
+        {
+          path: '/outside/b.md',
+          dirPath: '/outside',
+          workspaceRoot: '/projects/docs',
+          docToken: 'tok-b',
+          content: '# Doc B\n',
+          eol: 'CRLF',
+          hasBom: true,
+          mtimeMs: 200,
+          byteLen: 8,
+          lineCount: 2,
+        },
+      ],
+      'tok-a',
+      2,
+    );
+
+    expect(applied).toBe(true);
+    expect(store.getState().sessionId).toBe(2);
+    expect(store.getState().tabs.map((t) => t.path)).toEqual([
+      '/projects/docs/a.md',
+      '/outside/b.md',
+    ]);
+    expect(store.getState().path).toBe('/projects/docs/a.md');
+    expect(store.getState().docToken).toBe('tok-a');
+    expect(store.getState().workspaceDir).toBe('/projects/docs');
+    expect(store.getState().recentFiles).toEqual(['/projects/docs/recent.md']);
+    expect(store.getState().isDirty).toBe(false);
+
+    // If user already edited the initial Untitled tab, restore keeps it and appends restored tabs.
+    const dirtyStore = new DocSessionStore('');
+    dirtyStore.applyUserEdit('draft text', 'source');
+    dirtyStore.restoreOpenDocuments(
+      [
+        {
+          path: '/projects/docs/c.md',
+          dirPath: '/projects/docs',
+          docToken: 'tok-c',
+          content: '# Doc C\n',
+          eol: 'LF',
+          hasBom: false,
+          mtimeMs: 300,
+          byteLen: 8,
+          lineCount: 2,
+        },
+      ],
+      'tok-c',
+      2,
+    );
+    expect(dirtyStore.getState().tabs).toHaveLength(2);
+    expect(dirtyStore.getState().tabs[0].path).toBeNull();
+    expect(dirtyStore.getState().tabs[0].currentMarkdown).toBe('draft text');
+    expect(dirtyStore.getState().tabs[1].path).toBe('/projects/docs/c.md');
+    expect(dirtyStore.getState().path).toBe('/projects/docs/c.md');
   });
 
   it('tracks uncommitted HTML drafts per tab idempotently and keeps isDirty until cleared', () => {

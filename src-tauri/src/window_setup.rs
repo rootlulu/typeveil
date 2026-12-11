@@ -259,7 +259,7 @@ fn trigger_native_timeout_confirm<R: Runtime>(
     let lifecycle_for_main = lifecycle.clone();
     let dispatch_res = app.run_on_main_thread(move || {
         let mut dialog = rfd::AsyncMessageDialog::new()
-            .set_title("关闭 Typora Lite")
+            .set_title("关闭 Typeveil")
             .set_description("编辑器响应超时，可能存在未保存的修改。是否放弃未保存更改并强制关闭？")
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::OkCancelCustom(
@@ -353,7 +353,7 @@ pub fn create_main_window<R: Runtime>(
     dropped_allowlist: DroppedPathAllowlist,
 ) -> tauri::Result<()> {
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
-        .title("Untitled — Typora Lite")
+        .title("Untitled — Typeveil")
         .inner_size(1240.0, 820.0)
         .min_inner_size(640.0, 440.0);
 

@@ -631,7 +631,7 @@ export function FolderDrawer({
       {treeMenu?.open && (
         <div
           ref={treeMenuRef}
-          className="typora-context-menu"
+          className="typeveil-context-menu"
           style={{ left: `${treeMenu.x}px`, top: `${treeMenu.y}px` }}
           role="menu"
           data-testid="folder-context-menu"

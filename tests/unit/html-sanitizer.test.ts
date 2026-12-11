@@ -61,7 +61,7 @@ describe('sanitizeRawHtml & URL allowlists', () => {
 
   it('strips scripts, styles, event handlers, spoofed app classes/data-*, and unsafe URLs', () => {
     const malicious = [
-      '<div class="typora-codeblock" id="hijack" data-math-inline="true" style="position:fixed;inset:0" onclick="alert(1)">',
+      '<div class="typeveil-codeblock" id="hijack" data-math-inline="true" style="position:fixed;inset:0" onclick="alert(1)">',
       '  <script>window.__xss = true;</script>',
       '  <style>body{display:none}</style>',
       '  <iframe src="https://evil.example"></iframe>',
@@ -161,14 +161,14 @@ describe('sanitizeRawHtml & URL allowlists', () => {
   it('unwraps block HTML across headings, inline marks, and multi-block paragraphs without escaping flow containers', () => {
     const mkBlockHtml = (tag: 'table' | 'details', text: string) => {
       const wrap = document.createElement('span');
-      wrap.setAttribute('data-typora-html-node', 'true');
+      wrap.setAttribute('data-typeveil-html-node', 'true');
       wrap.setAttribute('data-html-kind', 'render');
       wrap.setAttribute('data-html-display', 'block');
       const tb = document.createElement('span');
-      tb.className = 'typora-html-toolbar';
+      tb.className = 'typeveil-html-toolbar';
       tb.textContent = 'HTML';
       const preview = document.createElement('span');
-      preview.setAttribute('data-typora-html-preview', 'true');
+      preview.setAttribute('data-typeveil-html-preview', 'true');
       const block = document.createElement(tag);
       block.textContent = text;
       preview.appendChild(block);
@@ -178,7 +178,7 @@ describe('sanitizeRawHtml & URL allowlists', () => {
 
     const mkFragment = (label: string) => {
       const wrap = document.createElement('span');
-      wrap.setAttribute('data-typora-html-node', 'true');
+      wrap.setAttribute('data-typeveil-html-node', 'true');
       wrap.setAttribute('data-html-kind', 'fragment');
       wrap.setAttribute('data-html-display', 'inline');
       wrap.textContent = label;
@@ -221,7 +221,7 @@ describe('sanitizeRawHtml & URL allowlists', () => {
     unwrapHtmlNodesForExport(root);
 
     // Verify live DOM structure BEFORE any HTML5 re-parse
-    expect(root.querySelectorAll('[data-typora-html-node], .typora-html-toolbar').length).toBe(0);
+    expect(root.querySelectorAll('[data-typeveil-html-node], .typeveil-html-toolbar').length).toBe(0);
     expect(root.querySelectorAll('p table, p details, h1 table, strong details, strong table').length).toBe(0);
 
     const h1s = root.querySelectorAll('h1');

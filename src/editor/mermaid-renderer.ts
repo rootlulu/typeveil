@@ -35,7 +35,7 @@ export function renderMermaidDiagram(
     : trimmed;
 
   const task = renderQueue.then(async (): Promise<MermaidRenderResult> => {
-    const id = `typora-mmd-${svgIdSeq++}`;
+    const id = `typeveil-mmd-${svgIdSeq++}`;
     try {
       const mod = await loadMermaid();
       const mermaid = mod.default ?? mod;

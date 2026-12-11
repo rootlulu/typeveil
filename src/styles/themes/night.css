@@ -40,7 +40,7 @@ html[data-theme='night'] {
 
 html[data-theme='night'] .theme-pill.active,
 html[data-theme='night'] .license-primary-btn,
-html[data-theme='night'] .typora-link-popover-btn {
+html[data-theme='night'] .typeveil-link-popover-btn {
   color: #141619;
   font-weight: 600;
 }

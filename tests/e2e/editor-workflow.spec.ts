@@ -1,28 +1,28 @@
 import { expect, test } from '@playwright/test';
 
-test.describe('Typora Lite core desktop workflow', () => {
+test.describe('Typeveil core desktop workflow', () => {
   test('renders clean paper typography, enforces single editor instance, and toggles Ctrl+/ with zero false-dirty', async ({
     page,
   }) => {
     await page.goto('/');
 
-    await expect(page.locator('.typora-prosemirror h1')).toHaveText('Typora Lite');
-    await expect(page.locator('.typora-prosemirror table')).toBeVisible();
-    await expect(page.locator('.typora-codeblock')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toHaveText('Typeveil');
+    await expect(page.locator('.typeveil-prosemirror table')).toBeVisible();
+    await expect(page.locator('.typeveil-codeblock')).toBeVisible();
     // Must start completely clean (no dirty dot)
     await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
 
     // Press Ctrl+/ to switch to CodeMirror 6 Source Mode
     await page.keyboard.press('Control+/');
-    await expect(page.locator('.typora-prosemirror')).toHaveCount(0);
-    await expect(page.locator('.typora-source-host .cm-editor')).toHaveCount(1);
+    await expect(page.locator('.typeveil-prosemirror')).toHaveCount(0);
+    await expect(page.locator('.typeveil-source-host .cm-editor')).toHaveCount(1);
     // Zero false-dirty check: merely toggling source mode must NOT mark document dirty
     await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
 
     // Toggle back to Rich Mode -> Source CM6 destroyed, Milkdown restored
     await page.keyboard.press('Control+/');
-    await expect(page.locator('.typora-source-host')).toHaveCount(0);
-    await expect(page.locator('.typora-prosemirror h1')).toHaveText('Typora Lite');
+    await expect(page.locator('.typeveil-source-host')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror h1')).toHaveText('Typeveil');
     await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
   });
 
@@ -33,7 +33,7 @@ test.describe('Typora Lite core desktop workflow', () => {
 
     // Open Folder via Ctrl+Shift+O -> Right FolderDrawer opens with multi-level expandable tree while Left Outline stays intact!
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile('/workspace/sub/SubNote.md', '# 子目录笔记\n');
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile('/workspace/sub/SubNote.md', '# 子目录笔记\n');
     });
     await page.keyboard.press('Control+Shift+O');
     await expect(page.getByTestId('file-tree')).toBeVisible();
@@ -47,34 +47,34 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.getByTestId('file-tree').getByRole('button', { name: /Notes\.md/ }).click();
 
     await expect(page.getByTestId('titlebar-filename')).toHaveText('Notes.md');
-    await expect(page.locator('.typora-prosemirror h1')).toHaveText('读书笔记');
+    await expect(page.locator('.typeveil-prosemirror h1')).toHaveText('读书笔记');
 
     // Type inside Rich Mode and IMMEDIATELY hit Ctrl+S with zero wait (verifies 0ms synchronous flush without debounce loss)
-    const paragraph = page.locator('.typora-prosemirror blockquote p');
+    const paragraph = page.locator('.typeveil-prosemirror blockquote p');
     await paragraph.click();
     await page.keyboard.type(' 极速保存');
     await page.keyboard.press('Control+s');
     await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
 
     const immediateSaved = await page.evaluate(() => {
-      return window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/Notes.md')?.content ?? '';
+      return window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/Notes.md')?.content ?? '';
     });
     expect(immediateSaved).toContain('极速保存');
 
     // Insert a 3x3 GFM table via Ctrl+T and save again
     await page.keyboard.press('Control+t');
-    await expect(page.locator('.typora-prosemirror table')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror table')).toBeVisible();
     await page.keyboard.press('Control+s');
     await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
 
     const savedContent = await page.evaluate(() => {
-      return window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/Notes.md')?.content ?? '';
+      return window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/Notes.md')?.content ?? '';
     });
     expect(savedContent).toContain('|');
 
     // Paste a synthetic PNG image into the editor and verify AST stores clean ./assets/... relative path
     await page.evaluate(() => {
-      const pm = document.querySelector('.typora-prosemirror');
+      const pm = document.querySelector('.typeveil-prosemirror');
       if (!pm) throw new Error('missing prosemirror');
       const pngBytes = Uint8Array.from(
         atob(
@@ -93,14 +93,14 @@ test.describe('Typora Lite core desktop workflow', () => {
       pm.dispatchEvent(pasteEvent);
     });
 
-    const pastedImg = page.locator('img.typora-image');
+    const pastedImg = page.locator('img.typeveil-image');
     await expect(pastedImg).toBeVisible();
     const rawSrc = await pastedImg.getAttribute('data-raw-src');
     expect(rawSrc).toMatch(/^\.\/assets\/img-mock-\d+\.png$/);
 
     // Switch to Source Mode and verify raw Markdown is never polluted with data: or mdasset://
     await page.keyboard.press('Control+/');
-    const sourceText = await page.locator('.typora-source-host .cm-content').innerText();
+    const sourceText = await page.locator('.typeveil-source-host .cm-content').innerText();
     expect(sourceText).toContain('./assets/img-mock-');
     expect(sourceText).not.toContain('data:image/');
   });
@@ -151,8 +151,8 @@ test.describe('Typora Lite core desktop workflow', () => {
     const printStyles = await page.evaluate(() => {
       const viewport = document.querySelector('.editor-scroll-viewport')!;
       const titlebar = document.querySelector('.titlebar')!;
-      const staticCode = document.querySelector('.typora-codeblock-print-only')!;
-      const h1 = document.querySelector('.typora-prosemirror h1')!;
+      const staticCode = document.querySelector('.typeveil-codeblock-print-only')!;
+      const h1 = document.querySelector('.typeveil-prosemirror h1')!;
       return {
         bg: getComputedStyle(viewport).backgroundColor,
         h1Color: getComputedStyle(h1).color,
@@ -174,24 +174,24 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.goto('/');
 
     // Click header cell (row 0): toolbar appears, delete-row button must be disabled
-    await page.locator('.typora-prosemirror table th').first().click();
+    await page.locator('.typeveil-prosemirror table th').first().click();
     const toolbar = page.getByTestId('table-toolbar');
     await expect(toolbar).toBeVisible();
     await expect(page.getByTestId('table-del-row')).toBeDisabled();
 
     // Click body cell (first row containing <td>, col 1): delete-row enabled; apply center alignment & add row
-    const bodyCell = page.locator('.typora-prosemirror table td').nth(1);
+    const bodyCell = page.locator('.typeveil-prosemirror table td').nth(1);
     await bodyCell.click();
     await expect(page.getByTestId('table-del-row')).toBeEnabled();
     await page.getByTestId('table-align-center').dispatchEvent('mousedown');
     await page.getByTestId('table-add-row').dispatchEvent('mousedown');
 
     // Original 2 body rows + 1 inserted row = 3 body rows × 3 columns = 9 <td> cells
-    await expect(page.locator('.typora-prosemirror table td')).toHaveCount(9);
+    await expect(page.locator('.typeveil-prosemirror table td')).toHaveCount(9);
 
     // Switch to Source Mode and verify `:---:` persisted onto the GFM separator row!
     await page.keyboard.press('Control+/');
-    const srcText = await page.locator('.typora-source-host .cm-content').innerText();
+    const srcText = await page.locator('.typeveil-source-host .cm-content').innerText();
     expect(srcText).toMatch(/:\s*-+\s*:/);
   });
 
@@ -201,11 +201,11 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.goto('/');
 
     // Initial welcome note contains inline $E = mc^2$
-    await expect(page.locator('.typora-math-inline .katex')).toBeVisible();
+    await expect(page.locator('.typeveil-math-inline .katex')).toBeVisible();
 
     // Seed Notes.md with an existing clean math block so editing ONLY inside the formula proves dirty handshake!
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile(
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile(
         '/workspace/Notes.md',
         '# 读书笔记\n\n$$\nx^2\n$$\n',
       );
@@ -215,14 +215,14 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
 
     // Click existing math block preview to enter edit mode, modify formula WITHOUT blurring
-    await page.locator('.typora-math-block-preview').click();
-    const mathTextarea = page.locator('.typora-math-block-textarea');
+    await page.locator('.typeveil-math-block-preview').click();
+    const mathTextarea = page.locator('.typeveil-math-block-textarea');
     await expect(mathTextarea).toBeVisible();
     await mathTextarea.fill('\\sum_{i=1}^{n} i^2');
 
     // Verify native close handshake detects formula-only edit as dirty = true while textarea still has focus!
     const closePrecheck = await page.evaluate(() => {
-      return window.__TYPORA_LITE_TEST_HOOKS__?.simulateNativeCloseRequest(false) ?? null;
+      return window.__TYPEVEIL_TEST_HOOKS__?.simulateNativeCloseRequest(false) ?? null;
     });
     expect(closePrecheck?.isDirty).toBe(true);
 
@@ -230,26 +230,26 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
 
     const savedMd = await page.evaluate(() => {
-      return window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/Notes.md')?.content ?? '';
+      return window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/Notes.md')?.content ?? '';
     });
     expect(savedMd).toContain('\\sum_{i=1}^{n} i^2');
 
     // Simulate external disk update -> focus auto-reload -> edit & save again (verifies reload session alignment!)
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile(
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile(
         '/workspace/Notes.md',
         '# 外部更新后的笔记\n\n外部段落。\n',
       );
       window.dispatchEvent(new Event('focus'));
     });
-    await expect(page.locator('.typora-prosemirror h1')).toHaveText('外部更新后的笔记');
-    await page.locator('.typora-prosemirror p').first().click();
+    await expect(page.locator('.typeveil-prosemirror h1')).toHaveText('外部更新后的笔记');
+    await page.locator('.typeveil-prosemirror p').first().click();
     await page.keyboard.press('End');
     await page.keyboard.type('继续编辑可正常保存');
     await page.keyboard.press('Control+s');
     await expect(page.getByTestId('dirty-indicator')).toHaveCount(0);
     const savedAfterReload = await page.evaluate(() => {
-      return window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/Notes.md')?.content ?? '';
+      return window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/Notes.md')?.content ?? '';
     });
     expect(savedAfterReload).toContain('继续编辑可正常保存');
   });
@@ -260,11 +260,11 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.goto('/');
 
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile(
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile(
         '/workspace/Diagram.md',
         '# 图表与公式\n\n行内公式 $a^2 + b^2 = c^2$。\n\n```mermaid\n%%{init: {"theme": "dark"}}%%\nflowchart LR\n  A["Start"] --> B["Finish"]\n```\n',
       );
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockCustomTheme(
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockCustomTheme(
         'paper-sepia.css',
         ':root { --paper-bg: #fbf9f4; }\n</style><script>window.__XSS = true;</script>',
       );
@@ -277,7 +277,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.getByTestId('file-tree').getByRole('button', { name: /Diagram\.md/ }).click();
 
     await expect(page.getByTestId('titlebar-filename')).toHaveText('Diagram.md');
-    await expect(page.locator('.typora-mermaid-preview svg')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.typeveil-mermaid-preview svg')).toBeVisible({ timeout: 10000 });
 
     // 1. Activate Night dark mode and export WHILE Night is still the active theme!
     await page.getByTestId('wordcount-btn').click();
@@ -285,29 +285,29 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'night');
 
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.emitMenuAction('file.export_html');
+      window.__TYPEVEIL_TEST_HOOKS__?.emitMenuAction('file.export_html');
     });
 
     await expect
       .poll(
         async () =>
           page.evaluate(
-            () => window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/Diagram.html')?.content ?? '',
+            () => window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/Diagram.html')?.content ?? '',
           ),
         { timeout: 8000 },
       )
       .toContain('<svg');
 
-    // Parse exported HTML and inspect ONLY `.typora-mermaid-export svg` (not outer page CSS!)
+    // Parse exported HTML and inspect ONLY `.typeveil-mermaid-export svg` (not outer page CSS!)
     const nightExportInfo = await page.evaluate(() => {
       const raw =
-        window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/Diagram.html')?.content ?? '';
+        window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/Diagram.html')?.content ?? '';
       const doc = new DOMParser().parseFromString(raw, 'text/html');
-      const svg = doc.querySelector('.typora-mermaid-export svg');
+      const svg = doc.querySelector('.typeveil-mermaid-export svg');
       return {
         rootHasExportedDoc: doc.documentElement.classList.contains('exported-doc'),
         dataTheme: doc.documentElement.getAttribute('data-theme'),
-        hasProseRoot: Boolean(doc.querySelector('.typora-prosemirror')),
+        hasProseRoot: Boolean(doc.querySelector('.typeveil-prosemirror')),
         hasMathMl: Boolean(doc.querySelector('math')),
         svgHtml: svg ? svg.outerHTML.toLowerCase() : '',
       };
@@ -324,20 +324,20 @@ test.describe('Typora Lite core desktop workflow', () => {
     // 2. Also verify custom theme with malicious `</style><script>` is screen-isolated and sanitized on export
     await page.getByTestId('theme-pill-custom:paper-sepia.css').click();
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile('/workspace/Diagram.html', '');
-      window.__TYPORA_LITE_TEST_HOOKS__?.emitMenuAction('file.export_html');
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile('/workspace/Diagram.html', '');
+      window.__TYPEVEIL_TEST_HOOKS__?.emitMenuAction('file.export_html');
     });
     await expect
       .poll(
         async () =>
           page.evaluate(
-            () => window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/Diagram.html')?.content ?? '',
+            () => window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/Diagram.html')?.content ?? '',
           ),
         { timeout: 8000 },
       )
       .toContain('@media screen');
     const customExportHtml = await page.evaluate(
-      () => window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/Diagram.html')?.content ?? '',
+      () => window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/Diagram.html')?.content ?? '',
     );
     expect(customExportHtml.toLowerCase()).not.toContain('</style><script>');
   });
@@ -346,7 +346,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     // Open Notes.md first, then create a New Tab (Ctrl+N) -> both Notes.md and Untitled.md appear in the Top Tab Bar!
     await page.keyboard.press('Control+o');
@@ -360,7 +360,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.getByTestId('titlebar-filename')).toHaveText('Notes.md');
 
     // Type before Replace All -> Replace All -> Type after Replace All -> verify 3 isolated Undo steps!
-    const quoteP = page.locator('.typora-prosemirror blockquote p');
+    const quoteP = page.locator('.typeveil-prosemirror blockquote p');
     await quoteP.click();
     await page.keyboard.press('End');
     await page.keyboard.type('前缀');
@@ -374,19 +374,19 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.getByTestId('replace-one-btn').click();
     await page.getByTestId('find-close-btn').click();
 
-    await expect(page.locator('.typora-prosemirror')).toContainText('终审');
+    await expect(page.locator('.typeveil-prosemirror')).toContainText('终审');
     // Type directly at the post-replacement cursor position (adjacent to replaced word!)
     await page.keyboard.type('紧邻输入');
-    await expect(page.locator('.typora-prosemirror')).toContainText('终审紧邻输入');
+    await expect(page.locator('.typeveil-prosemirror')).toContainText('终审紧邻输入');
 
     // Step 1 Undo: removes ONLY '紧邻输入', keeping '终审' intact!
     await page.keyboard.press('Control+z');
-    await expect(page.locator('.typora-prosemirror')).not.toContainText('紧邻输入');
-    await expect(page.locator('.typora-prosemirror')).toContainText('终审');
+    await expect(page.locator('.typeveil-prosemirror')).not.toContainText('紧邻输入');
+    await expect(page.locator('.typeveil-prosemirror')).toContainText('终审');
 
     // Step 2 Undo: restores '会审', keeping '前缀' intact!
     await page.keyboard.press('Control+z');
-    await expect(page.locator('.typora-prosemirror')).toContainText('会审');
+    await expect(page.locator('.typeveil-prosemirror')).toContainText('会审');
     await expect(quoteP).toContainText('前缀');
 
     // Toggle Focus Mode (F8) & Typewriter Mode (F9)
@@ -401,7 +401,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     // Print media must never leave inactive paragraphs dimmed at 0.28 opacity
     await page.emulateMedia({ media: 'print' });
     const h1Opacity = await page
-      .locator('.typora-prosemirror h1')
+      .locator('.typeveil-prosemirror h1')
       .evaluate((el) => getComputedStyle(el).opacity);
     expect(h1Opacity).toBe('1');
   });
@@ -423,7 +423,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.getByTestId('toc-list').locator('li')).toHaveCount(2);
 
     // 2. GitHub Callout `[!TIP]` decoration is rendered on blockquote
-    await expect(page.locator('blockquote.typora-callout-tip')).toBeVisible();
+    await expect(page.locator('blockquote.typeveil-callout-tip')).toBeVisible();
 
     // 3. Right-click on task checkbox gutter must NOT toggle checked state, while left-click DOES toggle it!
     const secondTask = page.locator('li[data-item-type="task"]').nth(1);
@@ -438,7 +438,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(secondTask).toHaveAttribute('data-checked', 'true');
 
     // 4. Right-click inside editor opens custom paper ContextMenu
-    await page.locator('.typora-prosemirror p').first().click({ button: 'right' });
+    await page.locator('.typeveil-prosemirror p').first().click({ button: 'right' });
     await expect(page.getByTestId('editor-context-menu')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('editor-context-menu')).toHaveCount(0);
@@ -448,19 +448,19 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.getByTestId('zoom-badge')).toHaveText('110%');
     await page.keyboard.press('Control+/');
     const zoomedSourceFontPx = await page
-      .locator('.typora-source-host .cm-editor')
+      .locator('.typeveil-source-host .cm-editor')
       .evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
     await page.getByTestId('zoom-badge').click();
     await expect(page.getByTestId('zoom-badge')).toHaveCount(0);
     const baseSourceFontPx = await page
-      .locator('.typora-source-host .cm-editor')
+      .locator('.typeveil-source-host .cm-editor')
       .evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
     expect(zoomedSourceFontPx).toBeGreaterThan(baseSourceFontPx);
-    // Place cursor on line 1 (`# Typora Lite`) in Source Mode and press Ctrl+4 -> transforms prefix to `#### Typora Lite` without deleting text!
-    await page.locator('.typora-source-host .cm-line').first().click();
+    // Place cursor on line 1 (`# Typeveil`) in Source Mode and press Ctrl+4 -> transforms prefix to `#### Typeveil` without deleting text!
+    await page.locator('.typeveil-source-host .cm-line').first().click();
     await page.keyboard.press('Control+4');
-    const updatedSrc = await page.locator('.typora-source-host .cm-content').innerText();
-    expect(updatedSrc).toContain('#### Typora Lite');
+    const updatedSrc = await page.locator('.typeveil-source-host .cm-content').innerText();
+    expect(updatedSrc).toContain('#### Typeveil');
     await page.keyboard.press('Control+/');
 
     await page.keyboard.press('F1');
@@ -489,14 +489,14 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.getByTestId('sidebar-create-input').fill('DailyLog');
     await page.getByTestId('sidebar-create-input').press('Enter');
     await expect(page.getByTestId('titlebar-filename')).toHaveText('DailyLog.md');
-    await expect(page.locator('.typora-prosemirror h1')).toHaveText('DailyLog');
+    await expect(page.locator('.typeveil-prosemirror h1')).toHaveText('DailyLog');
     await expect(page.getByTestId('toc-list')).toContainText('DailyLog');
     await expect(page.getByTestId('doc-tab')).toHaveCount(2);
 
     // Drag-and-drop a local file into the window -> opens as a 3rd tab at the top and updates Left Outline!
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile('/workspace/Dropped.md', '# 拖入文档\n\n## 第二节\n');
-      window.__TYPORA_LITE_TEST_HOOKS__?.simulateNativeFileDrop({
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile('/workspace/Dropped.md', '# 拖入文档\n\n## 第二节\n');
+      window.__TYPEVEIL_TEST_HOOKS__?.simulateNativeFileDrop({
         folders: [],
         documents: ['/workspace/Dropped.md'],
         images: [],
@@ -516,7 +516,7 @@ test.describe('Typora Lite core desktop workflow', () => {
   }) => {
     // 1. Default 7-day trial mode: editor usable + trial button visible in StatusBar
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
     await expect(page.getByTestId('trial-status-btn')).toContainText('试用剩余 7 天');
     await page.getByTestId('trial-status-btn').click();
     await expect(page.getByTestId('license-dialog')).toBeVisible();
@@ -526,7 +526,7 @@ test.describe('Typora Lite core desktop workflow', () => {
 
     // 2. Expired trial mode: locks workspace behind LicenseModal gate
     await page.addInitScript(() => {
-      (window as unknown as { __TYPORA_MOCK_LICENSE__?: unknown }).__TYPORA_MOCK_LICENSE__ = {
+      (window as unknown as { __TYPEVEIL_MOCK_LICENSE__?: unknown }).__TYPEVEIL_MOCK_LICENSE__ = {
         status: 'expired',
         allowed: false,
         machineCode: 'DEMO-8A4F-2C1E-9B07',
@@ -539,20 +539,20 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.goto('/');
     await expect(page.getByTestId('license-locked-stage')).toBeVisible();
     await expect(page.getByTestId('license-lock-reason')).toContainText('7 天免费试用已结束');
-    await expect(page.locator('.typora-prosemirror')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror')).toHaveCount(0);
     await expect(page.getByTestId('flat-menubar')).toHaveCount(0);
 
     // Invalid activation code rejected with inline error
-    await page.getByTestId('license-code-input').fill('TL1-INVALID-FAKE-CODE');
+    await page.getByTestId('license-code-input').fill('TV1-INVALID-FAKE-CODE');
     await page.getByTestId('license-submit-btn').click();
     await expect(page.getByTestId('license-error')).toContainText('激活码无效');
     await expect(page.getByTestId('license-locked-stage')).toBeVisible();
 
     // Valid activation code unlocks workspace immediately and clears trial badge
-    await page.getByTestId('license-code-input').fill('  TL1-MOCK-VALID-ACTIVATE \n');
+    await page.getByTestId('license-code-input').fill('  TV1-MOCK-VALID-ACTIVATE \n');
     await page.getByTestId('license-submit-btn').click();
     await expect(page.getByTestId('license-locked-stage')).toHaveCount(0);
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
     await expect(page.getByTestId('trial-status-btn')).toHaveCount(0);
 
     // Help -> License shows activated details
@@ -566,11 +566,11 @@ test.describe('Typora Lite core desktop workflow', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     // Dirty the untitled document in Source Mode (matching user repro!)
     await page.keyboard.press('Control+/');
-    await page.locator('.typora-source-host .cm-content').click();
+    await page.locator('.typeveil-source-host .cm-content').click();
     await page.keyboard.type('sdfg');
     await expect(page.getByTestId('dirty-indicator')).toBeVisible();
 
@@ -590,7 +590,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.getByTestId('close-confirm-discard').click();
     await expect(page.getByTestId('close-confirm-modal')).toHaveCount(0);
     const closedCount = await page.evaluate(
-      () => (window as unknown as { __TYPORA_MOCK_FORCE_CLOSED__?: number }).__TYPORA_MOCK_FORCE_CLOSED__ ?? 0,
+      () => (window as unknown as { __TYPEVEIL_MOCK_FORCE_CLOSED__?: number }).__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
     );
     expect(closedCount).toBe(1);
   });
@@ -599,7 +599,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     // 1. ShortcutsModal closes cleanly with Escape
     await page.keyboard.press('F1');
@@ -609,20 +609,20 @@ test.describe('Typora Lite core desktop workflow', () => {
 
     // 2. Rich Mode Ctrl+B actually toggles bold once (not double-toggled off!)
     await page.keyboard.press('Control+n');
-    await page.locator('.typora-prosemirror').click();
+    await page.locator('.typeveil-prosemirror').click();
     await page.keyboard.type('hello');
     await page.keyboard.press('Control+a');
     await page.keyboard.press('Control+b');
-    await expect(page.locator('.typora-prosemirror strong')).toHaveText('hello');
+    await expect(page.locator('.typeveil-prosemirror strong')).toHaveText('hello');
 
     // 3. Source Mode: Ctrl+I wraps selection cleanly, Undo + Ctrl+Shift+Z Redo works on Windows, blank-click focuses editor
     await page.keyboard.press('Control+/');
-    await page.locator('.typora-source-host .cm-content').click();
+    await page.locator('.typeveil-source-host .cm-content').click();
     await page.keyboard.press('Control+a');
     await page.keyboard.insertText('foo foo');
     await page.keyboard.press('Control+z');
     await page.keyboard.press('Control+Shift+z');
-    await expect(page.locator('.typora-source-host .cm-content')).toContainText('foo foo');
+    await expect(page.locator('.typeveil-source-host .cm-content')).toContainText('foo foo');
 
     // 4. Replace "foo" -> "foobar" twice replaces both occurrences instead of looping on index 0!
     await page.keyboard.press('Control+h');
@@ -633,7 +633,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     await page.getByTestId('replace-one-btn').click();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('find-replace-bar')).toHaveCount(0);
-    await expect(page.locator('.typora-source-host .cm-content')).toContainText('foobar foobar');
+    await expect(page.locator('.typeveil-source-host .cm-content')).toContainText('foobar foobar');
 
     // 5. Clicking blank area far below line 1 in Source Mode focuses CM6 cleanly
     await page.getByTestId('sidebar').click();
@@ -641,7 +641,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     expect(vpBox).not.toBeNull();
     await page.mouse.click(vpBox!.x + vpBox!.width / 2, vpBox!.y + vpBox!.height - 60);
     const hasCmFocus = await page.evaluate(() =>
-      Boolean(document.activeElement?.closest('.typora-source-host')),
+      Boolean(document.activeElement?.closest('.typeveil-source-host')),
     );
     expect(hasCmFocus).toBe(true);
   });
@@ -650,7 +650,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     // 1. Open folder drawer and create nested folder + child note
     await page.keyboard.press('Control+Shift+O');
@@ -664,8 +664,8 @@ test.describe('Typora Lite core desktop workflow', () => {
 
     // Externally add a file inside env/ and delete Notes.md -> focus event auto-syncs folder tree!
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile('/workspace/env/prod.md', '# Prod\n');
-      window.__TYPORA_LITE_TEST_HOOKS__?.deleteMockFile('/workspace/Notes.md');
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile('/workspace/env/prod.md', '# Prod\n');
+      window.__TYPEVEIL_TEST_HOOKS__?.deleteMockFile('/workspace/Notes.md');
       window.dispatchEvent(new Event('focus'));
     });
     await expect(page.getByTestId('file-tree').getByRole('button', { name: /Notes\.md/ })).toHaveCount(0);
@@ -682,11 +682,11 @@ test.describe('Typora Lite core desktop workflow', () => {
     expect(prodNameBox!.x - welcomeNameBox!.x).toBeGreaterThanOrEqual(20);
 
     // 2. Codeblock language combobox: shows full language list on focus, supports Backspace/delete/edit and × clear!
-    const langInput = page.locator('.typora-codeblock-lang').first();
+    const langInput = page.locator('.typeveil-codeblock-lang').first();
     await langInput.click();
     await expect(langInput).toHaveValue('typescript');
     // Must show full language menu (many options, not filtered down to just 'typescript')
-    const optionCount = await page.locator('.typora-codeblock-lang-menu .typora-codeblock-lang-option').count();
+    const optionCount = await page.locator('.typeveil-codeblock-lang-menu .typeveil-codeblock-lang-option').count();
     expect(optionCount).toBeGreaterThan(10);
 
     // Select all + Backspace deletes cleanly without losing focus, then type 'sql' + Enter!
@@ -699,27 +699,27 @@ test.describe('Typora Lite core desktop workflow', () => {
 
     // Verify markdown updated to ```sql
     await page.keyboard.press('Control+/');
-    await expect(page.locator('.typora-source-host .cm-content')).toContainText('```sql');
+    await expect(page.locator('.typeveil-source-host .cm-content')).toContainText('```sql');
     await page.keyboard.press('Control+/');
 
     // Click × clear button -> clears language back to empty plain codeblock!
-    const langInputAfter = page.locator('.typora-codeblock-lang').first();
+    const langInputAfter = page.locator('.typeveil-codeblock-lang').first();
     await langInputAfter.hover();
-    await page.locator('.typora-codeblock-lang-clear').first().click();
+    await page.locator('.typeveil-codeblock-lang-clear').first().click();
     await expect(langInputAfter).toHaveValue('');
     await page.keyboard.press('Control+/');
-    await expect(page.locator('.typora-source-host .cm-content')).not.toContainText('```sql');
+    await expect(page.locator('.typeveil-source-host .cm-content')).not.toContainText('```sql');
   });
 
   test('reveals live heading ## and inline ** syntax, edits heading level via #/Backspace at line start, and switches level via H1-H6 badge', async ({
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h2')).toHaveText('快速上手');
+    await expect(page.locator('.typeveil-prosemirror h2')).toHaveText('快速上手');
 
     // 1. Click inside H2 -> active heading gets live ## reveal class + left-gutter H2 badge
-    await page.locator('.typora-prosemirror h2').click();
-    await expect(page.locator('.typora-prosemirror h2.typora-active-heading')).toHaveAttribute(
+    await page.locator('.typeveil-prosemirror h2').click();
+    await expect(page.locator('.typeveil-prosemirror h2.typeveil-active-heading')).toHaveAttribute(
       'data-heading-level',
       '2',
     );
@@ -728,41 +728,41 @@ test.describe('Typora Lite core desktop workflow', () => {
     // 2. Put caret at start of H2: typing '#' + ' ' bumps H2 -> H3 without leading whitespace!
     await page.keyboard.press('Home');
     await page.keyboard.type('# ');
-    await expect(page.locator('.typora-prosemirror h3.typora-active-heading')).toHaveText('快速上手');
+    await expect(page.locator('.typeveil-prosemirror h3.typeveil-active-heading')).toHaveText('快速上手');
     await expect(page.getByTestId('heading-level-badge')).toHaveText('H3');
 
     // 3. Backspace at start steps H3 -> H2 -> H1 -> normal paragraph (never merges into previous block!)
     await page.keyboard.press('Backspace');
-    await expect(page.locator('.typora-prosemirror h2.typora-active-heading')).toHaveText('快速上手');
+    await expect(page.locator('.typeveil-prosemirror h2.typeveil-active-heading')).toHaveText('快速上手');
     await page.keyboard.press('Backspace');
-    await expect(page.locator('.typora-prosemirror h1.typora-active-heading')).toHaveText('快速上手');
+    await expect(page.locator('.typeveil-prosemirror h1.typeveil-active-heading')).toHaveText('快速上手');
     await page.keyboard.press('Backspace');
     await expect(page.getByTestId('heading-level-picker')).toBeHidden();
-    await expect(page.locator('.typora-prosemirror p', { hasText: '快速上手' })).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror p', { hasText: '快速上手' })).toBeVisible();
 
     // 4. Typing '#### ' at start of existing paragraph converts cleanly back to H4!
     await page.keyboard.type('#### ');
-    await expect(page.locator('.typora-prosemirror h4.typora-active-heading')).toHaveText('快速上手');
+    await expect(page.locator('.typeveil-prosemirror h4.typeveil-active-heading')).toHaveText('快速上手');
     await expect(page.getByTestId('heading-level-badge')).toHaveText('H4');
 
     // 5. Clicking left-gutter H4 badge opens 1-click switcher -> click H2 switches back to H2
     await page.getByTestId('heading-level-badge').click();
     await expect(page.getByTestId('heading-level-menu')).toBeVisible();
     await page.getByTestId('heading-level-menu').getByRole('menuitem', { name: 'H2' }).click();
-    await expect(page.locator('.typora-prosemirror h2.typora-active-heading')).toHaveText('快速上手');
+    await expect(page.locator('.typeveil-prosemirror h2.typeveil-active-heading')).toHaveText('快速上手');
     await expect(page.getByTestId('heading-level-badge')).toHaveText('H2');
 
     // 6. Clicking inside bold text reveals live inline ** syntax decoration without altering text
-    const boldEl = page.locator('.typora-prosemirror strong', { hasText: '顶部标签栏' }).first();
+    const boldEl = page.locator('.typeveil-prosemirror strong', { hasText: '顶部标签栏' }).first();
     await boldEl.click();
-    await expect(page.locator('.typora-prosemirror .typora-active-mark-strong')).toContainText('顶部标签栏');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toContainText('顶部标签栏');
   });
 
-  test('aligns table shortcuts/toolbar, Enter block shorthands (code/math/hr/pipe-table), task Enter reset, image inline edit, link unlink, and mark escape with Typora', async ({
+  test('aligns table shortcuts/toolbar, Enter block shorthands (code/math/hr/pipe-table), task Enter reset, image inline edit, link unlink, and mark escape', async ({
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     // 1. Checked task item + Enter -> creates UNCHECKED next task item!
     const checkedTask = page.locator('li[data-item-type="task"][data-checked="true"]').first();
@@ -775,14 +775,14 @@ test.describe('Typora Lite core desktop workflow', () => {
 
     // 2. Start fresh tab for clean Enter block shorthands & table workflow
     await page.keyboard.press('Control+n');
-    await page.locator('.typora-prosemirror').click();
+    await page.locator('.typeveil-prosemirror').click();
 
     // Pipe table shorthand: `| 名称 | 状态 |` + Enter -> 2x2 GFM table with dim badge `2 × 2`!
     await page.keyboard.type('| 名称 | 状态 |');
     await page.keyboard.press('Enter');
-    await expect(page.locator('.typora-prosemirror table')).toBeVisible();
-    await expect(page.locator('.typora-prosemirror th').nth(0)).toHaveText('名称');
-    await expect(page.locator('.typora-prosemirror th').nth(1)).toHaveText('状态');
+    await expect(page.locator('.typeveil-prosemirror table')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror th').nth(0)).toHaveText('名称');
+    await expect(page.locator('.typeveil-prosemirror th').nth(1)).toHaveText('状态');
     await expect(page.getByTestId('table-dim-badge')).toHaveText('2 × 2');
 
     // Type in body row cell 1 -> Tab to cell 2 -> Tab at last cell AUTO-APPENDS a new row (`2 × 3`)!
@@ -804,54 +804,54 @@ test.describe('Typora Lite core desktop workflow', () => {
 
     // 3. ```python + Enter -> creates python codeblock!
     await page.keyboard.press('Control+n');
-    await page.locator('.typora-prosemirror').click();
+    await page.locator('.typeveil-prosemirror').click();
     await page.keyboard.type('```python');
     await page.keyboard.press('Enter');
-    await expect(page.locator('.typora-codeblock[data-code-lang="python"]')).toBeVisible();
+    await expect(page.locator('.typeveil-codeblock[data-code-lang="python"]')).toBeVisible();
 
     // 4. --- + Enter -> creates <hr> + paragraph below; $$ + Enter -> creates math block, Backspace on empty deletes it!
     await page.keyboard.press('Control+n');
-    await page.locator('.typora-prosemirror').click();
+    await page.locator('.typeveil-prosemirror').click();
     await page.keyboard.type('---');
     await page.keyboard.press('Enter');
-    await expect(page.locator('.typora-prosemirror hr')).toHaveCount(1);
+    await expect(page.locator('.typeveil-prosemirror hr')).toHaveCount(1);
     await page.keyboard.type('$$');
     await page.keyboard.press('Enter');
-    await expect(page.locator('.typora-math-block-textarea')).toBeVisible();
+    await expect(page.locator('.typeveil-math-block-textarea')).toBeVisible();
     await page.keyboard.press('Backspace');
-    await expect(page.locator('.typora-math-block')).toHaveCount(0);
+    await expect(page.locator('.typeveil-math-block')).toHaveCount(0);
 
     // 5. Inline mark ArrowRight escape + Link popover unlink + Image inline editor bar!
     await page.keyboard.press('Control+n');
     await page.keyboard.press('Control+/');
-    await page.locator('.typora-source-host .cm-content').click();
+    await page.locator('.typeveil-source-host .cm-content').click();
     await page.keyboard.insertText(
       '点击 [**文档** 链接](https://example.com) 查看\n\n![旧描述](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=)\n\n`code`',
     );
     await page.keyboard.press('Control+/');
 
     // Click multi-format link -> popover shows URL & Unlink removes entire link across both bold & plain parts!
-    await page.locator('.typora-prosemirror a').first().click();
+    await page.locator('.typeveil-prosemirror a').first().click();
     await expect(page.getByTestId('link-popover')).toBeVisible();
     await expect(page.getByTestId('link-popover-input')).toHaveValue('https://example.com');
     await page.getByTestId('link-popover-unlink').click();
-    await expect(page.locator('.typora-prosemirror a')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror a')).toHaveCount(0);
 
     // Click image -> inline editor bar opens, allows editing alt text & applying!
-    await page.locator('.typora-image').first().click();
+    await page.locator('.typeveil-image').first().click();
     await expect(page.getByTestId('image-editor-bar')).toBeVisible();
     await page.getByTestId('image-alt-input').fill('架构图');
     await page.getByTestId('image-apply-btn').click();
-    await expect(page.locator('.typora-image').first()).toHaveAttribute('alt', '架构图');
+    await expect(page.locator('.typeveil-image').first()).toHaveAttribute('alt', '架构图');
 
     // Trailing inline code ArrowRight escapes mark so typed text is NOT inside <code>!
-    const codeEl = page.locator('.typora-prosemirror code', { hasText: 'code' }).first();
+    const codeEl = page.locator('.typeveil-prosemirror code', { hasText: 'code' }).first();
     await codeEl.click();
     await page.keyboard.press('End');
     await page.keyboard.press('ArrowRight');
     await page.keyboard.type('普通字');
-    await expect(page.locator('.typora-prosemirror code', { hasText: 'code' }).first()).toHaveText('code');
-    await expect(page.locator('.typora-prosemirror')).toContainText('普通字');
+    await expect(page.locator('.typeveil-prosemirror code', { hasText: 'code' }).first()).toHaveText('code');
+    await expect(page.locator('.typeveil-prosemirror')).toContainText('普通字');
   });
 
   test('renders full in-window top menubar with Cmd shortcuts and license activation entry on macOS', async ({
@@ -878,7 +878,7 @@ test.describe('Typora Lite core desktop workflow', () => {
 
   test('deletes folder via right-side trash button using in-app confirm modal', async ({ page }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     await page.keyboard.press('Control+Shift+O');
     await expect(page.getByTestId('file-tree')).toBeVisible();
@@ -914,7 +914,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     const htmlTableDoc = [
       '# URL Hunt 对照表',
@@ -929,26 +929,26 @@ test.describe('Typora Lite core desktop workflow', () => {
       '      <td><code>path="/a" &amp;&amp; positives&gt;=1</code><script>window.__xss=1</script></td>',
       '    </tr>',
       '    <tr>',
-      '      <td><a href="javascript:alert(1)" class="typora-codeblock">blocked</a></td>',
+      '      <td><a href="javascript:alert(1)" class="typeveil-codeblock">blocked</a></td>',
       '    </tr>',
       '  </tbody>',
       '</table>',
     ].join('\n');
 
     await page.evaluate((content) => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile('/workspace/HtmlTable.md', content);
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile('/workspace/HtmlTable.md', content);
     }, htmlTableDoc);
     await page.keyboard.press('Control+o');
     await page.getByTestId('toggle-folder-panel-btn').click();
     await page.getByTestId('file-tree').getByRole('button', { name: /HtmlTable\.md/ }).click();
 
     // Raw HTML table renders as a real sanitized <table> with rowspan intact and XSS stripped
-    const previewTable = page.locator('.typora-prosemirror .typora-html-preview table');
+    const previewTable = page.locator('.typeveil-prosemirror .typeveil-html-preview table');
     await expect(previewTable).toBeVisible();
     await expect(previewTable.locator('td[rowspan="2"]')).toHaveText('alice');
     await expect(previewTable.locator('code')).toHaveText('path="/a" && positives>=1');
-    await expect(page.locator('.typora-prosemirror script')).toHaveCount(0);
-    await expect(previewTable.locator('.typora-codeblock')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror script')).toHaveCount(0);
+    await expect(previewTable.locator('.typeveil-codeblock')).toHaveCount(0);
     await expect(previewTable.locator('a[href]')).toHaveCount(0);
 
     // Edit HTML source lazily via edit button and commit with Ctrl+Enter
@@ -961,27 +961,27 @@ test.describe('Typora Lite core desktop workflow', () => {
 
     // Export standalone HTML produces valid HTML5 <table> without toolbar/button text or <p><span><table>
     await page.evaluate(() => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.emitMenuAction('file.export_html');
+      window.__TYPEVEIL_TEST_HOOKS__?.emitMenuAction('file.export_html');
     });
     await expect
       .poll(() =>
         page.evaluate(
-          () => window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/HtmlTable.html')?.content ?? '',
+          () => window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/HtmlTable.html')?.content ?? '',
         ),
       )
       .toContain('<table');
 
     const exportedCheck = await page.evaluate(() => {
       const raw =
-        window.__TYPORA_LITE_TEST_HOOKS__?.getMockFile('/workspace/HtmlTable.html')?.content ?? '';
+        window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/HtmlTable.html')?.content ?? '';
       const doc = new DOMParser().parseFromString(raw, 'text/html');
       return {
-        rawHasWrapper: raw.includes('data-typora-html-node') || raw.includes('typora-html-toolbar'),
+        rawHasWrapper: raw.includes('data-typeveil-html-node') || raw.includes('typeveil-html-toolbar'),
         rawHasInvalidBlockNesting: /<(?:p|h[1-6]|strong|em)\b[^>]*>\s*<table\b/i.test(raw),
-        tableCount: doc.querySelectorAll('.typora-prosemirror > table').length,
-        strayEmptyPCount: doc.querySelectorAll('.typora-prosemirror > p').length,
-        hasToolbar: doc.querySelectorAll('.typora-html-toolbar, .typora-html-editor').length,
-        rowspanText: doc.querySelector('.typora-prosemirror > table td[rowspan="2"]')?.textContent ?? '',
+        tableCount: doc.querySelectorAll('.typeveil-prosemirror > table').length,
+        strayEmptyPCount: doc.querySelectorAll('.typeveil-prosemirror > p').length,
+        hasToolbar: doc.querySelectorAll('.typeveil-html-toolbar, .typeveil-html-editor').length,
+        rowspanText: doc.querySelector('.typeveil-prosemirror > table td[rowspan="2"]')?.textContent ?? '',
       };
     });
     expect(exportedCheck.rawHasWrapper).toBe(false);
@@ -996,7 +996,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     // Open folder -> persists lastWorkspaceDir + folderPanelOpen -> reload restores folder drawer automatically
     await page.keyboard.press('Control+Shift+O');
@@ -1006,7 +1006,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(page.getByTestId('file-tree')).toBeVisible();
 
     // Make single remaining tab dirty and press Ctrl+W -> opens close confirm modal (no duplicate tab confirm)
-    await page.locator('.typora-prosemirror p').first().click();
+    await page.locator('.typeveil-prosemirror p').first().click();
     await page.keyboard.type(' unsaved');
     await page.keyboard.press('Control+w');
     await expect(page.getByTestId('close-confirm-modal')).toBeVisible();
@@ -1017,7 +1017,7 @@ test.describe('Typora Lite core desktop workflow', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(page.locator('.typora-prosemirror h1')).toBeVisible();
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
     const longMd = [
       '# 顶部标题',
@@ -1034,13 +1034,13 @@ test.describe('Typora Lite core desktop workflow', () => {
     ].join('\n');
 
     await page.evaluate((content) => {
-      window.__TYPORA_LITE_TEST_HOOKS__?.putMockFile('/workspace/LongSource.md', content);
+      window.__TYPEVEIL_TEST_HOOKS__?.putMockFile('/workspace/LongSource.md', content);
     }, longMd);
     await page.keyboard.press('Control+o');
     await page.getByTestId('toggle-folder-panel-btn').click();
     await page.getByTestId('file-tree').getByRole('button', { name: /LongSource\.md/ }).click();
     await page.keyboard.press('Control+/');
-    await expect(page.locator('.typora-source-host .cm-content')).toBeVisible();
+    await expect(page.locator('.typeveil-source-host .cm-content')).toBeVisible();
 
     // Keep cursor on line 1, scroll viewport manually to bottom, then click bottom gutter line number:
     // scroll must NOT snap back to line 1 AND active line must move to the last line!
@@ -1051,13 +1051,13 @@ test.describe('Typora Lite core desktop workflow', () => {
       .getByTestId('editor-viewport')
       .evaluate((el) => el.scrollTop);
     expect(scrollBefore).toBeGreaterThan(100);
-    const gutterItem = page.locator('.typora-source-host .cm-lineNumbers .cm-gutterElement').last();
+    const gutterItem = page.locator('.typeveil-source-host .cm-lineNumbers .cm-gutterElement').last();
     await gutterItem.click();
     const scrollAfter = await page
       .getByTestId('editor-viewport')
       .evaluate((el) => el.scrollTop);
     expect(Math.abs(scrollAfter - scrollBefore)).toBeLessThan(80);
-    await expect(page.locator('.typora-source-host .cm-line.cm-focus-active-line')).toContainText(
+    await expect(page.locator('.typeveil-source-host .cm-line.cm-focus-active-line')).toContainText(
       '最后一段文字',
     );
 
@@ -1067,5 +1067,100 @@ test.describe('Typora Lite core desktop workflow', () => {
     await expect(bottomTocBtn).toHaveClass(/active/);
     await page.waitForTimeout(450);
     await expect(bottomTocBtn).toHaveClass(/active/);
+  });
+
+  test('restores open saved tabs in order on reload and persists newly saved untitled doc before force close', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    // 1. Open workspace folder and two pre-seeded files, then activate the first tab
+    await page.keyboard.press('Control+Shift+O');
+    await expect(page.getByTestId('file-tree')).toBeVisible();
+    await page.getByTestId('file-tree').getByRole('button', { name: /Welcome\.md/ }).click();
+    await expect(page.getByTestId('titlebar-filename')).toHaveText('Welcome.md');
+    await page.getByTestId('file-tree').getByRole('button', { name: /Notes\.md/ }).click();
+    await expect(page.getByTestId('titlebar-filename')).toHaveText('Notes.md');
+
+    await page.getByTestId('open-tabs-bar').getByRole('tab', { name: /Welcome\.md/ }).click();
+    await expect(page.getByTestId('titlebar-filename')).toHaveText('Welcome.md');
+
+    await expect
+      .poll(async () =>
+        page.evaluate(() => localStorage.getItem('typeveil:lastOpenSession')),
+      )
+      .toBe(
+        JSON.stringify({
+          files: ['/workspace/Welcome.md', '/workspace/Notes.md'],
+          active: '/workspace/Welcome.md',
+        }),
+      );
+
+    // Reload -> restores both saved tabs in exact order with Welcome.md active
+    await page.reload();
+    await expect(page.getByTestId('open-tabs-bar').getByTestId('doc-tab')).toHaveCount(2);
+    await expect(page.getByTestId('open-tabs-bar').getByTestId('doc-tab').nth(0)).toContainText(
+      'Welcome.md',
+    );
+    await expect(page.getByTestId('open-tabs-bar').getByTestId('doc-tab').nth(1)).toContainText(
+      'Notes.md',
+    );
+    await expect(page.getByTestId('titlebar-filename')).toHaveText('Welcome.md');
+    await expect(page.locator('.typeveil-prosemirror h1')).toHaveText('Typeveil');
+
+    // 2. Create a dirty Untitled tab and trigger "Save & Close" -> session must be persisted BEFORE confirmForceClose
+    await page.keyboard.press('Control+n');
+    await expect(page.getByTestId('titlebar-filename')).toHaveText('Untitled.md');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.type('# Saved Before Close');
+    await expect(page.getByTestId('dirty-indicator')).toBeVisible();
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __TYPEVEIL_MOCK_FORCE_CLOSED__?: number;
+        __TYPEVEIL_SESSION_AT_FORCE_CLOSE__?: string | null;
+      };
+      let current = w.__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0;
+      w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__ = null;
+      Object.defineProperty(w, '__TYPEVEIL_MOCK_FORCE_CLOSED__', {
+        configurable: true,
+        get() {
+          return current;
+        },
+        set(next: number) {
+          current = next;
+          w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__ = localStorage.getItem('typeveil:lastOpenSession');
+        },
+      });
+    });
+
+    await page.keyboard.press('Control+q');
+    await expect(page.getByTestId('close-confirm-modal')).toBeVisible();
+    await page.getByTestId('close-confirm-save').click();
+    await expect(page.getByTestId('close-confirm-modal')).toHaveCount(0);
+
+    const closeSnapshot = await page.evaluate(() => {
+      const w = window as unknown as {
+        __TYPEVEIL_MOCK_FORCE_CLOSED__?: number;
+        __TYPEVEIL_SESSION_AT_FORCE_CLOSE__?: string | null;
+      };
+      return {
+        forceClosedCount: w.__TYPEVEIL_MOCK_FORCE_CLOSED__ ?? 0,
+        sessionAtForceClose: w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__
+          ? (JSON.parse(w.__TYPEVEIL_SESSION_AT_FORCE_CLOSE__) as {
+              files: string[];
+              active: string | null;
+            })
+          : null,
+      };
+    });
+
+    expect(closeSnapshot.forceClosedCount).toBe(1);
+    expect(closeSnapshot.sessionAtForceClose).toEqual({
+      files: ['/workspace/Welcome.md', '/workspace/Notes.md', '/workspace/Untitled.md'],
+      active: '/workspace/Untitled.md',
+    });
   });
 });

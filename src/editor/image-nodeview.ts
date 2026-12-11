@@ -4,7 +4,7 @@ import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/pros
 import { resolveMdAssetUrl } from '../bridge/tauri-api';
 
 /**
- * Typora-style Image NodeView:
+ * Seamless Image NodeView:
  * - Keeps ProseMirror AST `node.attrs.src` strictly clean (`./assets/xxx.png`), translating ONLY on DOM `<img>`.
  * - Clicking image reveals inline editable `![描述](路径)` bar + Delete button (zero export/print pollution).
  * - Shows a clear broken-image fallback card when the image path fails to load.
@@ -35,49 +35,49 @@ export class SafeImageNodeView implements NodeView {
     this.getDocToken = getDocToken;
 
     this.dom = document.createElement('span');
-    this.dom.className = 'typora-image-wrapper';
+    this.dom.className = 'typeveil-image-wrapper';
 
     this.img = document.createElement('img');
-    this.img.className = 'typora-image';
+    this.img.className = 'typeveil-image';
 
     this.errorBox = document.createElement('div');
-    this.errorBox.className = 'typora-image-broken';
+    this.errorBox.className = 'typeveil-image-broken';
     this.errorBox.hidden = true;
 
     this.editorBar = document.createElement('div');
-    this.editorBar.className = 'typora-image-editor-bar';
+    this.editorBar.className = 'typeveil-image-editor-bar';
     this.editorBar.setAttribute('data-testid', 'image-editor-bar');
     this.editorBar.hidden = true;
 
     const altPrefix = document.createElement('span');
-    altPrefix.className = 'typora-image-syntax';
+    altPrefix.className = 'typeveil-image-syntax';
     altPrefix.textContent = '![';
 
     this.altInput = document.createElement('input');
     this.altInput.type = 'text';
-    this.altInput.className = 'typora-image-input alt';
+    this.altInput.className = 'typeveil-image-input alt';
     this.altInput.placeholder = '图片描述';
     this.altInput.setAttribute('data-testid', 'image-alt-input');
     this.altInput.spellcheck = false;
 
     const midSyntax = document.createElement('span');
-    midSyntax.className = 'typora-image-syntax';
+    midSyntax.className = 'typeveil-image-syntax';
     midSyntax.textContent = '](';
 
     this.srcInput = document.createElement('input');
     this.srcInput.type = 'text';
-    this.srcInput.className = 'typora-image-input src';
+    this.srcInput.className = 'typeveil-image-input src';
     this.srcInput.placeholder = '图片路径或 URL';
     this.srcInput.setAttribute('data-testid', 'image-src-input');
     this.srcInput.spellcheck = false;
 
     const endSyntax = document.createElement('span');
-    endSyntax.className = 'typora-image-syntax';
+    endSyntax.className = 'typeveil-image-syntax';
     endSyntax.textContent = ')';
 
     const applyBtn = document.createElement('button');
     applyBtn.type = 'button';
-    applyBtn.className = 'typora-image-bar-btn primary';
+    applyBtn.className = 'typeveil-image-bar-btn primary';
     applyBtn.setAttribute('data-testid', 'image-apply-btn');
     applyBtn.textContent = '应用';
     applyBtn.addEventListener('mousedown', (e) => {
@@ -88,7 +88,7 @@ export class SafeImageNodeView implements NodeView {
 
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
-    delBtn.className = 'typora-image-bar-btn danger';
+    delBtn.className = 'typeveil-image-bar-btn danger';
     delBtn.setAttribute('data-testid', 'image-delete-btn');
     delBtn.textContent = '删除';
     delBtn.addEventListener('mousedown', (e) => {

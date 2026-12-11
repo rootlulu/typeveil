@@ -453,7 +453,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           if (
             target === el ||
             target === containerRef.current ||
-            target.classList.contains('typora-source-host')
+            target.classList.contains('typeveil-source-host')
           ) {
             e.preventDefault();
             if (richRef.current) {

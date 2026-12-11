@@ -58,16 +58,16 @@ export class SafeHtmlNodeView implements NodeView {
     this.onDraftDirtyChange = onDraftDirtyChange;
 
     this.dom = document.createElement('span');
-    this.dom.className = 'typora-html-node';
+    this.dom.className = 'typeveil-html-node';
     this.dom.contentEditable = 'false';
-    this.dom.setAttribute('data-typora-html-node', 'true');
+    this.dom.setAttribute('data-typeveil-html-node', 'true');
 
     this.toolbarEl = document.createElement('span');
-    this.toolbarEl.className = 'typora-html-toolbar';
+    this.toolbarEl.className = 'typeveil-html-toolbar';
 
     this.editBtn = document.createElement('button');
     this.editBtn.type = 'button';
-    this.editBtn.className = 'typora-html-edit-btn';
+    this.editBtn.className = 'typeveil-html-edit-btn';
     this.editBtn.textContent = 'HTML';
     this.editBtn.title = '编辑 HTML 源码';
     this.editBtn.setAttribute('aria-label', '编辑 HTML 源码');
@@ -80,8 +80,8 @@ export class SafeHtmlNodeView implements NodeView {
     this.toolbarEl.appendChild(this.editBtn);
 
     this.previewEl = document.createElement('span');
-    this.previewEl.className = 'typora-html-preview';
-    this.previewEl.setAttribute('data-typora-html-preview', 'true');
+    this.previewEl.className = 'typeveil-html-preview';
+    this.previewEl.setAttribute('data-typeveil-html-preview', 'true');
 
     this.bindPreviewEvents();
     this.dom.append(this.toolbarEl, this.previewEl);
@@ -111,7 +111,7 @@ export class SafeHtmlNodeView implements NodeView {
     }
 
     // In macOS WKWebView, dragging a text selection inside a `tabindex="-1"` container may leave
-    // `document.activeElement` on `.typora-prosemirror`; focus `previewEl` on mouseup while preserving selection.
+    // `document.activeElement` on `.typeveil-prosemirror`; focus `previewEl` on mouseup while preserving selection.
     this.previewEl.addEventListener('mouseup', () => {
       if (this.destroyed || this.editing || this.lastKind !== 'render') return;
       if (this.previewEl.contains(document.activeElement)) return;
@@ -190,16 +190,16 @@ export class SafeHtmlNodeView implements NodeView {
 
     this.dom.setAttribute('data-html-kind', result.kind);
     this.dom.setAttribute('data-html-display', result.isBlock ? 'block' : 'inline');
-    this.dom.classList.toggle('typora-html-block', result.isBlock);
-    this.dom.classList.toggle('typora-html-inline', !result.isBlock);
-    this.dom.classList.toggle('typora-html-fragment', result.kind !== 'render');
+    this.dom.classList.toggle('typeveil-html-block', result.isBlock);
+    this.dom.classList.toggle('typeveil-html-inline', !result.isBlock);
+    this.dom.classList.toggle('typeveil-html-fragment', result.kind !== 'render');
 
     this.previewEl.replaceChildren();
     this.previewEl.removeAttribute('tabindex');
     this.previewEl.removeAttribute('role');
 
     if (result.kind === 'render') {
-      this.previewEl.className = 'typora-html-preview';
+      this.previewEl.className = 'typeveil-html-preview';
       this.previewEl.tabIndex = -1;
       this.previewEl.appendChild(result.fragment);
       this.toolbarEl.hidden = this.editing;
@@ -208,7 +208,7 @@ export class SafeHtmlNodeView implements NodeView {
 
     // Fragment / comment / truncated fallback badge (keyboard-focusable, click or Enter to edit).
     this.previewEl.className =
-      result.kind === 'truncated' ? 'typora-html-truncated' : 'typora-html-badge';
+      result.kind === 'truncated' ? 'typeveil-html-truncated' : 'typeveil-html-badge';
     this.previewEl.tabIndex = 0;
     this.previewEl.setAttribute('role', 'button');
     this.previewEl.title = '点击编辑 HTML 源码';
@@ -225,23 +225,23 @@ export class SafeHtmlNodeView implements NodeView {
     }
 
     const wrap = document.createElement('span');
-    wrap.className = 'typora-html-editor';
-    wrap.setAttribute('data-typora-html-editor', 'true');
+    wrap.className = 'typeveil-html-editor';
+    wrap.setAttribute('data-typeveil-html-editor', 'true');
     wrap.hidden = true;
 
     const header = document.createElement('span');
-    header.className = 'typora-html-editor-header';
+    header.className = 'typeveil-html-editor-header';
 
     const title = document.createElement('span');
-    title.className = 'typora-html-editor-title';
+    title.className = 'typeveil-html-editor-title';
     title.textContent = 'HTML 源码（Ctrl/Cmd+Enter 完成，Esc 取消）';
 
     const actions = document.createElement('span');
-    actions.className = 'typora-html-editor-actions';
+    actions.className = 'typeveil-html-editor-actions';
 
     const doneBtn = document.createElement('button');
     doneBtn.type = 'button';
-    doneBtn.className = 'typora-html-action-btn primary';
+    doneBtn.className = 'typeveil-html-action-btn primary';
     doneBtn.textContent = '完成';
     doneBtn.setAttribute('data-testid', 'html-done-btn');
     doneBtn.addEventListener('mousedown', (e) => {
@@ -253,7 +253,7 @@ export class SafeHtmlNodeView implements NodeView {
 
     const cancelBtn = document.createElement('button');
     cancelBtn.type = 'button';
-    cancelBtn.className = 'typora-html-action-btn';
+    cancelBtn.className = 'typeveil-html-action-btn';
     cancelBtn.textContent = '取消';
     cancelBtn.setAttribute('data-testid', 'html-cancel-btn');
     cancelBtn.addEventListener('mousedown', (e) => {
@@ -266,7 +266,7 @@ export class SafeHtmlNodeView implements NodeView {
     header.append(title, actions);
 
     const textarea = document.createElement('textarea');
-    textarea.className = 'typora-html-textarea';
+    textarea.className = 'typeveil-html-textarea';
     textarea.setAttribute('data-testid', 'html-source-textarea');
     textarea.spellcheck = false;
 

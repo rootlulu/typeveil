@@ -336,6 +336,44 @@ impl MdAssetRegistry {
             .any(|d| d.canonical_doc_path == candidate)
     }
 
+    pub fn has_any_open_docs(&self, window_label: &str) -> bool {
+        let Ok(guard) = self.scopes.read() else {
+            return false;
+        };
+        guard
+            .get(window_label)
+            .map(|entry| !entry.open_docs.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn resolve_open_doc_paths(
+        &self,
+        window_label: &str,
+        doc_tokens: &[String],
+        active_doc_token: Option<&str>,
+    ) -> (Vec<String>, Option<String>) {
+        let Ok(guard) = self.scopes.read() else {
+            return (Vec::new(), None);
+        };
+        let Some(entry) = guard.get(window_label) else {
+            return (Vec::new(), None);
+        };
+        let mut paths = Vec::with_capacity(doc_tokens.len());
+        let mut active_path = None;
+        for tok in doc_tokens {
+            if let Some(doc) = entry.open_docs.get(tok) {
+                let p = doc.canonical_doc_path.to_string_lossy().to_string();
+                if active_doc_token == Some(tok.as_str()) {
+                    active_path = Some(p.clone());
+                }
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        (paths, active_path)
+    }
+
     /// Authorizes a user-picked folder for the sidebar file tree without discarding any open tabs.
     pub fn authorize_workspace_folder(
         &self,
@@ -688,10 +726,10 @@ mod tests {
 
     #[test]
     fn resolves_valid_relative_image_and_blocks_traversal() {
-        let base = std::env::temp_dir().join(format!("typora_lite_asset_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("typeveil_asset_{}", std::process::id()));
         let assets = base.join("assets");
         let outside =
-            std::env::temp_dir().join(format!("typora_lite_outside_{}.png", std::process::id()));
+            std::env::temp_dir().join(format!("typeveil_outside_{}.png", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&assets).unwrap();
         fs::write(base.join("note.md"), "# hi").unwrap();

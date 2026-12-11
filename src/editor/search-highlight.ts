@@ -95,7 +95,7 @@ export const pmSearchPluginKey = new PluginKey<{
   spec: SearchQuerySpec;
   matches: DocMatchSpan[];
   deco: PmDecorationSet;
-}>('typoraLiteSearch');
+}>('typeveilSearch');
 
 function buildPmSearchState(doc: ProseNode, spec: SearchQuerySpec) {
   const matches = collectProseMirrorMatches(doc, spec.query, spec.caseSensitive);
@@ -106,7 +106,7 @@ function buildPmSearchState(doc: ProseNode, spec: SearchQuerySpec) {
   const normalizedSpec = { ...spec, activeIndex: clampedIdx };
   const decos = matches.map((m, idx) =>
     PmDecoration.inline(m.from, m.to, {
-      class: idx === clampedIdx ? 'typora-find-match typora-find-match-active' : 'typora-find-match',
+      class: idx === clampedIdx ? 'typeveil-find-match typeveil-find-match-active' : 'typeveil-find-match',
     }),
   );
   return {
@@ -258,7 +258,7 @@ export const cmSearchField = StateField.define<{
     const clampedIdx = ((spec.activeIndex % matches.length) + matches.length) % matches.length;
     const decos = matches.map((m, idx) =>
       CmDecoration.mark({
-        class: idx === clampedIdx ? 'typora-find-match typora-find-match-active' : 'typora-find-match',
+        class: idx === clampedIdx ? 'typeveil-find-match typeveil-find-match-active' : 'typeveil-find-match',
       }).range(m.from, m.to),
     );
     return {

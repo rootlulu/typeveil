@@ -38,24 +38,24 @@ html[data-theme='vue'] {
   --code-token-comment: #768899;
 }
 
-/* Signature Typora Vue theme document accents */
-html[data-theme='vue'] .typora-prosemirror h1 {
+/* Signature Typeveil Vue theme document accents */
+html[data-theme='vue'] .typeveil-prosemirror h1 {
   border-bottom-color: rgba(66, 185, 131, 0.35);
 }
 
-html[data-theme='vue'] .typora-prosemirror h2 {
+html[data-theme='vue'] .typeveil-prosemirror h2 {
   border-bottom-color: #e3ece7;
 }
 
-html[data-theme='vue'] .typora-prosemirror code {
+html[data-theme='vue'] .typeveil-prosemirror code {
   color: #c84b00;
 }
 
-html[data-theme='vue'] .typora-prosemirror pre code {
+html[data-theme='vue'] .typeveil-prosemirror pre code {
   color: inherit;
 }
 
-html[data-theme='vue'] .typora-prosemirror blockquote:not(.typora-callout) {
+html[data-theme='vue'] .typeveil-prosemirror blockquote:not(.typeveil-callout) {
   background-color: #f3fbf7;
   padding: 0.55em 1em;
   border-radius: 0 6px 6px 0;

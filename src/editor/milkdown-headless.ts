@@ -65,9 +65,9 @@ import {
 } from './search-highlight';
 import { TableFloatingToolbar } from './table-toolbar';
 
-const focusBlockKey = new PluginKey<DecorationSet>('typoraFocusActiveBlock');
-const calloutBlockKey = new PluginKey<DecorationSet>('typoraCalloutBlocks');
-const liveSyntaxKey = new PluginKey<DecorationSet>('typoraLiveSyntaxReveal');
+const focusBlockKey = new PluginKey<DecorationSet>('typeveilFocusActiveBlock');
+const calloutBlockKey = new PluginKey<DecorationSet>('typeveilCalloutBlocks');
+const liveSyntaxKey = new PluginKey<DecorationSet>('typeveilLiveSyntaxReveal');
 
 export type RichOrSourceCommand =
   | 'undo'
@@ -136,7 +136,7 @@ export class MilkdownHeadlessController {
 
   async init(): Promise<void> {
     const proseHost = document.createElement('div');
-    proseHost.className = 'typora-rich-host';
+    proseHost.className = 'typeveil-rich-host';
     this.proseHost = proseHost;
     this.mountEl.appendChild(proseHost);
 
@@ -184,7 +184,7 @@ export class MilkdownHeadlessController {
       proseKeymap({
         Tab: (state, dispatch, view) => {
           if (!isInTable(state)) return false;
-          // Move to next table cell; if already at the last cell, auto-append a new row like Typora!
+          // Move to next table cell; if already at the last cell, auto-append a new row like Typeveil!
           if (goToNextCell(1)(state, dispatch)) {
             return true;
           }
@@ -198,7 +198,7 @@ export class MilkdownHeadlessController {
         },
         'Mod-Enter': (state, dispatch, view) => {
           if (!isInTable(state)) return false;
-          // Typora table shortcut: Ctrl/Cmd+Enter inserts a new row below and focuses its first cell.
+          // Typeveil table shortcut: Ctrl/Cmd+Enter inserts a new row below and focuses its first cell.
           if (addRowAfter(state, dispatch)) {
             if (view) {
               goToNextCell(1)(view.state, view.dispatch);
@@ -219,7 +219,7 @@ export class MilkdownHeadlessController {
         ArrowRight: (state, dispatch) => {
           const { $from, empty } = state.selection;
           if (!empty || !$from.parent.isTextblock) return false;
-          // Typora inline-mark escape: at the trailing end of a block with active inline code/bold/italic/strike,
+          // Typeveil inline-mark escape: at the trailing end of a block with active inline code/bold/italic/strike,
           // pressing ArrowRight clears storedMarks so the user can immediately type plain text.
           if ($from.parentOffset !== $from.parent.content.size) return false;
           const activeMarks = state.storedMarks ?? $from.marks();
@@ -235,7 +235,7 @@ export class MilkdownHeadlessController {
         Enter: (state, dispatch) => {
           const { $from, empty } = state.selection;
           if (!empty) return false;
-          // Empty heading + Enter -> convert cleanly to normal paragraph (Typora behavior)
+          // Empty heading + Enter -> convert cleanly to normal paragraph (Typeveil behavior)
           if ($from.parent.type.name === 'heading' && $from.parent.content.size === 0) {
             const pType = state.schema.nodes.paragraph;
             if (pType && dispatch) {
@@ -246,7 +246,7 @@ export class MilkdownHeadlessController {
             }
           }
 
-          // Typora Enter-triggered block shorthands on top-level paragraphs:
+          // Typeveil Enter-triggered block shorthands on top-level paragraphs:
           // ```lang + Enter, $$ + Enter, ---/*** /___ + Enter, | col1 | col2 | + Enter
           if ($from.parent.type.name === 'paragraph' && $from.depth === 1) {
             const lineText = $from.parent.textContent;
@@ -355,7 +355,7 @@ export class MilkdownHeadlessController {
         Backspace: (state, dispatch) => {
           const { $from, empty } = state.selection;
           if (!empty || $from.parentOffset !== 0) return false;
-          // Typora behavior: Backspace at start of heading steps level down (### -> ## -> # -> paragraph)
+          // Typeveil behavior: Backspace at start of heading steps level down (### -> ## -> # -> paragraph)
           // instead of awkwardly merging the heading into the previous block.
           if ($from.parent.type.name === 'heading') {
             const curLevel = Number($from.parent.attrs.level) || 1;
@@ -390,7 +390,7 @@ export class MilkdownHeadlessController {
       }),
     );
 
-    // Live Markdown syntax reveal (Typora-style):
+    // Live Markdown syntax reveal (Seamless):
     // - Active heading reveals inline `# `..`###### ` via CSS ::before (zero DOM textContent pollution)
     // - Active bold/italic/code/strikethrough reveals muted `**`/`*`/`~`/`` ` `` boundaries around the mark span
     const liveSyntaxRevealPlugin = $prose(() => {
@@ -406,7 +406,7 @@ export class MilkdownHeadlessController {
           const level = Math.max(1, Math.min(6, Number($from.parent.attrs.level) || 1));
           decos.push(
             Decoration.node(hPos, hPos + $from.parent.nodeSize, {
-              class: 'typora-active-heading',
+              class: 'typeveil-active-heading',
               'data-heading-level': String(level),
             }),
           );
@@ -485,7 +485,7 @@ export class MilkdownHeadlessController {
               if (spanTo > spanFrom) {
                 decos.push(
                   Decoration.inline(spanFrom, spanTo, {
-                    class: `typora-active-mark typora-active-mark-${primaryKind}`,
+                    class: `typeveil-active-mark typeveil-active-mark-${primaryKind}`,
                   }),
                 );
               }
@@ -522,7 +522,7 @@ export class MilkdownHeadlessController {
         const child = doc.child(idx);
         return DecorationSet.create(doc, [
           Decoration.node(offset, offset + child.nodeSize, {
-            class: 'typora-focus-active-block',
+            class: 'typeveil-focus-active-block',
           }),
         ]);
       };
@@ -562,7 +562,7 @@ export class MilkdownHeadlessController {
             const kind = match[1].toLowerCase();
             decos.push(
               Decoration.node(offset, offset + node.nodeSize, {
-                class: `typora-callout typora-callout-${kind}`,
+                class: `typeveil-callout typeveil-callout-${kind}`,
               }),
             );
           }
@@ -581,12 +581,12 @@ export class MilkdownHeadlessController {
       });
     });
 
-    const typoraInteractionPlugin = $prose((ctx) => {
+    const typeveilInteractionPlugin = $prose((ctx) => {
       const linkType = linkSchema.type(ctx);
       const listItemType = listItemSchema.type(ctx);
       return new Plugin({
         appendTransaction: (transactions, oldState, newState) => {
-          // Typora task list ergonomics: pressing Enter on a checked task `- [x] done|` creates
+          // Typeveil task list ergonomics: pressing Enter on a checked task `- [x] done|` creates
           // a NEW unchecked task `- [ ] |` instead of inheriting `checked: true`.
           if (!transactions.some((tr) => tr.docChanged)) return null;
           if (newState.doc.content.size <= oldState.doc.content.size) return null;
@@ -633,7 +633,7 @@ export class MilkdownHeadlessController {
             if (from !== to) return false;
             const $from = view.state.doc.resolve(from);
             if ($from.parent.type.name === 'heading' && $from.parentOffset === 0) {
-              // Typora behavior: typing `#` at start of heading deepens level (# -> ## -> ... -> ######)
+              // Typeveil behavior: typing `#` at start of heading deepens level (# -> ## -> ... -> ######)
               if (text === '#') {
                 const curLevel = Number($from.parent.attrs.level) || 1;
                 const pos = $from.before($from.depth);
@@ -766,7 +766,7 @@ export class MilkdownHeadlessController {
           attributes: {
             ...(typeof prev.attributes === 'object' ? prev.attributes : {}),
             ...COMMON_EDITOR_CONTENT_ATTRS,
-            class: 'typora-prosemirror',
+            class: 'typeveil-prosemirror',
           },
         }));
       })
@@ -780,7 +780,7 @@ export class MilkdownHeadlessController {
       .use(mathInlineInputRule)
       .use(mathBlockInputRule)
       .use(history)
-      .use(typoraInteractionPlugin)
+      .use(typeveilInteractionPlugin)
       .use(clipboard)
       .use(indent)
       .use(trailing)
@@ -811,7 +811,7 @@ export class MilkdownHeadlessController {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.typora-codeblock, .typora-math-block, .typora-math-inline, .typora-link-popover, .typora-html-node',
+          '.typeveil-codeblock, .typeveil-math-block, .typeveil-math-inline, .typeveil-link-popover, .typeveil-html-node',
         )
       ) {
         return;
@@ -877,8 +877,8 @@ export class MilkdownHeadlessController {
     this.mathDrafts.flushAll();
     this.popover?.flushDraft();
     const active = document.activeElement;
-    if (active instanceof HTMLInputElement && active.classList.contains('typora-codeblock-lang')) {
-      active.dispatchEvent(new Event('typora-flush-lang'));
+    if (active instanceof HTMLInputElement && active.classList.contains('typeveil-codeblock-lang')) {
+      active.dispatchEvent(new Event('typeveil-flush-lang'));
     }
     if (!this.pendingDocSync) {
       return this.lastEffectiveMd;
@@ -938,7 +938,7 @@ export class MilkdownHeadlessController {
   private getMarkdownHeadingElements(): HTMLElement[] {
     if (!this.proseHost) return [];
     return Array.from(this.proseHost.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).filter(
-      (el) => !el.closest('[data-typora-html-node]'),
+      (el) => !el.closest('[data-typeveil-html-node]'),
     );
   }
 
@@ -1177,7 +1177,7 @@ export class MilkdownHeadlessController {
   refreshImages(): void {
     if (!this.editor || this.destroyed || !this.proseHost) return;
     const imgs = this.proseHost.querySelectorAll<HTMLImageElement>(
-      'img.typora-image[data-raw-src], [data-typora-html-preview] img[data-raw-src]',
+      'img.typeveil-image[data-raw-src], [data-typeveil-html-preview] img[data-raw-src]',
     );
     imgs.forEach((img) => {
       const raw = img.getAttribute('data-raw-src') || '';
@@ -1191,35 +1191,35 @@ export class MilkdownHeadlessController {
     resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
   ): Promise<string> {
     this.flushMarkdownSync();
-    const pmRoot = this.proseHost?.querySelector('.typora-prosemirror');
+    const pmRoot = this.proseHost?.querySelector('.typeveil-prosemirror');
     if (!pmRoot) return '';
     const clone = pmRoot.cloneNode(true) as HTMLElement;
 
     // Strip ephemeral search/focus/live-syntax decorations from exported HTML.
-    clone.querySelectorAll('.typora-find-match').forEach((span) => {
+    clone.querySelectorAll('.typeveil-find-match').forEach((span) => {
       span.replaceWith(...Array.from(span.childNodes));
     });
-    clone.querySelectorAll('.typora-focus-active-block').forEach((el) => {
-      el.classList.remove('typora-focus-active-block');
+    clone.querySelectorAll('.typeveil-focus-active-block').forEach((el) => {
+      el.classList.remove('typeveil-focus-active-block');
     });
-    clone.querySelectorAll('.typora-active-heading').forEach((el) => {
-      el.classList.remove('typora-active-heading');
+    clone.querySelectorAll('.typeveil-active-heading').forEach((el) => {
+      el.classList.remove('typeveil-active-heading');
       el.removeAttribute('data-heading-level');
     });
-    clone.querySelectorAll('.typora-active-mark').forEach((span) => {
+    clone.querySelectorAll('.typeveil-active-mark').forEach((span) => {
       span.replaceWith(...Array.from(span.childNodes));
     });
-    clone.querySelectorAll('.typora-image-editor-bar, .typora-image-broken').forEach((el) => {
+    clone.querySelectorAll('.typeveil-image-editor-bar, .typeveil-image-broken').forEach((el) => {
       el.remove();
     });
 
     unwrapHtmlNodesForExport(clone);
 
     // Render Mermaid blocks in deterministic light ('neutral') SVG, and normal code blocks as static <pre><code>.
-    const codeBlocks = Array.from(clone.querySelectorAll<HTMLElement>('.typora-codeblock'));
+    const codeBlocks = Array.from(clone.querySelectorAll<HTMLElement>('.typeveil-codeblock'));
     for (const block of codeBlocks) {
-      const printPre = block.querySelector('.typora-codeblock-print-only');
-      const langInput = block.querySelector<HTMLInputElement>('.typora-codeblock-lang');
+      const printPre = block.querySelector('.typeveil-codeblock-print-only');
+      const langInput = block.querySelector<HTMLInputElement>('.typeveil-codeblock-lang');
       const lang = (langInput?.value || block.getAttribute('data-code-lang') || '').trim();
       const rawCode = printPre?.textContent ?? '';
 
@@ -1227,7 +1227,7 @@ export class MilkdownHeadlessController {
         const mmdRes = await renderMermaidDiagram(rawCode, 'light', true);
         if (mmdRes.ok && mmdRes.svg) {
           const fig = document.createElement('div');
-          fig.className = 'typora-mermaid-export';
+          fig.className = 'typeveil-mermaid-export';
           fig.innerHTML = mmdRes.svg;
           block.replaceWith(fig);
           continue;
@@ -1248,7 +1248,7 @@ export class MilkdownHeadlessController {
       const tex = node.getAttribute('data-latex') || '';
       const res = await renderLatexSafe(tex, false, 'mathml');
       const span = document.createElement('span');
-      span.className = 'typora-math-inline';
+      span.className = 'typeveil-math-inline';
       if (res.ok && res.html) {
         span.innerHTML = res.html;
       } else {
@@ -1262,7 +1262,7 @@ export class MilkdownHeadlessController {
       const tex = node.getAttribute('data-latex') || '';
       const res = await renderLatexSafe(tex, true, 'mathml');
       const div = document.createElement('div');
-      div.className = 'typora-math-block';
+      div.className = 'typeveil-math-block';
       if (res.ok && res.html) {
         div.innerHTML = res.html;
       } else {

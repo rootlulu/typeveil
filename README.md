@@ -1,6 +1,6 @@
-# Typora Lite
+# Typeveil
 
-基于 **Tauri v2 + 无头 `@milkdown/kit` + CodeMirror 6** 构建的跨平台、低内存（单文档常驻 `35–75 MB`）Typora 风格 Markdown 桌面编辑器。
+基于 **Tauri v2 + 无头 `@milkdown/kit` + CodeMirror 6** 构建的跨平台、低内存（单文档常驻 `35–75 MB`）所见即所得 Markdown 桌面编辑器。
 
 ## 核心能力
 
@@ -12,15 +12,15 @@
 ## 获取安装包（Windows / macOS / Linux 三端自动打包）
 
 仓库内置 `.github/workflows/release.yml`：推送 `v*` 标签或在 GitHub **Actions → Release Desktop → Run workflow** 手动触发，即自动编译产出三端安装包并上传至 Releases 与 Actions Artifacts：
-- **Windows x64**：`Typora Lite_0.1.0_x64-setup.exe`（NSIS）与 `typora-lite.exe`
-- **macOS Universal（M 系列 + Intel）**：`Typora Lite_0.1.0_universal.dmg`
+- **Windows x64**：`Typeveil_0.1.0_x64-setup.exe`（NSIS）与 `typeveil.exe`
+- **macOS Universal（M 系列 + Intel）**：`Typeveil_0.1.0_universal.dmg`
 - **Linux x64**：`.deb` 与 `.AppImage`
 
 ## 本地开发与测试
 
 ```bash
-git clone git@github.com:rootlulu/typora-lite.git
-cd typora-lite
+git clone git@github.com:rootlulu/typeveil.git
+cd typeveil
 pnpm install --frozen-lockfile
 pnpm dev          # 浏览器快速预览
 pnpm test         # 运行 Vitest 单元测试 + Playwright E2E 测试

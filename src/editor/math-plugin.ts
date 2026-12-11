@@ -96,7 +96,7 @@ export const mathInlineSchema = $nodeSchema('math_inline', () => ({
     {
       'data-math-inline': 'true',
       'data-latex': String(node.attrs.value || ''),
-      class: 'typora-math-inline',
+      class: 'typeveil-math-inline',
     },
     `$${String(node.attrs.value || '')}$`,
   ],
@@ -139,7 +139,7 @@ export const mathBlockSchema = $nodeSchema('math_block', () => ({
     {
       'data-math-block': 'true',
       'data-latex': String(node.attrs.value || ''),
-      class: 'typora-math-block',
+      class: 'typeveil-math-block',
     },
     `$$\n${String(node.attrs.value || '')}\n$$`,
   ],
@@ -248,12 +248,12 @@ class MathInlineNodeView implements NodeView {
     this.imeGuard = imeGuard;
 
     this.dom = document.createElement('span');
-    this.dom.className = 'typora-math-inline';
+    this.dom.className = 'typeveil-math-inline';
     this.dom.setAttribute('data-math-inline', 'true');
     this.dom.setAttribute('data-latex', String(node.attrs.value || ''));
 
     this.previewSpan = document.createElement('span');
-    this.previewSpan.className = 'typora-math-inline-render';
+    this.previewSpan.className = 'typeveil-math-inline-render';
     this.dom.appendChild(this.previewSpan);
 
     this.dom.addEventListener('mousedown', (e) => {
@@ -291,7 +291,7 @@ class MathInlineNodeView implements NodeView {
     if (this.destroyed || this.inputEl) return;
     const input = document.createElement('input');
     input.type = 'text';
-    input.className = 'typora-math-inline-input';
+    input.className = 'typeveil-math-inline-input';
     input.value = String(this.node.attrs.value || '');
     input.placeholder = 'LaTeX…';
     input.spellcheck = false;
@@ -462,20 +462,20 @@ class MathBlockNodeView implements NodeView {
     const initialVal = String(node.attrs.value || '');
 
     this.dom = document.createElement('div');
-    this.dom.className = 'typora-math-block';
+    this.dom.className = 'typeveil-math-block';
     this.dom.setAttribute('data-math-block', 'true');
     this.dom.setAttribute('data-latex', initialVal);
 
     this.editorWrap = document.createElement('div');
-    this.editorWrap.className = 'typora-math-block-editor';
+    this.editorWrap.className = 'typeveil-math-block-editor';
     this.editorWrap.hidden = true;
 
     const badge = document.createElement('div');
-    badge.className = 'typora-math-block-header';
+    badge.className = 'typeveil-math-block-header';
     badge.textContent = '$$ LaTeX 公式块 (Ctrl/Cmd+Enter 完成)';
 
     this.textarea = document.createElement('textarea');
-    this.textarea.className = 'typora-math-block-textarea';
+    this.textarea.className = 'typeveil-math-block-textarea';
     this.textarea.rows = Math.max(2, initialVal.split('\n').length);
     this.textarea.placeholder = '输入 LaTeX 数学公式，例如 \\sum_{i=1}^{n} x_i^2';
     this.textarea.value = initialVal;
@@ -484,7 +484,7 @@ class MathBlockNodeView implements NodeView {
     this.editorWrap.append(badge, this.textarea);
 
     this.previewDiv = document.createElement('div');
-    this.previewDiv.className = 'typora-math-block-preview';
+    this.previewDiv.className = 'typeveil-math-block-preview';
 
     this.dom.append(this.editorWrap, this.previewDiv);
 
@@ -567,7 +567,7 @@ class MathBlockNodeView implements NodeView {
     if (!tex.trim()) {
       this.previewDiv.innerHTML = '';
       const empty = document.createElement('span');
-      empty.className = 'typora-math-empty-hint';
+      empty.className = 'typeveil-math-empty-hint';
       empty.textContent = '点击输入 LaTeX 公式 ($$)';
       this.previewDiv.appendChild(empty);
       return;

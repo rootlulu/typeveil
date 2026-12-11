@@ -17,8 +17,8 @@ pub const LICENSE_PUBLIC_KEY: [u8; 32] = [
     0xF5, 0xC3, 0x8A, 0x44, 0x03, 0x3E, 0xF1, 0x42,
 ];
 
-pub const LICENSE_PREFIX: &str = "TL1-";
-const LICENSE_DOMAIN: &[u8] = b"TLITE-LIC-V1\0";
+pub const LICENSE_PREFIX: &str = "TV1-";
+const LICENSE_DOMAIN: &[u8] = b"TVEIL-LIC-V1\0";
 const LICENSE_VERSION: u8 = 1;
 const PAYLOAD_LEN: usize = 8;
 const SIGNATURE_LEN: usize = 64;
@@ -161,7 +161,7 @@ pub fn normalize_machine_code(input: &str) -> Result<String, String> {
 /// Derive canonical grouped machine code from raw OS hardware/machine identifier.
 pub fn derive_machine_code(raw_os_id: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"typora-lite:mid:v1:");
+    hasher.update(b"typeveil:mid:v1:");
     hasher.update(raw_os_id.as_bytes());
     let digest = hasher.finalize();
     format!(
@@ -227,9 +227,9 @@ pub fn verify_activation_code_with_key(
     let machine_code = normalize_machine_code(machine_code_raw)?;
     let cleaned = clean_code_input(raw_code);
     let body = cleaned
-        .strip_prefix("TL1-")
-        .or_else(|| cleaned.strip_prefix("tl1-"))
-        .ok_or_else(|| "激活码格式无效，应以 TL1- 开头".to_string())?;
+        .strip_prefix("TV1-")
+        .or_else(|| cleaned.strip_prefix("tv1-"))
+        .ok_or_else(|| "激活码格式无效，应以 TV1- 开头".to_string())?;
 
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(body)
@@ -276,7 +276,7 @@ pub fn verify_activation_code_with_key(
 
 fn compute_trial_mac(raw_device_secret: &str, first_run_unix: u64, last_seen_unix: u64) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"typora-lite:trial-mac:v1:");
+    hasher.update(b"typeveil:trial-mac:v1:");
     hasher.update(raw_device_secret.as_bytes());
     hasher.update(b":");
     hasher.update(first_run_unix.to_le_bytes());
@@ -545,7 +545,7 @@ pub fn evaluate_license_in_dirs(
 
     // 2. Evaluate dual-mirror 7-day offline trial.
     let primary_path = config_dir.join("trial.dat");
-    let mirror_path = local_data_dir.join(".tl_trial_state");
+    let mirror_path = local_data_dir.join(".tv_trial_state");
 
     let primary_res = read_trial_file(&primary_path, raw_device_secret);
     let mirror_res = read_trial_file(&mirror_path, raw_device_secret);
@@ -642,7 +642,7 @@ mod tests {
         let mut r = [0u8; 6];
         let _ = getrandom::fill(&mut r);
         let hex: String = r.iter().map(|b| format!("{b:02x}")).collect();
-        let dir = std::env::temp_dir().join(format!("typora-lite-lic-{label}-{hex}"));
+        let dir = std::env::temp_dir().join(format!("typeveil-lic-{label}-{hex}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

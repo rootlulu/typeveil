@@ -1,17 +1,17 @@
 [package]
-name = "typora-lite"
+name = "typeveil"
 version = "0.1.0"
-description = "Cross-platform low-memory Typora-style Markdown editor"
-authors = ["typora-lite"]
+description = "Cross-platform low-memory seamless Markdown editor"
+authors = ["typeveil"]
 edition = "2021"
-default-run = "typora-lite"
+default-run = "typeveil"
 
 [lib]
-name = "typora_lite_lib"
+name = "typeveil_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "typora-lite"
+name = "typeveil"
 path = "src/main.rs"
 
 [build-dependencies]
@@ -24,4 +24,4 @@ rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
-typora-license-core = { path = "../crates/license-core" }
+typeveil-license-core = { path = "../crates/license-core" }

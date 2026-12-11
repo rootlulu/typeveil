@@ -888,6 +888,90 @@ export class DocSessionStore {
     });
   }
 
+  restoreOpenDocuments(
+    docs: Array<{
+      path: string;
+      dirPath: string;
+      workspaceRoot?: string;
+      docToken: string;
+      content: string;
+      eol: 'LF' | 'CRLF';
+      hasBom: boolean;
+      mtimeMs: number;
+      byteLen: number;
+      lineCount: number;
+    }>,
+    activeDocToken: string | null,
+    explicitSessionId?: number,
+  ): boolean {
+    if (docs.length === 0) return false;
+    const seen = new Set<string>(
+      this.state.tabs
+        .filter((t): t is OpenDocTab & { path: string } => Boolean(t.path))
+        .map((t) => normalizeFsPathForMatch(t.path)),
+    );
+    const newTabs: OpenDocTab[] = [];
+    for (const doc of docs) {
+      const norm = normalizeFsPathForMatch(doc.path);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      const forceSource =
+        doc.lineCount > LARGE_DOC_LINE_LIMIT || doc.byteLen > LARGE_DOC_BYTE_LIMIT;
+      newTabs.push({
+        tabId: `tab-${this.tabSeq++}`,
+        untitledIndex: 1,
+        path: doc.path,
+        dirPath: doc.dirPath,
+        docToken: doc.docToken,
+        rawBaseline: doc.content,
+        currentMarkdown: doc.content,
+        eol: doc.eol,
+        hasBom: doc.hasBom,
+        mtimeMs: doc.mtimeMs,
+        revision: 0,
+        savedRevision: 0,
+        isDirty: false,
+        hasUncommittedDraft: false,
+        richMutatedSinceSync: false,
+        mode: forceSource ? 'source' : 'rich',
+        anchorLine: 1,
+        activeHeadingIndex: 0,
+        toc: extractMarkdownToc(doc.content),
+        stats: computeWordStats(doc.content),
+      });
+    }
+    if (newTabs.length === 0) return false;
+
+    const active = this.getTabById(this.state.activeTabId);
+    const replaceUntouchedInitial =
+      Boolean(active) &&
+      !active!.path &&
+      !active!.isDirty &&
+      active!.revision === 0 &&
+      this.state.tabs.length === 1;
+
+    const nextTabs = replaceUntouchedInitial ? newTabs : [...this.state.tabs, ...newTabs];
+    const targetActive =
+      (activeDocToken ? newTabs.find((t) => t.docToken === activeDocToken) : undefined) ??
+      newTabs[newTabs.length - 1];
+    const nextSessionId = explicitSessionId ?? this.state.sessionId + 1;
+
+    this.emit(
+      this.composeStateWithTabs(
+        {
+          ...this.state,
+          sessionId: nextSessionId,
+          workspaceDir: this.state.workspaceDir || docs[0].workspaceRoot || docs[0].dirPath,
+          statusNotice:
+            targetActive.mode === 'source' ? '大文档已自动启用低内存源码模式' : null,
+        },
+        nextTabs,
+        targetActive.tabId,
+      ),
+    );
+    return true;
+  }
+
   toggleFolderPanel(): void {
     this.emit({
       ...this.state,

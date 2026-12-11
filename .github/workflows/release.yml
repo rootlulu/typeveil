@@ -16,13 +16,13 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            artifact_name: typora-lite-macos-universal
+            artifact_name: typeveil-macos-universal
             args: --target universal-apple-darwin
           - platform: windows-latest
-            artifact_name: typora-lite-windows-x64
+            artifact_name: typeveil-windows-x64
             args: ''
           - platform: ubuntu-22.04
-            artifact_name: typora-lite-linux-x64
+            artifact_name: typeveil-linux-x64
             args: ''
     runs-on: ${{ matrix.platform }}
 
@@ -78,7 +78,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: 'Typora Lite v__VERSION__'
+          releaseName: 'Typeveil v__VERSION__'
           releaseBody: 'Cross-platform low-memory Markdown editor (Windows x64 NSIS, macOS Universal .dmg, Linux x64 .deb & .AppImage).'
           releaseDraft: true
           prerelease: false
@@ -92,6 +92,6 @@ jobs:
           path: |
             src-tauri/target/**/release/bundle/dmg/*.dmg
             src-tauri/target/**/release/bundle/nsis/*-setup.exe
-            src-tauri/target/release/typora-lite.exe
+            src-tauri/target/release/typeveil.exe
             src-tauri/target/**/release/bundle/deb/*.deb
             src-tauri/target/**/release/bundle/appimage/*.AppImage

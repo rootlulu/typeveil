@@ -30,7 +30,7 @@ import {
   type ThemeId,
 } from './store/doc-session';
 
-const INITIAL_WELCOME_MD = `# Typora Lite
+const INITIAL_WELCOME_MD = `# Typeveil
 
 安静、纯粹、低内存的跨平台 Markdown 写作空间。
 
@@ -92,6 +92,33 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+function waitBestEffort(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    promise.then(done, done);
+  });
+}
+
+function computeOpenSessionSnapshot(
+  tabs: ReadonlyArray<{ tabId: string; docToken: string | null }>,
+  activeTabId: string,
+): { docTokens: string[]; activeDocToken: string | null; sig: string } {
+  const docTokens = tabs
+    .map((t) => t.docToken)
+    .filter((tok): tok is string => Boolean(tok));
+  const activeTab = tabs.find((t) => t.tabId === activeTabId);
+  const activeDocToken = activeTab?.docToken ?? null;
+  const sig = `${docTokens.join('\0')}\n${activeDocToken ?? ''}`;
+  return { docTokens, activeDocToken, sig };
+}
+
 export function App() {
   const store = useMemo(
     () => new DocSessionStore(isTauriRuntime() ? '' : INITIAL_WELCOME_MD, 'github'),
@@ -135,7 +162,10 @@ export function App() {
   licenseModalOpenRef.current = licenseModalOpen;
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [externalListenerReady, setExternalListenerReady] = useState(false);
-  const workspaceRestoredRef = useRef(false);
+  const startupRestoredRef = useRef(false);
+  const [sessionRestored, setSessionRestored] = useState(false);
+  const sessionPersistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const lastPersistedSessionSigRef = useRef<string | null>(null);
   const persistedFolderOpenRef = useRef(false);
   const [folderRefreshSeq, setFolderRefreshSeq] = useState(0);
   const [closeConfirm, setCloseConfirm] = useState<{
@@ -235,6 +265,37 @@ export function App() {
     });
   }, [store]);
 
+  const buildOpenSessionSnapshot = useCallback(() => {
+    const snap = store.getState();
+    return computeOpenSessionSnapshot(snap.tabs, snap.activeTabId);
+  }, [store]);
+
+  const openSessionSig = useMemo(
+    () => computeOpenSessionSnapshot(state.tabs, state.activeTabId).sig,
+    [state.activeTabId, state.tabs],
+  );
+
+  const persistOpenSessionNow = useCallback((): Promise<void> => {
+    const { docTokens, activeDocToken, sig } = buildOpenSessionSnapshot();
+    if (!startupRestoredRef.current && docTokens.length === 0) {
+      return sessionPersistChainRef.current;
+    }
+    if (sig === lastPersistedSessionSigRef.current) {
+      return sessionPersistChainRef.current;
+    }
+    lastPersistedSessionSigRef.current = sig;
+    const run = () =>
+      desktopApi.persistOpenSession(docTokens, activeDocToken).catch((err) => {
+        if (lastPersistedSessionSigRef.current === sig) {
+          lastPersistedSessionSigRef.current = null;
+        }
+        console.error('[App] persist open session failed:', err);
+      });
+    const next = sessionPersistChainRef.current.then(run, run);
+    sessionPersistChainRef.current = next;
+    return next;
+  }, [buildOpenSessionSnapshot]);
+
   useEffect(() => {
     let cancelled = false;
     void desktopApi
@@ -308,7 +369,7 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
-    const customStyleId = 'typora-custom-theme-style';
+    const customStyleId = 'typeveil-custom-theme-style';
     let styleEl = document.getElementById(customStyleId) as HTMLStyleElement | null;
 
     if (state.theme.startsWith('custom:')) {
@@ -357,7 +418,7 @@ export function App() {
       revision: state.revision,
       savedRevision: state.savedRevision,
       isDirty: state.anyDirty,
-      title: `${prefix}${fileName} — Typora Lite`,
+      title: `${prefix}${fileName} — Typeveil`,
     });
   }, [fileName, state.anyDirty, state.isDirty, state.revision, state.savedRevision, state.sessionId]);
 
@@ -1055,7 +1116,7 @@ export function App() {
     async (actionId: string) => {
       const inHtmlPreview = Boolean(
         document.activeElement instanceof HTMLElement &&
-          document.activeElement.closest('[data-typora-html-preview]'),
+          document.activeElement.closest('[data-typeveil-html-preview]'),
       );
       if (
         inHtmlPreview &&
@@ -1529,25 +1590,69 @@ export function App() {
   }, [drainExternalOpenedFilesBody, enqueueTabOp]);
 
   // Deterministic startup sequence: prefs loaded + license explicitly allowed + external listener attached
-  // -> restore last workspace folder once -> drain queued CLI / macOS RunEvent::Opened files.
+  // -> restore last workspace folder & open tabs once -> drain queued CLI / macOS RunEvent::Opened files.
   useEffect(() => {
     if (!prefsLoaded || !externalListenerReady || !licenseStatus?.allowed) return;
     void enqueueTabOp(async () => {
-      if (!workspaceRestoredRef.current) {
+      if (!startupRestoredRef.current) {
+        let restoredApplied = false;
         try {
-          const restoredDir = await desktopApi.restoreLastWorkspaceFolder();
-          if (restoredDir) {
-            store.restoreWorkspaceFolder(restoredDir, persistedFolderOpenRef.current);
+          try {
+            const restoredDir = await desktopApi.restoreLastWorkspaceFolder();
+            if (restoredDir) {
+              store.restoreWorkspaceFolder(restoredDir, persistedFolderOpenRef.current);
+            }
+          } catch (err) {
+            console.error('[App] restore last workspace folder failed:', err);
           }
-        } catch (err) {
-          console.error('[App] restore last workspace folder failed:', err);
+          try {
+            const sessionBefore = store.getState().sessionId;
+            const nextSessionId = sessionBefore + 1;
+            const restoredSession = await desktopApi.restoreLastOpenDocuments(nextSessionId);
+            if (restoredSession.documents.length > 0) {
+              if (store.getState().sessionId === sessionBefore) {
+                const applied = store.restoreOpenDocuments(
+                  restoredSession.documents,
+                  restoredSession.activeDocToken,
+                  nextSessionId,
+                );
+                if (applied) {
+                  restoredApplied = true;
+                  setDocSessionKey((k) => k + 1);
+                }
+              } else {
+                for (const doc of restoredSession.documents) {
+                  await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+                }
+              }
+            }
+          } catch (err) {
+            console.error('[App] restore last open documents failed:', err);
+          }
         } finally {
-          workspaceRestoredRef.current = true;
+          const snap = buildOpenSessionSnapshot();
+          lastPersistedSessionSigRef.current =
+            restoredApplied || snap.docTokens.length === 0 ? snap.sig : null;
+          startupRestoredRef.current = true;
+          setSessionRestored(true);
         }
       }
       await drainExternalOpenedFilesBody();
     });
-  }, [drainExternalOpenedFilesBody, enqueueTabOp, externalListenerReady, licenseStatus?.allowed, prefsLoaded, store]);
+  }, [
+    buildOpenSessionSnapshot,
+    drainExternalOpenedFilesBody,
+    enqueueTabOp,
+    externalListenerReady,
+    licenseStatus?.allowed,
+    prefsLoaded,
+    store,
+  ]);
+
+  useEffect(() => {
+    if (!sessionRestored) return;
+    void persistOpenSessionNow();
+  }, [openSessionSig, persistOpenSessionNow, sessionRestored]);
 
   const handleMenuActionRef = useRef(handleMenuAction);
   handleMenuActionRef.current = handleMenuAction;
@@ -1559,6 +1664,8 @@ export function App() {
   handleNativeFileDropRef.current = handleNativeFileDrop;
   const drainExternalOpenedFilesRef = useRef(drainExternalOpenedFiles);
   drainExternalOpenedFilesRef.current = drainExternalOpenedFiles;
+  const persistOpenSessionNowRef = useRef(persistOpenSessionNow);
+  persistOpenSessionNowRef.current = persistOpenSessionNow;
 
   useEffect(() => {
     let disposed = false;
@@ -1619,6 +1726,7 @@ export function App() {
             return;
           }
           await editorRef.current?.waitUntilSettledAndSync();
+          await waitBestEffort(persistOpenSessionNowRef.current(), 600);
           const snap = store.getState();
           await desktopApi.finishClosePrecheck({
             handshakeId,
@@ -1710,7 +1818,7 @@ export function App() {
 
     void desktopApi
       .onExternalFilesOpened(() => {
-        if (!disposed && licenseAllowedRef.current && workspaceRestoredRef.current) {
+        if (!disposed && licenseAllowedRef.current && startupRestoredRef.current) {
           void drainExternalOpenedFilesRef.current();
         }
       })
@@ -1832,7 +1940,7 @@ export function App() {
           (activeEl.tagName === 'INPUT' ||
             activeEl.tagName === 'TEXTAREA' ||
             activeEl.closest(
-              '.typora-codeblock, .typora-math-block, .typora-math-inline, .typora-html-node, .typora-link-popover, .find-replace-bar, .folder-drawer',
+              '.typeveil-codeblock, .typeveil-math-block, .typeveil-math-inline, .typeveil-html-node, .typeveil-link-popover, .find-replace-bar, .folder-drawer',
             )),
       );
 
@@ -2196,9 +2304,17 @@ export function App() {
           void desktopApi.cancelClosePrompt();
         }}
         onDiscardAndClose={() => {
+          if (closeConfirm.saving) return;
           const quitApp = closeConfirm.quitWholeApp;
-          setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
-          void desktopApi.confirmForceClose(quitApp);
+          setCloseConfirm((prev) => ({ ...prev, saving: true }));
+          void (async () => {
+            try {
+              await waitBestEffort(persistOpenSessionNow(), 600);
+            } finally {
+              setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
+            }
+            await desktopApi.confirmForceClose(quitApp);
+          })();
         }}
         onSaveAndClose={() => {
           const quitApp = closeConfirm.quitWholeApp;
@@ -2225,6 +2341,7 @@ export function App() {
               }
               await editorRef.current?.waitUntilSettledAndSync();
               if (allSaved && !store.getState().anyDirty) {
+                await persistOpenSessionNow();
                 setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
                 await desktopApi.confirmForceClose(quitApp);
               } else {
@@ -2338,7 +2455,7 @@ export function App() {
       {printStagingHtml && (
         <div className="print-staging paper-column">
           <div
-            className="typora-prosemirror"
+            className="typeveil-prosemirror"
             dangerouslySetInnerHTML={{ __html: printStagingHtml }}
           />
         </div>

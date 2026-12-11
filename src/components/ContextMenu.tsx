@@ -47,7 +47,7 @@ export function ContextMenu({ open, x, y, inTable, onAction, onClose }: ContextM
   return (
     <div
       ref={menuRef}
-      className="typora-context-menu"
+      className="typeveil-context-menu"
       data-testid="editor-context-menu"
       style={{ left: `${Math.max(8, safeLeft)}px`, top: `${Math.max(8, safeTop)}px` }}
       role="menu"

@@ -6,12 +6,12 @@ import { DocSessionStore } from '../../src/store/doc-session';
 
 describe('Phase 2 & 3 core contracts', () => {
   it('matches literal search spans with Unicode-safe case-insensitive offsets', () => {
-    expect(findLiteralSpans('Typora Lite typora', 'typora', false)).toEqual([
-      { start: 0, end: 6 },
-      { start: 12, end: 18 },
+    expect(findLiteralSpans('Typeveil App typeveil', 'typeveil', false)).toEqual([
+      { start: 0, end: 8 },
+      { start: 13, end: 21 },
     ]);
-    expect(findLiteralSpans('Typora Lite typora', 'typora', true)).toEqual([
-      { start: 12, end: 18 },
+    expect(findLiteralSpans('Typeveil App typeveil', 'typeveil', true)).toEqual([
+      { start: 13, end: 21 },
     ]);
     // Turkish dotted İ expands under .toLowerCase(); direct RegExp match must keep exact UTF-16 offset 1..2!
     expect(findLiteralSpans('İxZ', 'x', false)).toEqual([{ start: 1, end: 2 }]);

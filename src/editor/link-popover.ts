@@ -3,7 +3,7 @@ import type { EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
 import { desktopApi } from '../bridge/tauri-api';
 
 /**
- * Typora-grade inline link popover:
+ * Typeveil-grade inline link popover:
  * - Expands across ALL contiguous formatted children sharing the same link mark (e.g. `[**bold** link](url)`).
  * - Supports Apply, Open in external browser (`↗`), Unlink, right-edge viewport clamping, outside-click close,
  *   IME-safe Enter, and synchronous draft flush on Ctrl+S.
@@ -22,20 +22,20 @@ export class InlineLinkPopover {
   constructor(hostContainer: HTMLElement) {
     this.hostContainer = hostContainer;
     this.el = document.createElement('div');
-    this.el.className = 'typora-link-popover';
+    this.el.className = 'typeveil-link-popover';
     this.el.setAttribute('data-testid', 'link-popover');
     this.el.hidden = true;
 
     this.input = document.createElement('input');
     this.input.type = 'url';
-    this.input.className = 'typora-link-popover-input';
+    this.input.className = 'typeveil-link-popover-input';
     this.input.setAttribute('data-testid', 'link-popover-input');
     this.input.placeholder = '输入链接地址 (Enter 确认)…';
     this.input.spellcheck = false;
 
     const applyBtn = document.createElement('button');
     applyBtn.type = 'button';
-    applyBtn.className = 'typora-link-popover-btn';
+    applyBtn.className = 'typeveil-link-popover-btn';
     applyBtn.setAttribute('data-testid', 'link-popover-apply');
     applyBtn.textContent = '确定';
     applyBtn.addEventListener('mousedown', (e) => {
@@ -45,7 +45,7 @@ export class InlineLinkPopover {
 
     this.openBtn = document.createElement('button');
     this.openBtn.type = 'button';
-    this.openBtn.className = 'typora-link-popover-icon-btn';
+    this.openBtn.className = 'typeveil-link-popover-icon-btn';
     this.openBtn.setAttribute('data-testid', 'link-popover-open');
     this.openBtn.title = '在默认浏览器中打开链接 (Ctrl/Cmd+点击)';
     this.openBtn.textContent = '↗';
@@ -59,7 +59,7 @@ export class InlineLinkPopover {
 
     const unlinkBtn = document.createElement('button');
     unlinkBtn.type = 'button';
-    unlinkBtn.className = 'typora-link-popover-icon-btn danger';
+    unlinkBtn.className = 'typeveil-link-popover-icon-btn danger';
     unlinkBtn.setAttribute('data-testid', 'link-popover-unlink');
     unlinkBtn.title = '取消超链接';
     unlinkBtn.textContent = '✕';

@@ -31,13 +31,13 @@ export class HeadingLevelPicker {
     this.host = host;
 
     this.wrap = document.createElement('div');
-    this.wrap.className = 'typora-heading-picker';
+    this.wrap.className = 'typeveil-heading-picker';
     this.wrap.setAttribute('data-testid', 'heading-level-picker');
     this.wrap.hidden = true;
 
     this.triggerBtn = document.createElement('button');
     this.triggerBtn.type = 'button';
-    this.triggerBtn.className = 'typora-heading-badge-btn';
+    this.triggerBtn.className = 'typeveil-heading-badge-btn';
     this.triggerBtn.setAttribute('data-testid', 'heading-level-badge');
     this.triggerBtn.title = '点击切换标题级别（或行首按 # / Backspace 修改）';
     this.triggerBtn.addEventListener('mousedown', (e) => {
@@ -53,7 +53,7 @@ export class HeadingLevelPicker {
     });
 
     this.menuEl = document.createElement('div');
-    this.menuEl.className = 'typora-heading-level-menu';
+    this.menuEl.className = 'typeveil-heading-level-menu';
     this.menuEl.setAttribute('role', 'menu');
     this.menuEl.setAttribute('data-testid', 'heading-level-menu');
     this.menuEl.hidden = true;
@@ -62,7 +62,7 @@ export class HeadingLevelPicker {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.role = 'menuitem';
-      btn.className = 'typora-heading-level-opt';
+      btn.className = 'typeveil-heading-level-opt';
       btn.dataset.level = String(item.level);
       btn.title = item.level === 0 ? '转为普通段落 (Ctrl+0)' : `${item.syntax} ${item.label} (Ctrl+${item.level})`;
       btn.textContent = item.label;
@@ -104,7 +104,7 @@ export class HeadingLevelPicker {
   }
 
   private syncMenuActiveState(): void {
-    const buttons = this.menuEl.querySelectorAll<HTMLButtonElement>('.typora-heading-level-opt');
+    const buttons = this.menuEl.querySelectorAll<HTMLButtonElement>('.typeveil-heading-level-opt');
     buttons.forEach((btn) => {
       btn.classList.toggle('active', Number(btn.dataset.level) === this.currentLevel);
     });

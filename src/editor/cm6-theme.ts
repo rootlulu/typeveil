@@ -2,7 +2,7 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { EditorView } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 
-export const typoraSyntaxHighlight = syntaxHighlighting(
+export const typeveilSyntaxHighlight = syntaxHighlighting(
   HighlightStyle.define([
     { tag: tags.heading, fontWeight: '600', color: 'var(--code-token-heading)' },
     { tag: [tags.keyword, tags.operatorKeyword, tags.modifier], color: 'var(--code-token-keyword)' },
