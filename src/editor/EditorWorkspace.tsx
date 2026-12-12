@@ -10,6 +10,7 @@ export interface EditorWorkspaceHandle {
   getCurrentAnchorLine: () => number;
   captureViewState: () => TabViewState | null;
   waitUntilEditorReady: () => Promise<void>;
+  waitUntilMounted: (tabId: string, docSessionKey: number) => Promise<boolean>;
   waitForImeSettled: () => Promise<void>;
   waitUntilSettledAndSync: (expectedTabId?: string) => Promise<string>;
   toggleSourceMode: () => Promise<void>;
@@ -65,6 +66,10 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
     const richRef = useRef<MilkdownHeadlessController | null>(null);
     const sourceRef = useRef<SourceCm6Controller | null>(null);
     const mountedTabIdRef = useRef<string | null>(null);
+    const mountedStateRef = useRef<{ tabId: string; docSessionKey: number } | null>(null);
+    const mountWaitersRef = useRef<
+      Array<{ tabId: string; docSessionKey: number; resolve: (mounted: boolean) => void }>
+    >([]);
     const lifecycleQueueRef = useRef<Promise<void>>(Promise.resolve());
     const pasteHandlerRef = useRef(onPasteImageFile);
     pasteHandlerRef.current = onPasteImageFile;
@@ -84,6 +89,28 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
       if (!el || !imeGuardRef.current) return;
       return imeGuardRef.current.attach(el);
     }, []);
+
+    useEffect(() => {
+      return () => {
+        const remaining = mountWaitersRef.current.splice(0);
+        for (const w of remaining) {
+          w.resolve(false);
+        }
+      };
+    }, []);
+
+    const resolveMountWaiters = (tabId: string, sessionKey: number, mounted: boolean) => {
+      if (mountWaitersRef.current.length === 0) return;
+      const keep: typeof mountWaitersRef.current = [];
+      for (const waiter of mountWaitersRef.current) {
+        if (waiter.tabId === tabId && waiter.docSessionKey === sessionKey) {
+          waiter.resolve(mounted);
+        } else {
+          keep.push(waiter);
+        }
+      }
+      mountWaitersRef.current = keep;
+    };
 
     useEffect(() => {
       const mountEl = containerRef.current;
@@ -106,9 +133,15 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
 
       lifecycleQueueRef.current = lifecycleQueueRef.current
         .then(async () => {
-          if (cancelled) return;
+          if (cancelled) {
+            resolveMountWaiters(ownerTabId, docSessionKey, false);
+            return;
+          }
           const tabSnap = store.getTabById(ownerTabId);
-          if (!tabSnap) return;
+          if (!tabSnap) {
+            resolveMountWaiters(ownerTabId, docSessionKey, false);
+            return;
+          }
 
           const matchingView =
             tabSnap.viewState && tabSnap.viewState.mode === mode ? tabSnap.viewState : null;
@@ -117,6 +150,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
             const controller = new MilkdownHeadlessController(mountEl, {
               initialMarkdown: tabSnap.currentMarkdown,
               initialAnchorBlock: matchingView ? matchingView.cursorLine : tabSnap.anchorLine,
+              initialAnchorRatio: matchingView?.anchorRatio,
               initialPmPos: matchingView ? matchingView.pmPos : null,
               initialScrollTop: matchingView ? matchingView.scrollTop : -1,
               initialScrollRatio: matchingView ? matchingView.scrollRatio : 0,
@@ -144,6 +178,9 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
               onViewActivity: () => {
                 if (!cancelled) onViewActivityRef.current?.();
               },
+              onSearchStatsChange: (stats) => {
+                if (!cancelled) onSearchStatsRef.current(stats);
+              },
             });
             localRich = controller;
             try {
@@ -159,6 +196,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
                 console.error('[EditorWorkspace] rich editor destroy failed:', destroyErr);
               }
               clearMountDraftTokens();
+              resolveMountWaiters(ownerTabId, docSessionKey, false);
               if (!cancelled) {
                 const latestTab = store.getTabById(ownerTabId);
                 if (latestTab && latestTab.mode === 'rich') {
@@ -172,6 +210,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
             }
             if (cancelled) {
               localRich = null;
+              resolveMountWaiters(ownerTabId, docSessionKey, false);
               try {
                 await controller.destroy();
               } catch (destroyErr) {
@@ -181,6 +220,8 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
             }
             richRef.current = controller;
             mountedTabIdRef.current = ownerTabId;
+            mountedStateRef.current = { tabId: ownerTabId, docSessionKey };
+            resolveMountWaiters(ownerTabId, docSessionKey, true);
             if (searchSpecRef.current?.query) {
               try {
                 onSearchStatsRef.current(controller.applySearch(searchSpecRef.current, false));
@@ -227,10 +268,15 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
                   if (cancelled) return;
                   pasteHandlerRef.current(file, ownerTabId);
                 },
+                onSearchStatsChange: (stats) => {
+                  if (!cancelled) onSearchStatsRef.current(stats);
+                },
               });
               localSource = controller;
               sourceRef.current = controller;
               mountedTabIdRef.current = ownerTabId;
+              mountedStateRef.current = { tabId: ownerTabId, docSessionKey };
+              resolveMountWaiters(ownerTabId, docSessionKey, true);
               if (searchSpecRef.current?.query) {
                 try {
                   onSearchStatsRef.current(controller.applySearch(searchSpecRef.current, false));
@@ -242,6 +288,13 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
               console.error('[EditorWorkspace] source editor create failed:', sourceErr);
               localSource = null;
               if (mountedTabIdRef.current === ownerTabId) mountedTabIdRef.current = null;
+              if (
+                mountedStateRef.current?.tabId === ownerTabId &&
+                mountedStateRef.current?.docSessionKey === docSessionKey
+              ) {
+                mountedStateRef.current = null;
+              }
+              resolveMountWaiters(ownerTabId, docSessionKey, false);
               if (!cancelled && store.getState().activeTabId === ownerTabId) {
                 store.setStatusNotice('源码编辑器初始化失败');
               }
@@ -258,6 +311,19 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         if (mountedTabIdRef.current === ownerTabId) {
           mountedTabIdRef.current = null;
         }
+        if (
+          mountedStateRef.current?.tabId === ownerTabId &&
+          mountedStateRef.current?.docSessionKey === docSessionKey
+        ) {
+          mountedStateRef.current = null;
+        }
+        if (localSource && sourceRef.current === localSource) {
+          sourceRef.current = null;
+        }
+        if (localRich && richRef.current === localRich) {
+          richRef.current = null;
+        }
+        resolveMountWaiters(ownerTabId, docSessionKey, false);
         lifecycleQueueRef.current = lifecycleQueueRef.current
           .then(async () => {
             if (localSource) {
@@ -342,6 +408,22 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           await lifecycleQueueRef.current;
         },
 
+        waitUntilMounted(tabId: string, targetSessionKey: number): Promise<boolean> {
+          if (
+            mountedStateRef.current?.tabId === tabId &&
+            mountedStateRef.current?.docSessionKey === targetSessionKey
+          ) {
+            return Promise.resolve(true);
+          }
+          return new Promise<boolean>((resolve) => {
+            mountWaitersRef.current.push({
+              tabId,
+              docSessionKey: targetSessionKey,
+              resolve,
+            });
+          });
+        },
+
         async waitForImeSettled() {
           await imeGuardRef.current?.waitForSettled();
         },
@@ -352,38 +434,54 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         },
 
         async toggleSourceMode() {
-          const imeGuard = imeGuardRef.current;
-          await new Promise<void>((resolve) => {
-            const runSwitch = () => {
-              const effectiveMd = syncNowInternal();
-              const snap = store.getState();
-              if (snap.mode === 'rich') {
-                const serialized = snap.richMutatedSinceSync ? effectiveMd : undefined;
-                const activeHeadingLine = snap.toc[snap.activeHeadingIndex]?.line;
-                const approxLine =
-                  typeof activeHeadingLine === 'number' && activeHeadingLine >= 1
-                    ? activeHeadingLine
-                    : richRef.current
-                      ? richRef.current.getApproxBlockIndex()
-                      : 1;
-                store.switchMode('source', serialized, approxLine);
-              } else {
-                const curLine = sourceRef.current ? sourceRef.current.getCurrentLine() : 1;
-                store.switchMode('rich', undefined, curLine);
+          await imeGuardRef.current?.waitForSettled(250);
+          const effectiveMd = syncNowInternal();
+          const snap = store.getState();
+          if (snap.mode === 'rich') {
+            const serialized = snap.richMutatedSinceSync ? effectiveMd : undefined;
+            const targetMd = serialized ?? snap.currentMarkdown;
+            const lines = targetMd.split('\n');
+            const totalLines = Math.max(1, lines.length);
+            const anchor = richRef.current?.getModeSwitchAnchor();
+            const approxLine = anchor
+              ? Math.max(1, Math.min(totalLines, 1 + Math.round(anchor.blockRatio * (totalLines - 1))))
+              : 1;
+            let resolvedLine = approxLine;
+            if (anchor?.blockFirstLineText) {
+              const needle = anchor.blockFirstLineText;
+              const startIdx = Math.max(0, approxLine - 1 - 40);
+              const endIdx = Math.min(lines.length - 1, approxLine - 1 + 40);
+              let bestDist = Infinity;
+              for (let i = startIdx; i <= endIdx; i++) {
+                const stripped = lines[i]
+                  .replace(/^\s*(?:#{1,6}\s+|(?:>\s*)+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/, '')
+                  .trim();
+                if (stripped && (stripped.includes(needle) || needle.includes(stripped))) {
+                  const dist = Math.abs(i - (approxLine - 1));
+                  if (dist < bestDist) {
+                    bestDist = dist;
+                    resolvedLine = Math.min(totalLines, i + 1 + anchor.lineOffsetInBlock);
+                  }
+                }
               }
-              resolve();
-            };
-            if (imeGuard) {
-              imeGuard.runWhenSettled(runSwitch);
-            } else {
-              runSwitch();
             }
-          });
+            store.switchMode('source', serialized, resolvedLine, {
+              scrollRatio: anchor?.scrollRatio ?? 0,
+            });
+          } else {
+            const curLine = sourceRef.current ? sourceRef.current.getCurrentLine() : 1;
+            const totalLines = sourceRef.current ? sourceRef.current.getTotalLines() : 1;
+            const scrollRatio = sourceRef.current?.getViewSnapshot().scrollRatio ?? 0;
+            const anchorRatio =
+              totalLines > 1 ? Math.min(1, Math.max(0, (curLine - 1) / (totalLines - 1))) : 0;
+            store.switchMode('rich', undefined, curLine, { scrollRatio, anchorRatio });
+          }
         },
 
         async getExportHtml(resolveImages) {
           const curMarkdown = syncNowInternal();
-          if (richRef.current) {
+          const exportDocToken = store.getState().docToken;
+          if (mountedTabIdRef.current === store.getState().activeTabId && richRef.current) {
             return richRef.current.buildSemanticExportHtml(resolveImages);
           }
           // When exporting standalone HTML from Source Mode, mount an offscreen headless Milkdown
@@ -397,7 +495,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           const tempRich = new MilkdownHeadlessController(offscreen, {
             initialMarkdown: curMarkdown,
             imeGuard: tempGuard,
-            getDocToken: () => store.getState().docToken,
+            getDocToken: () => exportDocToken,
             isTypewriterEnabled: () => false,
             onUserMarkdownChange: () => {},
             onActiveHeadingChange: () => {},
@@ -413,6 +511,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         },
 
         jumpToTocItem(headingIndex: number, line: number) {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) return;
           if (richRef.current) {
             richRef.current.scrollToHeadingIndex(headingIndex);
           } else if (sourceRef.current) {
@@ -421,6 +520,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         },
 
         execEditorCommand(cmd) {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) return;
           if (richRef.current) {
             richRef.current.execCommand(cmd);
           } else if (sourceRef.current) {
@@ -429,6 +529,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         },
 
         isCursorInTable() {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) return false;
           return richRef.current ? richRef.current.isCursorInTable() : false;
         },
 
@@ -446,22 +547,30 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         },
 
         refreshAssetUrls() {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) return;
           richRef.current?.refreshImages();
         },
 
         getSelectedSingleLineText() {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) return '';
           if (richRef.current) return richRef.current.getSelectedSingleLineText();
           if (sourceRef.current) return sourceRef.current.getSelectedSingleLineText();
           return '';
         },
 
         applySearch(spec, scrollToActive) {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) {
+            return { total: 0, activeIndex: 0 };
+          }
           if (richRef.current) return richRef.current.applySearch(spec, scrollToActive);
           if (sourceRef.current) return sourceRef.current.applySearch(spec, scrollToActive);
           return { total: 0, activeIndex: 0 };
         },
 
         replaceSearch(spec, replacement, replaceAll) {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) {
+            return { total: 0, activeIndex: 0 };
+          }
           if (richRef.current) {
             return richRef.current.replaceSearchMatch(spec, replacement, replaceAll);
           }
@@ -472,6 +581,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         },
 
         focusActiveEditor() {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) return;
           if (richRef.current) richRef.current.focus();
           else if (sourceRef.current) sourceRef.current.focus();
         },

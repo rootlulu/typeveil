@@ -1,6 +1,22 @@
 import type { MarkType } from '@milkdown/kit/prose/model';
 import type { EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
 import { desktopApi } from '../bridge/tauri-api';
+import { sanitizeHtmlHref } from './html-sanitizer';
+
+function sanitizeEditableLinkHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const safeAbs = sanitizeHtmlHref(trimmed);
+  if (safeAbs !== null) return safeAbs;
+  if (
+    trimmed.startsWith('//') ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
 
 /**
  * Typeveil-grade inline link popover:
@@ -15,12 +31,20 @@ export class InlineLinkPopover {
   private hostContainer: HTMLElement;
   private activeRange: { from: number; to: number } | null = null;
   private initialHref = '';
+  private initialTitle: string | null = null;
   private view: ProseEditorView | null = null;
   private linkType: MarkType | null = null;
   private onOutsideDown: (e: MouseEvent) => void;
+  private onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
+  private draftToken = Symbol('link-popover-draft');
+  private reportedDraftDirty = false;
 
-  constructor(hostContainer: HTMLElement) {
+  constructor(
+    hostContainer: HTMLElement,
+    onDraftDirtyChange?: (token: symbol, dirty: boolean) => void,
+  ) {
     this.hostContainer = hostContainer;
+    this.onDraftDirtyChange = onDraftDirtyChange;
     this.el = document.createElement('div');
     this.el.className = 'typeveil-link-popover';
     this.el.setAttribute('data-testid', 'link-popover');
@@ -69,7 +93,9 @@ export class InlineLinkPopover {
     });
 
     this.input.addEventListener('input', () => {
-      this.openBtn.disabled = !/^https?:\/\//i.test(this.input.value.trim());
+      const trimmed = this.input.value.trim();
+      this.openBtn.disabled = !/^https?:\/\//i.test(trimmed);
+      this.setDraftDirty(!this.el.hidden && trimmed !== this.initialHref);
     });
 
     this.input.addEventListener('keydown', (e) => {
@@ -145,8 +171,10 @@ export class InlineLinkPopover {
 
     this.activeRange = { from: segs[startIdx].from, to: segs[endIdx].to };
     this.initialHref = targetHref;
+    this.initialTitle = typeof mark.attrs.title === 'string' ? mark.attrs.title : null;
     this.input.value = targetHref;
     this.openBtn.disabled = !/^https?:\/\//i.test(targetHref);
+    this.setDraftDirty(false);
 
     const coords = view.coordsAtPos(from);
     const hostRect = this.hostContainer.getBoundingClientRect();
@@ -168,10 +196,41 @@ export class InlineLinkPopover {
     }
   }
 
-  private removeLink(): void {
-    if (!this.view || !this.linkType || !this.activeRange) return;
+  private setDraftDirty(dirty: boolean): void {
+    if (this.reportedDraftDirty === dirty) return;
+    this.reportedDraftDirty = dirty;
+    this.onDraftDirtyChange?.(this.draftToken, dirty);
+  }
+
+  private resolveValidRange(): { from: number; to: number; title: string | null } | null {
+    if (!this.view || !this.linkType || !this.activeRange) return null;
+    const { doc } = this.view.state;
     const { from, to } = this.activeRange;
-    const tr = this.view.state.tr.removeMark(from, to, this.linkType);
+    if (from < 0 || to > doc.content.size || from >= to) return null;
+    if (!doc.rangeHasMark(from, to, this.linkType)) return null;
+    let preservedTitle = this.initialTitle;
+    let hasMatchingMark = false;
+    doc.nodesBetween(from, to, (node) => {
+      if (!node.isText) return;
+      const m = node.marks.find((mk) => mk.type === this.linkType);
+      if (m && String(m.attrs.href || '') === this.initialHref) {
+        hasMatchingMark = true;
+        if (preservedTitle === null && typeof m.attrs.title === 'string') {
+          preservedTitle = m.attrs.title;
+        }
+      }
+    });
+    if (!hasMatchingMark) return null;
+    return { from, to, title: preservedTitle };
+  }
+
+  private removeLink(): void {
+    const valid = this.resolveValidRange();
+    if (!valid || !this.view || !this.linkType) {
+      this.hide();
+      return;
+    }
+    const tr = this.view.state.tr.removeMark(valid.from, valid.to, this.linkType);
     this.view.dispatch(tr);
     this.hide();
     this.view.focus();
@@ -179,16 +238,30 @@ export class InlineLinkPopover {
 
   private commitHref(refocusEditor: boolean): void {
     if (!this.view || !this.linkType || !this.activeRange) return;
-    const nextHref = this.input.value.trim();
-    if (nextHref === this.initialHref) {
+    const rawNext = this.input.value.trim();
+    if (rawNext === this.initialHref) {
       this.hide();
       if (refocusEditor) this.view.focus();
       return;
     }
-    const { from, to } = this.activeRange;
-    let tr = this.view.state.tr.removeMark(from, to, this.linkType);
-    if (nextHref) {
-      tr = tr.addMark(from, to, this.linkType.create({ href: nextHref }));
+    const safeHref = sanitizeEditableLinkHref(rawNext);
+    if (safeHref === null) {
+      this.input.value = this.initialHref;
+      this.hide();
+      if (refocusEditor) this.view.focus();
+      return;
+    }
+    const valid = this.resolveValidRange();
+    if (!valid) {
+      this.hide();
+      if (refocusEditor) this.view.focus();
+      return;
+    }
+    let tr = this.view.state.tr.removeMark(valid.from, valid.to, this.linkType);
+    if (safeHref) {
+      const attrs =
+        valid.title !== null ? { href: safeHref, title: valid.title } : { href: safeHref };
+      tr = tr.addMark(valid.from, valid.to, this.linkType.create(attrs));
     }
     this.view.dispatch(tr);
     this.hide();
@@ -200,13 +273,17 @@ export class InlineLinkPopover {
   hide(): void {
     this.el.hidden = true;
     this.activeRange = null;
+    this.initialTitle = null;
+    this.setDraftDirty(false);
   }
 
   destroy(): void {
+    this.setDraftDirty(false);
     window.removeEventListener('mousedown', this.onOutsideDown, true);
     this.el.remove();
     this.view = null;
     this.linkType = null;
     this.activeRange = null;
+    this.initialTitle = null;
   }
 }

@@ -38,12 +38,15 @@ export interface TabViewState {
   pmPos: number | null;
   scrollTop: number;
   scrollRatio: number;
+  anchorRatio?: number;
 }
 
 export function createDefaultTabViewState(
   mode: EditorMode = 'rich',
   cursorLine = 1,
   scrollTop = 0,
+  scrollRatio = 0,
+  anchorRatio?: number,
 ): TabViewState {
   return {
     mode,
@@ -51,7 +54,8 @@ export function createDefaultTabViewState(
     cursorCol: 0,
     pmPos: null,
     scrollTop,
-    scrollRatio: 0,
+    scrollRatio,
+    anchorRatio,
   };
 }
 
@@ -123,18 +127,99 @@ export interface DocSessionState {
 export const LARGE_DOC_LINE_LIMIT = 8000;
 export const LARGE_DOC_BYTE_LIMIT = 1_500_000;
 
-const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
-const LATIN_WORD_RE = /[A-Za-z0-9_]+(?:['’-][A-Za-z0-9_]+)*/g;
+const DERIVED_METRICS_THROTTLE_BYTES = 32_768;
+const DERIVED_METRICS_THROTTLE_MS = 180;
+
+function isCjkCode(code: number): boolean {
+  return (
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0xf900 && code <= 0xfaff)
+  );
+}
+
+function isLatinWordChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
 
 export function computeWordStats(markdown: string): WordStats {
-  const cjkMatches = markdown.match(CJK_CHAR_RE);
-  const withoutCjk = markdown.replace(CJK_CHAR_RE, ' ');
-  const latinMatches = withoutCjk.match(LATIN_WORD_RE);
-  const words = (cjkMatches ? cjkMatches.length : 0) + (latinMatches ? latinMatches.length : 0);
-  const chars = markdown.replace(/\r?\n/g, '').length;
-  const lines = markdown.length === 0 ? 1 : markdown.split('\n').length;
+  const len = markdown.length;
+  let cjkCount = 0;
+  let latinWords = 0;
+  let chars = 0;
+  let newlineCount = 0;
+  let inLatinWord = false;
+
+  for (let i = 0; i < len; i++) {
+    const code = markdown.charCodeAt(i);
+    if (code === 10) {
+      newlineCount++;
+      inLatinWord = false;
+      continue;
+    }
+    if (code === 13) {
+      if (i + 1 < len && markdown.charCodeAt(i + 1) === 10) {
+        inLatinWord = false;
+        continue;
+      }
+      chars++;
+      inLatinWord = false;
+      continue;
+    }
+    chars++;
+    if (isCjkCode(code)) {
+      cjkCount++;
+      inLatinWord = false;
+    } else if (isLatinWordChar(code)) {
+      if (!inLatinWord) {
+        latinWords++;
+        inLatinWord = true;
+      }
+    } else if (
+      inLatinWord &&
+      (code === 39 || code === 0x2019 || code === 45) &&
+      i + 1 < len &&
+      isLatinWordChar(markdown.charCodeAt(i + 1))
+    ) {
+      // Interior apostrophe or hyphen inside a Latin word (e.g. `don't`, `auto-save`).
+    } else {
+      inLatinWord = false;
+    }
+  }
+
+  const words = cjkCount + latinWords;
+  const lines = len === 0 ? 1 : newlineCount + 1;
   const readingMinutes = words === 0 ? 0 : Math.max(1, Math.ceil(words / 300));
   return { words, chars, lines, readingMinutes };
+}
+
+function sameWordStats(a: WordStats, b: WordStats): boolean {
+  return (
+    a.words === b.words &&
+    a.chars === b.chars &&
+    a.lines === b.lines &&
+    a.readingMinutes === b.readingMinutes
+  );
+}
+
+function sameToc(a: TocHeading[], b: TocHeading[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].text !== b[i].text ||
+      a[i].level !== b[i].level ||
+      a[i].line !== b[i].line
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function cleanHeadingInlineText(raw: string): string {
@@ -623,7 +708,7 @@ export class DocSessionStore {
       preserveRecentOrder?: boolean;
       outgoingAnchorLine?: number;
     },
-  ): { supersededToken: string | null } {
+  ): { supersededToken: string | null; remountRequired: boolean } {
     const forceSource =
       doc.lineCount > LARGE_DOC_LINE_LIMIT || doc.byteLen > LARGE_DOC_BYTE_LIMIT;
     const updatedRecent = options?.preserveRecentOrder
@@ -635,19 +720,51 @@ export class DocSessionStore {
     if (existing) {
       const supersededToken =
         existing.docToken && existing.docToken !== doc.docToken ? existing.docToken : null;
-      const refreshedTabId = `tab-${this.tabSeq++}`;
-      // Refreshing tabId remounts EditorWorkspace; drop old draft tokens so stale Symbols can never leak.
-      this.uncommittedDraftsByTab.delete(existing.tabId);
+      const diskChangedForClean =
+        !existing.isDirty &&
+        (doc.content !== existing.rawBaseline ||
+          doc.eol !== existing.eol ||
+          doc.hasBom !== existing.hasBom ||
+          doc.mtimeMs !== existing.mtimeMs);
+      const shouldRemount = diskChangedForClean || existing.hasUncommittedDraft;
+      const nextTabId = shouldRemount ? `tab-${this.tabSeq++}` : existing.tabId;
+      if (shouldRemount) {
+        this.uncommittedDraftsByTab.delete(existing.tabId);
+        this.cancelPendingDerivedMetrics(existing.tabId);
+      }
       const nextTabs = this.state.tabs.map((t) => {
         if (t.tabId === existing.tabId) {
+          if (diskChangedForClean) {
+            return {
+              ...t,
+              tabId: nextTabId,
+              path: doc.path,
+              dirPath: doc.dirPath,
+              docToken: doc.docToken,
+              rawBaseline: doc.content,
+              currentMarkdown: doc.content,
+              eol: doc.eol,
+              hasBom: doc.hasBom,
+              mtimeMs: doc.mtimeMs,
+              diskMtimeMs: doc.mtimeMs,
+              hasUncommittedDraft: false,
+              isDirty: false,
+              richMutatedSinceSync: false,
+              mode: forceSource ? 'source' : t.mode,
+              toc: extractMarkdownToc(doc.content),
+              stats: computeWordStats(doc.content),
+            };
+          }
           return {
             ...t,
-            tabId: refreshedTabId,
+            tabId: nextTabId,
             path: doc.path,
             dirPath: doc.dirPath,
             docToken: doc.docToken,
-            hasUncommittedDraft: false,
-            isDirty: t.currentMarkdown !== t.rawBaseline,
+            hasUncommittedDraft: shouldRemount ? false : t.hasUncommittedDraft,
+            isDirty: shouldRemount
+              ? t.currentMarkdown !== t.rawBaseline || Boolean(t.orphanFileName)
+              : t.isDirty,
           };
         }
         if (t.tabId === this.state.activeTabId && typeof options?.outgoingAnchorLine === 'number') {
@@ -665,10 +782,10 @@ export class DocSessionStore {
             statusNotice: null,
           },
           nextTabs,
-          refreshedTabId,
+          nextTabId,
         ),
       );
-      return { supersededToken };
+      return { supersededToken, remountRequired: shouldRemount };
     }
 
     const active = this.getTabById(this.state.activeTabId);
@@ -732,7 +849,7 @@ export class DocSessionStore {
         newTab.tabId,
       ),
     );
-    return { supersededToken: null };
+    return { supersededToken: null, remountRequired: true };
   }
 
   applyExternalReload(doc: {
@@ -786,7 +903,10 @@ export class DocSessionStore {
       }
     }
     const nextHasDraft = (this.uncommittedDraftsByTab.get(tabId)?.size ?? 0) > 0;
-    const nextDirty = target.currentMarkdown !== target.rawBaseline || nextHasDraft;
+    const nextDirty =
+      target.currentMarkdown !== target.rawBaseline ||
+      Boolean(target.orphanFileName) ||
+      nextHasDraft;
     if (nextHasDraft === target.hasUncommittedDraft && nextDirty === target.isDirty) {
       return;
     }
@@ -798,10 +918,46 @@ export class DocSessionStore {
     this.emit(this.composeStateWithTabs(this.state, nextTabs, this.state.activeTabId));
   }
 
+  private derivedTimersByTab = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private cancelPendingDerivedMetrics(tabId: string): void {
+    const timer = this.derivedTimersByTab.get(tabId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.derivedTimersByTab.delete(tabId);
+    }
+  }
+
+  private scheduleDerivedMetricsRecompute(tabId: string): void {
+    this.cancelPendingDerivedMetrics(tabId);
+    const timer = setTimeout(() => {
+      this.derivedTimersByTab.delete(tabId);
+      const cur = this.getTabById(tabId);
+      if (!cur) return;
+      const nextToc = extractMarkdownToc(cur.currentMarkdown);
+      const nextStats = computeWordStats(cur.currentMarkdown);
+      const tocUnchanged = sameToc(cur.toc, nextToc);
+      const statsUnchanged = sameWordStats(cur.stats, nextStats);
+      if (tocUnchanged && statsUnchanged) return;
+      const nextTabs = this.state.tabs.map((tab) =>
+        tab.tabId === tabId
+          ? {
+              ...tab,
+              toc: tocUnchanged ? tab.toc : nextToc,
+              stats: statsUnchanged ? tab.stats : nextStats,
+            }
+          : tab,
+      );
+      this.emit(this.composeStateWithTabs(this.state, nextTabs, this.state.activeTabId));
+    }, DERIVED_METRICS_THROTTLE_MS);
+    this.derivedTimersByTab.set(tabId, timer);
+  }
+
   applyUserEdit(nextMarkdown: string, fromMode: EditorMode, targetTabId?: string): void {
     const tid = targetTabId ?? this.state.activeTabId;
     const target = this.getTabById(tid);
     if (!target || nextMarkdown === target.currentMarkdown) return;
+    const deferDerived = nextMarkdown.length > DERIVED_METRICS_THROTTLE_BYTES;
     const nextTabs = this.state.tabs.map((tab) => {
       if (tab.tabId !== tid) return tab;
       const nextRevision = tab.revision + 1;
@@ -810,6 +966,14 @@ export class DocSessionStore {
       const hasDraft = (this.uncommittedDraftsByTab.get(tid)?.size ?? 0) > 0;
       const nextMtimeMs =
         matchesBaseline && tab.path && tab.diskMtimeMs !== null ? tab.diskMtimeMs : tab.mtimeMs;
+      let toc = tab.toc;
+      let stats = tab.stats;
+      if (!deferDerived) {
+        const computedToc = extractMarkdownToc(nextMarkdown);
+        const computedStats = computeWordStats(nextMarkdown);
+        toc = sameToc(tab.toc, computedToc) ? tab.toc : computedToc;
+        stats = sameWordStats(tab.stats, computedStats) ? tab.stats : computedStats;
+      }
       return {
         ...tab,
         currentMarkdown: nextMarkdown,
@@ -819,22 +983,86 @@ export class DocSessionStore {
         isDirty: !matchesBaseline || hasDraft,
         hasUncommittedDraft: hasDraft,
         richMutatedSinceSync: fromMode === 'rich' ? !matchesBaseline : tab.richMutatedSinceSync,
-        toc: extractMarkdownToc(nextMarkdown),
-        stats: computeWordStats(nextMarkdown),
+        toc,
+        stats,
       };
     });
     this.emit(this.composeStateWithTabs(this.state, nextTabs, this.state.activeTabId));
+    if (deferDerived) {
+      this.scheduleDerivedMetricsRecompute(tid);
+    } else {
+      this.cancelPendingDerivedMetrics(tid);
+    }
+  }
+
+  discardAllDirtyChanges(): { droppedTokens: string[]; nextActiveDocToken: string | null } {
+    const droppedTokens: string[] = [];
+    const keptTabs: OpenDocTab[] = [];
+    for (const tab of this.state.tabs) {
+      this.cancelPendingDerivedMetrics(tab.tabId);
+      if (!tab.isDirty) {
+        keptTabs.push(tab);
+        continue;
+      }
+      this.uncommittedDraftsByTab.delete(tab.tabId);
+      if (!tab.path || !tab.docToken) {
+        if (tab.docToken) droppedTokens.push(tab.docToken);
+        continue;
+      }
+      const nextRev = tab.revision + 1;
+      keptTabs.push({
+        ...tab,
+        orphanFileName: null,
+        currentMarkdown: tab.rawBaseline,
+        mtimeMs: tab.diskMtimeMs ?? tab.mtimeMs,
+        revision: nextRev,
+        savedRevision: nextRev,
+        isDirty: false,
+        hasUncommittedDraft: false,
+        richMutatedSinceSync: false,
+        toc: extractMarkdownToc(tab.rawBaseline),
+        stats: computeWordStats(tab.rawBaseline),
+      });
+    }
+    const nextSessionId = this.state.sessionId + 1;
+    if (keptTabs.length === 0) {
+      const fresh = this.buildEmptyTab('', 1);
+      this.emit(
+        this.composeStateWithTabs(
+          { ...this.state, sessionId: nextSessionId, statusNotice: null },
+          [fresh],
+          fresh.tabId,
+        ),
+      );
+      return { droppedTokens, nextActiveDocToken: null };
+    }
+    const nextActive =
+      keptTabs.find((t) => t.tabId === this.state.activeTabId) ?? keptTabs[keptTabs.length - 1];
+    this.emit(
+      this.composeStateWithTabs(
+        { ...this.state, sessionId: nextSessionId, statusNotice: null },
+        keptTabs,
+        nextActive.tabId,
+      ),
+    );
+    return { droppedTokens, nextActiveDocToken: nextActive.docToken };
   }
 
   switchMode(
     targetMode: EditorMode,
     serializedFromRich?: string,
     anchorLine = 1,
-    options?: { targetTabId?: string; statusNotice?: string | null },
+    options?: {
+      targetTabId?: string;
+      statusNotice?: string | null;
+      scrollRatio?: number;
+      anchorRatio?: number;
+    },
   ): void {
     const targetTabId = options?.targetTabId ?? this.state.activeTabId;
     const targetTab = this.getTabById(targetTabId);
     if (!targetTab || targetMode === targetTab.mode) return;
+    this.cancelPendingDerivedMetrics(targetTabId);
     const nextTabs = this.state.tabs.map((tab) => {
       if (tab.tabId !== targetTabId) return tab;
       let nextMarkdown = tab.currentMarkdown;
@@ -850,6 +1078,14 @@ export class DocSessionStore {
       const savedRevision = matchesBaseline ? tab.revision : tab.savedRevision;
       const hasDraft = (this.uncommittedDraftsByTab.get(targetTabId)?.size ?? 0) > 0;
       const safeLine = Math.max(1, anchorLine);
+      const safeScrollRatio =
+        typeof options?.scrollRatio === 'number' && Number.isFinite(options.scrollRatio)
+          ? Math.min(1, Math.max(0, options.scrollRatio))
+          : 0;
+      const safeAnchorRatio =
+        typeof options?.anchorRatio === 'number' && Number.isFinite(options.anchorRatio)
+          ? Math.min(1, Math.max(0, options.anchorRatio))
+          : undefined;
       return {
         ...tab,
         currentMarkdown: nextMarkdown,
@@ -859,7 +1095,13 @@ export class DocSessionStore {
         richMutatedSinceSync: false,
         mode: targetMode,
         anchorLine: safeLine,
-        viewState: createDefaultTabViewState(targetMode, safeLine, -1),
+        viewState: createDefaultTabViewState(
+          targetMode,
+          safeLine,
+          -1,
+          safeScrollRatio,
+          safeAnchorRatio,
+        ),
         toc: extractMarkdownToc(nextMarkdown),
         stats: computeWordStats(nextMarkdown),
       };
@@ -1141,6 +1383,12 @@ export class DocSessionStore {
     }
     const delSet = new Set(deletedDocTokens);
     const activeWasDeleted = Boolean(this.state.docToken && delSet.has(this.state.docToken));
+    for (const tab of this.state.tabs) {
+      if (tab.docToken && delSet.has(tab.docToken)) {
+        this.uncommittedDraftsByTab.delete(tab.tabId);
+        this.cancelPendingDerivedMetrics(tab.tabId);
+      }
+    }
     const remaining = this.state.tabs.filter((t) => !(t.docToken && delSet.has(t.docToken)));
 
     if (remaining.length === 0) {

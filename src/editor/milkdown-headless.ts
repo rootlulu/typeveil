@@ -41,7 +41,7 @@ import { COMMON_EDITOR_CONTENT_ATTRS } from './cm6-theme';
 import { CodeBlockCm6NodeView } from './codeblock-cm6-nodeview';
 import { HeadingLevelPicker } from './heading-picker';
 import { SafeHtmlNodeView } from './html-nodeview';
-import { sanitizeHtmlImageSrc, unwrapHtmlNodesForExport } from './html-sanitizer';
+import { sanitizeHtmlHref, sanitizeHtmlImageSrc, unwrapHtmlNodesForExport } from './html-sanitizer';
 import type { ImeAndInputGuard } from './ime-guard';
 import { SafeImageNodeView } from './image-nodeview';
 import { InlineLinkPopover } from './link-popover';
@@ -101,6 +101,7 @@ export type RichOrSourceCommand =
 export interface MilkdownHeadlessCallbacks {
   initialMarkdown: string;
   initialAnchorBlock?: number;
+  initialAnchorRatio?: number;
   initialPmPos?: number | null;
   initialScrollTop?: number;
   initialScrollRatio?: number;
@@ -112,6 +113,7 @@ export interface MilkdownHeadlessCallbacks {
   onPasteImageFile: (file: File) => void;
   onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
   onViewActivity?: () => void;
+  onSearchStatsChange?: (stats: { total: number; activeIndex: number }) => void;
 }
 
 export class MilkdownHeadlessController {
@@ -147,7 +149,7 @@ export class MilkdownHeadlessController {
     this.proseHost = proseHost;
     this.mountEl.appendChild(proseHost);
 
-    const popover = new InlineLinkPopover(this.mountEl);
+    const popover = new InlineLinkPopover(this.mountEl, this.callbacks.onDraftDirtyChange);
     this.popover = popover;
 
     const tableToolbar = new TableFloatingToolbar(this.mountEl);
@@ -158,7 +160,8 @@ export class MilkdownHeadlessController {
 
     const codeBlockViewPlugin = $view(
       codeBlockSchema.node,
-      () => (node, view, getPos) => new CodeBlockCm6NodeView(node, view, getPos),
+      () => (node, view, getPos, decorations, innerDecorations) =>
+        new CodeBlockCm6NodeView(node, view, getPos, decorations, innerDecorations),
     );
 
     const safeImageViewPlugin = $view(
@@ -191,9 +194,26 @@ export class MilkdownHeadlessController {
     const [mathInlineView, mathBlockView] = createMathViewPlugins(
       this.callbacks.imeGuard,
       this.mathDrafts,
+      this.callbacks.onDraftDirtyChange,
     );
 
     let lastHeadingHashBumpAt = 0;
+
+    const addTableRowShortcut: Parameters<typeof proseKeymap>[0][string] = (
+      state,
+      dispatch,
+      view,
+    ) => {
+      if (!isInTable(state)) return false;
+      // Typeveil table shortcut: Ctrl/Cmd+Enter inserts a new row below and focuses its first cell.
+      if (addRowAfter(state, dispatch)) {
+        if (view) {
+          goToNextCell(1)(view.state, view.dispatch);
+        }
+        return true;
+      }
+      return false;
+    };
 
     const blockquoteExitKeymap = $prose(() =>
       proseKeymap({
@@ -211,17 +231,8 @@ export class MilkdownHeadlessController {
           }
           return true;
         },
-        'Mod-Enter': (state, dispatch, view) => {
-          if (!isInTable(state)) return false;
-          // Typeveil table shortcut: Ctrl/Cmd+Enter inserts a new row below and focuses its first cell.
-          if (addRowAfter(state, dispatch)) {
-            if (view) {
-              goToNextCell(1)(view.state, view.dispatch);
-            }
-            return true;
-          }
-          return false;
-        },
+        'Mod-Enter': addTableRowShortcut,
+        'Ctrl-Enter': addTableRowShortcut,
         'Shift-Enter': (state, dispatch) => {
           if (!isInTable(state)) return false;
           const brType = state.schema.nodes.hardbreak;
@@ -563,7 +574,9 @@ export class MilkdownHeadlessController {
       });
     });
 
-    const searchPlugin = $prose(() => createProseMirrorSearchPlugin());
+    const searchPlugin = $prose(() =>
+      createProseMirrorSearchPlugin(this.callbacks.onSearchStatsChange),
+    );
 
     // GitHub-style Callout / Alert decorations (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`)
     const calloutPlugin = $prose(() => {
@@ -604,6 +617,7 @@ export class MilkdownHeadlessController {
           // Typeveil task list ergonomics: pressing Enter on a checked task `- [x] done|` creates
           // a NEW unchecked task `- [ ] |` instead of inheriting `checked: true`.
           if (!transactions.some((tr) => tr.docChanged)) return null;
+          if (transactions.some((tr) => Boolean(tr.getMeta('history$')))) return null;
           if (newState.doc.content.size <= oldState.doc.content.size) return null;
           const { $from, empty } = newState.selection;
           if (!empty || $from.parent.content.size !== 0) return null;
@@ -685,6 +699,15 @@ export class MilkdownHeadlessController {
                     void desktopApi.openExternalUrl(href);
                   }
                 }
+                return true;
+              }
+              return false;
+            },
+            auxclick: (_view, event) => {
+              const target = event.target instanceof HTMLElement ? event.target : null;
+              const anchor = target?.closest('a[href]');
+              if (anchor instanceof HTMLAnchorElement) {
+                event.preventDefault();
                 return true;
               }
               return false;
@@ -816,7 +839,10 @@ export class MilkdownHeadlessController {
     await editor.create();
     this.created = true;
     if (this.destroyed) {
-      await this.destroy();
+      this.editor = null;
+      await this.destroyMilkdownEditor(editor, true);
+      this.proseHost?.remove();
+      this.proseHost = null;
       return;
     }
 
@@ -864,10 +890,15 @@ export class MilkdownHeadlessController {
 
   private restoreInitialSelection(): void {
     if (!this.editor || this.destroyed) return;
-    const { initialPmPos, initialAnchorBlock } = this.callbacks;
+    const { initialPmPos, initialAnchorBlock, initialAnchorRatio } = this.callbacks;
+    const hasRatio =
+      typeof initialAnchorRatio === 'number' &&
+      Number.isFinite(initialAnchorRatio) &&
+      initialAnchorRatio > 0;
     if (
       (typeof initialPmPos !== 'number' || !Number.isFinite(initialPmPos) || initialPmPos <= 0) &&
-      (typeof initialAnchorBlock !== 'number' || initialAnchorBlock <= 1)
+      (typeof initialAnchorBlock !== 'number' || initialAnchorBlock <= 1) &&
+      !hasRatio
     ) {
       return;
     }
@@ -878,6 +909,21 @@ export class MilkdownHeadlessController {
         let targetPos: number | null = null;
         if (typeof initialPmPos === 'number' && Number.isFinite(initialPmPos) && initialPmPos >= 0) {
           targetPos = Math.max(0, Math.min(Math.floor(initialPmPos), doc.content.size));
+        } else if (hasRatio && doc.childCount > 0) {
+          const targetIdx = Math.max(
+            0,
+            Math.min(
+              Math.round(Math.min(1, Math.max(0, initialAnchorRatio!)) * (doc.childCount - 1)),
+              doc.childCount - 1,
+            ),
+          );
+          let found = 0;
+          doc.forEach((_child, offset, index) => {
+            if (index === targetIdx) {
+              found = offset;
+            }
+          });
+          targetPos = Math.min(found + 1, doc.content.size);
         } else if (typeof initialAnchorBlock === 'number' && initialAnchorBlock > 1) {
           const targetIdx = Math.max(0, Math.min(Math.floor(initialAnchorBlock) - 1, doc.childCount - 1));
           let found = 0;
@@ -906,14 +952,31 @@ export class MilkdownHeadlessController {
     const scrollRatio = this.callbacks.initialScrollRatio ?? 0;
 
     if (typeof scrollTop !== 'number' || !Number.isFinite(scrollTop) || scrollTop < 0) {
-      // Mode-switch approximation without saved pixel scrollTop: align target block if > 1.
-      const blockIdx = this.callbacks.initialAnchorBlock ?? 1;
-      if (blockIdx > 1 && this.proseHost) {
-        const prosemirrorRoot = this.proseHost.querySelector('.typeveil-prosemirror');
-        const children = prosemirrorRoot ? Array.from(prosemirrorRoot.children) : [];
-        const el = children[Math.min(blockIdx - 1, Math.max(0, children.length - 1))];
-        if (el instanceof HTMLElement) {
-          el.scrollIntoView({ block: 'start' });
+      if (scrollRatio > 0) {
+        const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+        if (maxScroll > 0) {
+          this.restoringScroll = true;
+          viewport.scrollTop = Math.round(maxScroll * Math.min(1, Math.max(0, scrollRatio)));
+          requestAnimationFrame(() => {
+            this.restoringScroll = false;
+          });
+          return;
+        }
+      }
+      // Mode-switch approximation without saved pixel scrollTop: align target block via ratio or block index.
+      const prosemirrorRoot = this.proseHost?.querySelector('.typeveil-prosemirror');
+      const children = prosemirrorRoot ? Array.from(prosemirrorRoot.children) : [];
+      if (children.length > 0) {
+        const ratio = this.callbacks.initialAnchorRatio;
+        const targetIdx =
+          typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0
+            ? Math.min(Math.round(Math.min(1, ratio) * (children.length - 1)), children.length - 1)
+            : Math.min(Math.max(0, (this.callbacks.initialAnchorBlock ?? 1) - 1), children.length - 1);
+        if (targetIdx > 0) {
+          const el = children[targetIdx];
+          if (el instanceof HTMLElement) {
+            el.scrollIntoView({ block: 'start' });
+          }
         }
       }
       return;
@@ -1097,6 +1160,50 @@ export class MilkdownHeadlessController {
     );
   }
 
+  getModeSwitchAnchor(): {
+    blockRatio: number;
+    blockFirstLineText: string;
+    lineOffsetInBlock: number;
+    scrollRatio: number;
+  } {
+    const vp = this.mountEl.parentElement;
+    const scrollTop = vp ? Math.max(0, vp.scrollTop) : 0;
+    const maxScroll = vp ? Math.max(0, vp.scrollHeight - vp.clientHeight) : 0;
+    const scrollRatio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
+    if (!this.editor || this.destroyed) {
+      return { blockRatio: 0, blockFirstLineText: '', lineOffsetInBlock: 0, scrollRatio };
+    }
+    return this.editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const { doc, selection } = view.state;
+      const { $from } = selection;
+      const topIndex = $from.index(0);
+      const blockRatio =
+        doc.childCount > 1 ? Math.min(1, Math.max(0, topIndex / (doc.childCount - 1))) : 0;
+      const topNode = doc.childCount > 0 ? doc.child(Math.min(topIndex, doc.childCount - 1)) : null;
+      const rawText = topNode ? topNode.textContent : '';
+      const firstLine =
+        rawText
+          .split('\n')
+          .map((l) => l.trim())
+          .find((l) => l.length > 0) ?? '';
+      let lineOffsetInBlock = 0;
+      if (topNode && $from.depth >= 1) {
+        const blockStart = $from.start(1);
+        if (selection.from > blockStart) {
+          const beforeText = doc.textBetween(blockStart, selection.from, '\n');
+          lineOffsetInBlock = beforeText.split('\n').length - 1;
+        }
+      }
+      return {
+        blockRatio,
+        blockFirstLineText: firstLine.slice(0, 80),
+        lineOffsetInBlock,
+        scrollRatio,
+      };
+    });
+  }
+
   getApproxBlockIndex(): number {
     if (!this.editor || this.destroyed) return 1;
     return this.editor.action((ctx) => {
@@ -1110,7 +1217,7 @@ export class MilkdownHeadlessController {
   private getMarkdownHeadingElements(): HTMLElement[] {
     if (!this.proseHost) return [];
     return Array.from(this.proseHost.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).filter(
-      (el) => !el.closest('[data-typeveil-html-node]'),
+      (el) => !el.closest('[data-typeveil-html-node]') && (el.textContent?.trim().length ?? 0) > 0,
     );
   }
 
@@ -1128,6 +1235,9 @@ export class MilkdownHeadlessController {
     const cursorPos = view.state.selection.head;
     view.state.doc.descendants((node, pos) => {
       if (node.type.name === 'heading') {
+        if (node.textContent.trim().length === 0) {
+          return false;
+        }
         if (pos <= cursorPos) {
           headingIdx = current;
         }
@@ -1242,7 +1352,9 @@ export class MilkdownHeadlessController {
       case 'table_del_row':
       case 'table_add_col':
       case 'table_del_col':
-        this.tableToolbar?.runQuickAction(action);
+        this.editor.action((ctx) => {
+          this.tableToolbar?.runQuickAction(ctx.get(editorViewCtx), action);
+        });
         break;
     }
     if (action !== 'link') {
@@ -1294,27 +1406,57 @@ export class MilkdownHeadlessController {
     this.editor.action((ctx) => {
       const view = ctx.get(editorViewCtx);
       const linkType = linkSchema.type(ctx);
-      const { from, to, empty } = view.state.selection;
+      const { from, to, empty, $from } = view.state.selection;
+      if ($from.parent.type.spec.code || !$from.parent.type.allowsMarkType(linkType)) {
+        return;
+      }
       if (empty) {
+        if ($from.marks().some((m) => m.type === linkType)) {
+          this.popover?.inspectSelection(view, linkType, true);
+          return;
+        }
         const label = '链接文字';
         const textNode = view.state.schema.text(label, [linkType.create({ href: 'https://' })]);
         let tr = view.state.tr.replaceSelectionWith(textNode, false);
-        tr = tr.setSelection(TextSelection.create(tr.doc, from + 1));
+        const targetPos = Math.min(from + 1, tr.doc.content.size);
+        tr = tr.setSelection(TextSelection.near(tr.doc.resolve(targetPos)));
         view.dispatch(tr);
       } else {
         let existingHref = 'https://';
-        view.state.doc.nodesBetween(from, to, (node) => {
+        let existingTitle: string | null = null;
+        const textblockRanges: Array<{ from: number; to: number }> = [];
+        view.state.doc.nodesBetween(from, to, (node, pos) => {
+          if (node.isTextblock) {
+            if (!node.type.spec.code && node.type.allowsMarkType(linkType)) {
+              const rFrom = Math.max(from, pos + 1);
+              const rTo = Math.min(to, pos + node.nodeSize - 1);
+              if (rFrom < rTo) {
+                textblockRanges.push({ from: rFrom, to: rTo });
+              }
+            }
+            return true;
+          }
           if (existingHref === 'https://' && node.isText) {
             const m = node.marks.find((mk) => mk.type === linkType);
             if (m && typeof m.attrs.href === 'string' && m.attrs.href.trim()) {
               existingHref = m.attrs.href;
+              if (typeof m.attrs.title === 'string') existingTitle = m.attrs.title;
             }
           }
+          return true;
         });
-        let tr = view.state.tr
-          .removeMark(from, to, linkType)
-          .addMark(from, to, linkType.create({ href: existingHref }));
-        tr = tr.setSelection(TextSelection.create(tr.doc, from + 1));
+        if (textblockRanges.length === 0) return;
+        const attrs =
+          existingTitle !== null
+            ? { href: existingHref, title: existingTitle }
+            : { href: existingHref };
+        const linkMark = linkType.create(attrs);
+        let tr = view.state.tr;
+        for (const r of textblockRanges) {
+          tr = tr.removeMark(r.from, r.to, linkType).addMark(r.from, r.to, linkMark);
+        }
+        const caretTarget = Math.min(textblockRanges[0].from + 1, tr.doc.content.size);
+        tr = tr.setSelection(TextSelection.near(tr.doc.resolve(caretTarget)));
         view.dispatch(tr);
       }
       if (this.popover) {
@@ -1353,8 +1495,12 @@ export class MilkdownHeadlessController {
     );
     imgs.forEach((img) => {
       const raw = img.getAttribute('data-raw-src') || '';
-      if (raw) {
-        img.src = resolveMdAssetUrl(raw, this.callbacks.getDocToken());
+      if (!raw) return;
+      const approved = sanitizeHtmlImageSrc(raw);
+      if (approved) {
+        img.src = resolveMdAssetUrl(approved, this.callbacks.getDocToken());
+      } else {
+        img.removeAttribute('src');
       }
     });
   }
@@ -1443,6 +1589,18 @@ export class MilkdownHeadlessController {
       node.replaceWith(div);
     }
 
+    const anchors = Array.from(clone.querySelectorAll<HTMLAnchorElement>('a[href]'));
+    for (const anchor of anchors) {
+      const rawHref = anchor.getAttribute('href') || '';
+      const safeHref = sanitizeHtmlHref(rawHref);
+      if (safeHref) {
+        anchor.setAttribute('href', safeHref);
+        anchor.setAttribute('rel', 'noopener noreferrer');
+      } else {
+        anchor.removeAttribute('href');
+      }
+    }
+
     const imgNodes = Array.from(clone.querySelectorAll<HTMLImageElement>('img[data-raw-src]'));
     const relPaths = imgNodes
       .map((img) => img.getAttribute('data-raw-src') || '')
@@ -1483,6 +1641,43 @@ export class MilkdownHeadlessController {
     }
   }
 
+  private async destroyMilkdownEditor(ed: Editor, created: boolean): Promise<void> {
+    const destroyProseViewFallback = () => {
+      try {
+        ed.action((ctx) => {
+          ctx.get(editorViewCtx)?.destroy();
+        });
+      } catch {
+        // `editorViewCtx` may not be injected yet or may already be destroyed.
+      }
+    };
+
+    if (!created) {
+      // Milkdown 7.23.1 remains in `OnCreate` after a failed `create()` and `ed.destroy()` loops forever;
+      // destroy any partially mounted ProseMirror view synchronously instead.
+      destroyProseViewFallback();
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    try {
+      const destroyPromise = ed.destroy().catch(() => {});
+      const timeoutPromise = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, 500);
+      });
+      await Promise.race([destroyPromise, timeoutPromise]);
+      if (timedOut) {
+        destroyProseViewFallback();
+      }
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   async destroy(): Promise<void> {
     if (this.destroyed && !this.editor && !this.proseHost) return;
     this.destroyed = true;
@@ -1507,28 +1702,7 @@ export class MilkdownHeadlessController {
       if (this.editor) {
         const ed = this.editor;
         this.editor = null;
-        if (!this.created) {
-          // Milkdown 7.23.1 remains in `OnCreate` after a failed `create()` and `ed.destroy()` loops forever;
-          // destroy any partially mounted ProseMirror view synchronously instead.
-          try {
-            ed.action((ctx) => {
-              ctx.get(editorViewCtx)?.destroy();
-            });
-          } catch {
-            // `editorViewCtx` may not be injected yet when create() failed early.
-          }
-        } else {
-          let timer: ReturnType<typeof setTimeout> | null = null;
-          try {
-            const destroyPromise = ed.destroy().catch(() => {});
-            const timeoutPromise = new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, 500);
-            });
-            await Promise.race([destroyPromise, timeoutPromise]);
-          } finally {
-            if (timer !== null) clearTimeout(timer);
-          }
-        }
+        await this.destroyMilkdownEditor(ed, this.created);
       }
     } finally {
       this.proseHost?.remove();

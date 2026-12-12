@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
+import { ESCAPE_PRIORITY, useEscapeLayer } from './modal-layer';
 
 interface FindReplaceBarProps {
   open: boolean;
@@ -19,7 +20,7 @@ interface FindReplaceBarProps {
   onClose: () => void;
 }
 
-export function FindReplaceBar({
+export const FindReplaceBar = memo(function FindReplaceBar({
   open,
   showReplace,
   query,
@@ -46,17 +47,7 @@ export function FindReplaceBar({
     }
   }, [open, focusTrigger]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, open]);
+  useEscapeLayer(open, ESCAPE_PRIORITY.FIND_BAR, onClose);
 
   if (!open) return null;
 
@@ -67,16 +58,7 @@ export function FindReplaceBar({
       : `${activeIndex + 1} / ${totalMatches}`;
 
   return (
-    <div
-      className="find-replace-bar"
-      data-testid="find-replace-bar"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          onClose();
-        }
-      }}
-    >
+    <div className="find-replace-bar" data-testid="find-replace-bar">
       <div className="find-row">
         <button
           type="button"
@@ -188,4 +170,4 @@ export function FindReplaceBar({
       )}
     </div>
   );
-}
+});

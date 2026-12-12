@@ -227,11 +227,16 @@ function stripCssComments(input: string): string {
     const ch = input[i];
     if (quote) {
       if (ch === '\\' && i + 1 < input.length) {
-        out += ch + input[i + 1];
-        i += 2;
+        if (input[i + 1] === '\r' && input[i + 2] === '\n') {
+          out += '\\\r\n';
+          i += 3;
+        } else {
+          out += ch + input[i + 1];
+          i += 2;
+        }
         continue;
       }
-      if (ch === quote) quote = '';
+      if (ch === quote || ch === '\n' || ch === '\r' || ch === '\f') quote = '';
       out += ch;
       i++;
       continue;
@@ -263,10 +268,14 @@ function hasUnquotedBackslash(input: string): boolean {
     const ch = input[i];
     if (quote) {
       if (ch === '\\') {
-        i++;
+        if (input[i + 1] === '\r' && input[i + 2] === '\n') {
+          i += 2;
+        } else {
+          i++;
+        }
         continue;
       }
-      if (ch === quote) quote = '';
+      if (ch === quote || ch === '\n' || ch === '\r' || ch === '\f') quote = '';
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -285,18 +294,38 @@ function isSafeInlineCssUrl(rawInner: string): boolean {
     (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
       ? trimmed.slice(1, -1).trim()
       : trimmed;
-  if (!unquoted || unquoted.includes('\\')) return false;
+  if (
+    !unquoted ||
+    unquoted.includes('\\') ||
+    unquoted.includes('"') ||
+    unquoted.includes("'") ||
+    /[\u0000-\u001f\u007f]/.test(unquoted)
+  ) {
+    return false;
+  }
   if (unquoted.startsWith('#')) return true;
   const lower = unquoted.toLowerCase();
-  return (
+  if (
     lower.startsWith('data:font/') ||
     lower.startsWith('data:application/font') ||
-    lower.startsWith('data:application/x-font') ||
-    lower.startsWith('data:image/')
-  );
+    lower.startsWith('data:application/x-font')
+  ) {
+    return true;
+  }
+  return /^data:image\/(?:png|jpe?g|gif|webp|avif)[;,]/.test(lower);
 }
 
 function filterCssImportsAndUrls(input: string): string {
+  let cur = filterCssImportsAndUrlsOnce(input);
+  for (let pass = 0; pass < 3; pass++) {
+    const next = filterCssImportsAndUrlsOnce(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function filterCssImportsAndUrlsOnce(input: string): string {
   let out = '';
   let i = 0;
   let quote = '';
@@ -306,11 +335,16 @@ function filterCssImportsAndUrls(input: string): string {
     const ch = input[i];
     if (quote) {
       if (ch === '\\' && i + 1 < input.length) {
-        out += ch + input[i + 1];
-        i += 2;
+        if (input[i + 1] === '\r' && input[i + 2] === '\n') {
+          out += '\\\r\n';
+          i += 3;
+        } else {
+          out += ch + input[i + 1];
+          i += 2;
+        }
         continue;
       }
-      if (ch === quote) quote = '';
+      if (ch === quote || ch === '\n' || ch === '\r' || ch === '\f') quote = '';
       out += ch;
       i++;
       continue;
@@ -334,10 +368,10 @@ function filterCssImportsAndUrls(input: string): string {
         const c = input[i];
         if (innerQ) {
           if (c === '\\') {
-            i += 2;
+            i += input[i + 1] === '\r' && input[i + 2] === '\n' ? 3 : 2;
             continue;
           }
-          if (c === innerQ) innerQ = '';
+          if (c === innerQ || c === '\n' || c === '\r' || c === '\f') innerQ = '';
           i++;
           continue;
         }
@@ -360,6 +394,7 @@ function filterCssImportsAndUrls(input: string): string {
         }
         i++;
       }
+      out += ' ';
       continue;
     }
 
@@ -383,10 +418,10 @@ function filterCssImportsAndUrls(input: string): string {
           const c = input[k];
           if (uq) {
             if (c === '\\') {
-              k += 2;
+              k += input[k + 1] === '\r' && input[k + 2] === '\n' ? 3 : 2;
               continue;
             }
-            if (c === uq) uq = '';
+            if (c === uq || c === '\n' || c === '\r' || c === '\f') uq = '';
             k++;
             continue;
           }
@@ -416,10 +451,10 @@ function filterCssImportsAndUrls(input: string): string {
           const c = input[k];
           if (uq) {
             if (c === '\\') {
-              k += 2;
+              k += input[k + 1] === '\r' && input[k + 2] === '\n' ? 3 : 2;
               continue;
             }
-            if (c === uq) uq = '';
+            if (c === uq || c === '\n' || c === '\r' || c === '\f') uq = '';
             k++;
             continue;
           }
@@ -463,8 +498,42 @@ export function sanitizeCustomCssStrict(raw: string): string {
 
 export function sanitizeExportStylesheetText(raw: string): string {
   const withoutComments = stripCssComments(raw);
+  if (hasUnquotedBackslash(withoutComments)) {
+    return '/* css-escape-blocked */';
+  }
   const filtered = filterCssImportsAndUrls(withoutComments);
   return filtered.replace(/<\/style/gi, '/* style-close-blocked */');
+}
+
+export function normalizeSafeRelativeAssetSegments(rawSrc: string): string[] | null {
+  if (!rawSrc) return null;
+  const noQuery = rawSrc.split(/[?#]/, 1)[0];
+  const cleaned = noQuery.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!cleaned || cleaned.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) {
+    return null;
+  }
+  const encodedSegments: string[] = [];
+  for (const seg of cleaned.split('/')) {
+    if (!seg || seg === '.') continue;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (
+      !decoded ||
+      decoded === '.' ||
+      decoded === '..' ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      decoded.includes('\0')
+    ) {
+      return null;
+    }
+    encodedSegments.push(encodeURIComponent(decoded));
+  }
+  return encodedSegments.length > 0 ? encodedSegments : null;
 }
 
 export function resolveMdAssetUrl(rawSrc: string, docToken: string | null): string {
@@ -475,22 +544,10 @@ export function resolveMdAssetUrl(rawSrc: string, docToken: string | null): stri
   if (!isTauriRuntime()) {
     return mockAssetMap.get(rawSrc) ?? rawSrc;
   }
-  if (!docToken) return rawSrc;
-  const noQuery = rawSrc.split(/[?#]/, 1)[0];
-  const cleaned = noQuery.replace(/\\/g, '/').replace(/^\.\//, '');
-  if (!cleaned || cleaned.startsWith('/') || cleaned.split('/').includes('..')) {
-    return '';
-  }
-  const encodedPath = cleaned
-    .split('/')
-    .map((seg) => {
-      try {
-        return encodeURIComponent(decodeURIComponent(seg));
-      } catch {
-        return encodeURIComponent(seg);
-      }
-    })
-    .join('/');
+  if (!docToken) return '';
+  const encodedSegments = normalizeSafeRelativeAssetSegments(rawSrc);
+  if (!encodedSegments) return '';
+  const encodedPath = encodedSegments.join('/');
   if (isWindowsPlatform()) {
     return `http://mdasset.localhost/${docToken}/${encodedPath}`;
   }

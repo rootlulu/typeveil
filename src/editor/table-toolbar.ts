@@ -94,8 +94,8 @@ export class TableFloatingToolbar {
       '<rect x="2" y="5.5" width="9" height="8" rx="1" stroke="currentColor" stroke-width="1.2"/><path d="M2 9.5h9M13.5 2.5v4M11.5 4.5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
       () => {
         if (!this.view || !isInTable(this.view.state)) return;
-        const rect = selectedRect(this.view.state);
-        if (rect.top === 0) return;
+        const rect = this.safeSelectedRect(this.view.state);
+        if (!rect || rect.top === 0) return;
         addRowBefore(this.view.state, this.view.dispatch);
         this.syncPosition(this.view);
       },
@@ -118,8 +118,8 @@ export class TableFloatingToolbar {
       '<rect x="2" y="2.5" width="9" height="11" rx="1" stroke="currentColor" stroke-width="1.2"/><path d="M2 8h9M11.5 9h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
       () => {
         if (!this.view || !isInTable(this.view.state)) return;
-        const rect = selectedRect(this.view.state);
-        if (rect.top === 0) return;
+        const rect = this.safeSelectedRect(this.view.state);
+        if (!rect || rect.top === 0) return;
         deleteRow(this.view.state, this.view.dispatch);
         this.syncPosition(this.view);
       },
@@ -153,7 +153,8 @@ export class TableFloatingToolbar {
       '<rect x="2" y="2.5" width="9" height="11" rx="1" stroke="currentColor" stroke-width="1.2"/><path d="M6.5 2.5v11M11.5 9h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
       () => {
         if (!this.view || !isInTable(this.view.state)) return;
-        const rect = selectedRect(this.view.state);
+        const rect = this.safeSelectedRect(this.view.state);
+        if (!rect) return;
         if (rect.map.width <= 1) {
           deleteTable(this.view.state, this.view.dispatch);
           this.hide();
@@ -195,6 +196,14 @@ export class TableFloatingToolbar {
     hostContainer.appendChild(this.el);
   }
 
+  private safeSelectedRect(state: ProseEditorView['state']) {
+    try {
+      return selectedRect(state);
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Milkdown GFM serializes column alignment from row 0 (`table_header`).
    * Updating row 0 + all body cells in the selected column range in a single transaction
@@ -203,7 +212,8 @@ export class TableFloatingToolbar {
   private applyColumnAlignment(alignment: 'left' | 'center' | 'right'): void {
     if (!this.view || !isInTable(this.view.state)) return;
     const { state } = this.view;
-    const rect = selectedRect(state);
+    const rect = this.safeSelectedRect(state);
+    if (!rect) return;
     const seenCellRelPos = new Set<number>();
     let tr = state.tr;
 
@@ -236,10 +246,8 @@ export class TableFloatingToolbar {
       return;
     }
 
-    let rect;
-    try {
-      rect = selectedRect(view.state);
-    } catch {
+    const rect = this.safeSelectedRect(view.state);
+    if (!rect) {
       this.hide();
       return;
     }
@@ -276,29 +284,34 @@ export class TableFloatingToolbar {
     this.el.hidden = false;
   }
 
-  runQuickAction(action: 'table_add_row' | 'table_del_row' | 'table_add_col' | 'table_del_col'): void {
-    if (!this.view || !isInTable(this.view.state)) return;
-    const rect = selectedRect(this.view.state);
+  runQuickAction(
+    view: ProseEditorView,
+    action: 'table_add_row' | 'table_del_row' | 'table_add_col' | 'table_del_col',
+  ): void {
+    this.view = view;
+    if (!isInTable(view.state)) return;
+    const rect = this.safeSelectedRect(view.state);
+    if (!rect) return;
     switch (action) {
       case 'table_add_row':
-        addRowAfter(this.view.state, this.view.dispatch);
+        addRowAfter(view.state, view.dispatch);
         break;
       case 'table_del_row':
-        if (rect.top > 0) deleteRow(this.view.state, this.view.dispatch);
+        if (rect.top > 0) deleteRow(view.state, view.dispatch);
         break;
       case 'table_add_col':
-        addColumnAfter(this.view.state, this.view.dispatch);
+        addColumnAfter(view.state, view.dispatch);
         break;
       case 'table_del_col':
         if (rect.map.width <= 1) {
-          deleteTable(this.view.state, this.view.dispatch);
+          deleteTable(view.state, view.dispatch);
           this.hide();
           return;
         }
-        deleteColumn(this.view.state, this.view.dispatch);
+        deleteColumn(view.state, view.dispatch);
         break;
     }
-    this.syncPosition(this.view);
+    this.syncPosition(view);
   }
 
   hide(): void {

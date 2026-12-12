@@ -47,6 +47,7 @@ export interface SourceCm6Callbacks {
   onActiveLineChange: (line: number) => void;
   onViewActivity?: () => void;
   onPasteImageFile?: (file: File) => void;
+  onSearchStatsChange?: (stats: { total: number; activeIndex: number }) => void;
 }
 
 export class SourceCm6Controller {
@@ -59,6 +60,7 @@ export class SourceCm6Controller {
   private suppressScrollSyncUntil = 0;
   private detachKeyListener: (() => void) | null = null;
   private detachMarginDrag: (() => void) | null = null;
+  private pendingDocSync = false;
   private destroyed = false;
 
   constructor(mountEl: HTMLElement, callbacks: SourceCm6Callbacks) {
@@ -92,12 +94,29 @@ export class SourceCm6Controller {
         EditorView.updateListener.of((update) => {
           if (this.destroyed) return;
           if (update.docChanged) {
-            callbacks.imeGuard.runWhenSettled(() => {
-              if (!this.destroyed) {
-                callbacks.onUserMarkdownChange(this.view.state.doc.toString());
-                callbacks.onActiveLineChange(this.getCurrentLine());
+            const searchField = update.state.field(cmSearchField, false);
+            if (searchField?.spec.query && callbacks.onSearchStatsChange) {
+              const prevSearch = update.startState.field(cmSearchField, false);
+              if (
+                searchField.matches.length !== prevSearch?.matches.length ||
+                searchField.spec.activeIndex !== prevSearch?.spec.activeIndex
+              ) {
+                callbacks.onSearchStatsChange({
+                  total: searchField.matches.length,
+                  activeIndex: searchField.spec.activeIndex,
+                });
               }
-            });
+            }
+            if (!this.pendingDocSync) {
+              this.pendingDocSync = true;
+              callbacks.imeGuard.runWhenSettled(() => {
+                this.pendingDocSync = false;
+                if (!this.destroyed) {
+                  callbacks.onUserMarkdownChange(this.view.state.doc.toString());
+                  callbacks.onActiveLineChange(this.getCurrentLine());
+                }
+              });
+            }
           } else if (update.selectionSet) {
             const line = update.state.doc.lineAt(update.state.selection.main.head).number;
             callbacks.onActiveLineChange(line);
@@ -286,8 +305,14 @@ export class SourceCm6Controller {
   }
 
   getCurrentLine(): number {
+    if (this.destroyed) return 1;
     const head = this.view.state.selection.main.head;
     return this.view.state.doc.lineAt(head).number;
+  }
+
+  getTotalLines(): number {
+    if (this.destroyed) return 1;
+    return Math.max(1, this.view.state.doc.lines);
   }
 
   private focusWithoutScroll(): void {

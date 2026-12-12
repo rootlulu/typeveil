@@ -2,6 +2,7 @@ import type { Node as ProseNode } from '@milkdown/kit/prose/model';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
 import { resolveMdAssetUrl } from '../bridge/tauri-api';
+import { sanitizeHtmlImageSrc } from './html-sanitizer';
 import type { MathDraftRegistry } from './math-plugin';
 
 /**
@@ -26,6 +27,8 @@ export class SafeImageNodeView implements NodeView {
   private reportedDraftDirty = false;
   private unregisterDraft: (() => void) | null = null;
   private editing = false;
+  private editingOwnerNode: ProseNode | null = null;
+  private destroyed = false;
   private onOutsideDown: (e: MouseEvent) => void;
 
   constructor(
@@ -181,7 +184,9 @@ export class SafeImageNodeView implements NodeView {
   }
 
   private openEditor(): void {
+    if (this.destroyed) return;
     this.editing = true;
+    this.editingOwnerNode = this.node;
     this.dom.classList.add('selected');
     this.altInput.value = String(this.node.attrs.alt || '');
     this.srcInput.value = String(this.node.attrs.src || '');
@@ -191,22 +196,32 @@ export class SafeImageNodeView implements NodeView {
 
   private closeEditor(refocusEditor: boolean): void {
     this.editing = false;
+    this.editingOwnerNode = null;
     this.setReportedDraftDirty(false);
     this.dom.classList.remove('selected');
     this.editorBar.hidden = true;
-    if (refocusEditor) {
+    if (refocusEditor && !this.destroyed) {
       this.view.focus();
     }
   }
 
   private commitChanges(refocusEditor = true): void {
+    if (this.destroyed) return;
     const pos = this.getPos();
+    const owner = this.editingOwnerNode;
     const nextAlt = this.altInput.value;
     const nextSrc = this.srcInput.value.trim();
-    this.closeEditor(false);
-    if (typeof pos !== 'number') return;
+    if (typeof pos !== 'number') {
+      this.closeEditor(false);
+      return;
+    }
+    const liveNode = this.view.state.doc.nodeAt(pos);
+    if (owner && liveNode !== owner) {
+      this.closeEditor(refocusEditor);
+      return;
+    }
     if (!nextSrc) {
-      this.deleteImage();
+      this.deleteImage(refocusEditor);
       return;
     }
     if (nextAlt !== String(this.node.attrs.alt || '') || nextSrc !== String(this.node.attrs.src || '')) {
@@ -217,20 +232,21 @@ export class SafeImageNodeView implements NodeView {
       });
       this.view.dispatch(tr);
     }
-    if (refocusEditor) {
-      this.view.focus();
-    }
+    this.closeEditor(refocusEditor);
   }
 
-  private deleteImage(): void {
+  private deleteImage(refocusEditor = true): void {
+    if (this.destroyed) return;
     const pos = this.getPos();
-    this.closeEditor(false);
-    if (typeof pos !== 'number') return;
+    if (typeof pos !== 'number') {
+      this.closeEditor(false);
+      return;
+    }
     const tr = this.view.state.tr.delete(pos, pos + this.node.nodeSize);
     const safePos = Math.min(pos, tr.doc.content.size);
     tr.setSelection(TextSelection.near(tr.doc.resolve(safePos)));
     this.view.dispatch(tr);
-    this.view.focus();
+    this.closeEditor(refocusEditor);
   }
 
   private syncDomAttrs(node: ProseNode): void {
@@ -244,9 +260,21 @@ export class SafeImageNodeView implements NodeView {
     } else {
       this.img.removeAttribute('title');
     }
-    this.img.hidden = false;
-    this.errorBox.hidden = true;
-    this.img.src = resolveMdAssetUrl(rawSrc, this.getDocToken());
+    const approvedSrc = rawSrc ? sanitizeHtmlImageSrc(rawSrc) : null;
+    if (approvedSrc) {
+      this.img.hidden = false;
+      this.errorBox.hidden = true;
+      this.img.src = resolveMdAssetUrl(approvedSrc, this.getDocToken());
+    } else if (rawSrc) {
+      this.img.removeAttribute('src');
+      this.img.hidden = true;
+      this.errorBox.textContent = `已阻止不安全图片地址（点击编辑路径）：${rawSrc}`;
+      this.errorBox.hidden = false;
+    } else {
+      this.img.removeAttribute('src');
+      this.img.hidden = false;
+      this.errorBox.hidden = true;
+    }
     if (!this.editing) {
       this.altInput.value = alt;
       this.srcInput.value = rawSrc;
@@ -279,7 +307,15 @@ export class SafeImageNodeView implements NodeView {
 
   update(node: ProseNode): boolean {
     if (node.type !== this.node.type) return false;
+    const externalReplace = this.editing && this.editingOwnerNode !== null && node !== this.editingOwnerNode;
     this.node = node;
+    if (externalReplace) {
+      // External Undo/Redo replaced this image node: reset stale inputs so outside-click never overwrites Undo.
+      this.editingOwnerNode = node;
+      this.altInput.value = String(node.attrs.alt || '');
+      this.srcInput.value = String(node.attrs.src || '');
+      this.setReportedDraftDirty(false);
+    }
     this.syncDomAttrs(node);
     return true;
   }
@@ -289,6 +325,9 @@ export class SafeImageNodeView implements NodeView {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.editing = false;
+    this.editingOwnerNode = null;
     this.setReportedDraftDirty(false);
     this.unregisterDraft?.();
     this.unregisterDraft = null;

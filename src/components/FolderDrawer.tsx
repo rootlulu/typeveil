@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { desktopApi, type DirEntryItem } from '../bridge/tauri-api';
 import { normalizeFsPath, normalizeFsPathForMatch, type OpenDocTab } from '../store/doc-session';
 import {
@@ -14,6 +14,7 @@ import {
   IconSearch,
   IconTrash,
 } from './Icons';
+import { ESCAPE_PRIORITY, useEscapeLayer } from './modal-layer';
 
 interface FolderDrawerProps {
   open: boolean;
@@ -43,7 +44,7 @@ interface TreeContextMenuState {
   isRoot: boolean;
 }
 
-export function FolderDrawer({
+export const FolderDrawer = memo(function FolderDrawer({
   open,
   width,
   workspaceDir,
@@ -77,6 +78,9 @@ export function FolderDrawer({
   const createSubmittingRef = useRef(false);
   const renameSubmittingRef = useRef(false);
   const treeMenuRef = useRef<HTMLDivElement | null>(null);
+  const workspaceGenRef = useRef(0);
+  const refreshInFlightGenRef = useRef<number | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const expandedDirsRef = useRef(expandedDirs);
   expandedDirsRef.current = expandedDirs;
   const creatingTargetRef = useRef(creatingTarget);
@@ -86,9 +90,18 @@ export function FolderDrawer({
   const workspaceDirRef = useRef(workspaceDir);
   workspaceDirRef.current = workspaceDir;
 
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
   const loadDirEntries = useCallback(async (dirPath: string) => {
+    const gen = workspaceGenRef.current;
     try {
       const list = await desktopApi.listWorkspaceDir(dirPath);
+      if (gen !== workspaceGenRef.current) return;
       setChildrenByDir((prev) => {
         const existing = prev[dirPath];
         if (
@@ -106,6 +119,7 @@ export function FolderDrawer({
         return { ...prev, [dirPath]: list };
       });
     } catch {
+      if (gen !== workspaceGenRef.current) return;
       setChildrenByDir((prev) => {
         if (!(dirPath in prev)) return prev;
         const next = { ...prev };
@@ -123,26 +137,41 @@ export function FolderDrawer({
     }
   }, []);
 
-  const refreshExpandedTree = useCallback(async () => {
+  const refreshExpandedTree = useCallback(async (force = false) => {
     if (!workspaceDir) return;
-    const dirsToLoad = [workspaceDir, ...Array.from(expandedDirsRef.current)];
-    await Promise.all(dirsToLoad.map((d) => loadDirEntries(d)));
+    const gen = workspaceGenRef.current;
+    if (!force && refreshInFlightGenRef.current === gen) return;
+    refreshInFlightGenRef.current = gen;
+    try {
+      const dirsToLoad = [workspaceDir, ...Array.from(expandedDirsRef.current)];
+      await Promise.all(dirsToLoad.map((d) => loadDirEntries(d)));
+    } finally {
+      if (refreshInFlightGenRef.current === gen) {
+        refreshInFlightGenRef.current = null;
+      }
+    }
   }, [loadDirEntries, workspaceDir]);
 
   useEffect(() => {
+    workspaceGenRef.current += 1;
+    expandedDirsRef.current = new Set();
     setExpandedDirs(new Set());
     setChildrenByDir({});
+    setFileFilter('');
     setCreatingTarget(null);
     setRenamingPath(null);
     setTreeMenu(null);
+  }, [workspaceDir]);
+
+  useEffect(() => {
     if (open && workspaceDir) {
-      void loadDirEntries(workspaceDir);
+      void refreshExpandedTree(true);
     }
-  }, [workspaceDir, open, loadDirEntries]);
+  }, [open, workspaceDir, refreshExpandedTree]);
 
   useEffect(() => {
     if (open && workspaceDir && refreshSeq > 0) {
-      void refreshExpandedTree();
+      void refreshExpandedTree(true);
     }
   }, [open, refreshExpandedTree, refreshSeq, workspaceDir]);
 
@@ -153,16 +182,12 @@ export function FolderDrawer({
       if (document.hidden || creatingTargetRef.current || renamingPathRef.current) return;
       void refreshExpandedTree();
     };
-    const onFocus = () => void refreshExpandedTree();
-    const onVisibility = () => {
-      if (!document.hidden) void refreshExpandedTree();
-    };
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', syncIfIdle);
+    document.addEventListener('visibilitychange', syncIfIdle);
     const interval = window.setInterval(syncIfIdle, 2500);
     return () => {
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', syncIfIdle);
+      document.removeEventListener('visibilitychange', syncIfIdle);
       window.clearInterval(interval);
     };
   }, [open, refreshExpandedTree, workspaceDir]);
@@ -173,6 +198,8 @@ export function FolderDrawer({
     }
   }, [creatingTarget]);
 
+  useEscapeLayer(Boolean(treeMenu?.open), ESCAPE_PRIORITY.POPOVER, () => setTreeMenu(null));
+
   useEffect(() => {
     if (!treeMenu?.open) return;
     const onDown = (e: MouseEvent) => {
@@ -180,16 +207,11 @@ export function FolderDrawer({
         setTreeMenu(null);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTreeMenu(null);
-    };
     const onBlur = () => setTreeMenu(null);
     window.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
     window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
       window.removeEventListener('blur', onBlur);
     };
   }, [treeMenu]);
@@ -201,6 +223,32 @@ export function FolderDrawer({
     }
     return s;
   }, [openTabs]);
+
+  const pruneSubtreeState = useCallback((targetPath: string) => {
+    const normT = normalizeFsPathForMatch(targetPath);
+    const isUnderTarget = (candidate: string) => {
+      const nc = normalizeFsPathForMatch(candidate);
+      return nc === normT || nc.startsWith(`${normT}/`);
+    };
+    setExpandedDirs((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const d of prev) {
+        if (isUnderTarget(d)) changed = true;
+        else next.add(d);
+      }
+      return changed ? next : prev;
+    });
+    setChildrenByDir((prev) => {
+      let changed = false;
+      const next: Record<string, DirEntryItem[]> = {};
+      for (const [dirKey, list] of Object.entries(prev)) {
+        if (isUnderTarget(dirKey)) changed = true;
+        else next[dirKey] = list;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
 
   if (!open) return null;
 
@@ -250,9 +298,9 @@ export function FolderDrawer({
     if (!creatingTarget || createSubmittingRef.current) return;
     const { parentDir, kind } = creatingTarget;
     const draftSnapshot = createDraft;
-    setCreatingTarget(null);
-    setCreateDraft('');
-    if (draftSnapshot.replace(/ /g, '').length === 0) {
+    if (draftSnapshot.trim().length === 0) {
+      setCreatingTarget(null);
+      setCreateDraft('');
       return;
     }
     createSubmittingRef.current = true;
@@ -262,7 +310,9 @@ export function FolderDrawer({
           ? await onCreateNoteInDir(parentDir, draftSnapshot)
           : await onCreateFolderInDir(parentDir, draftSnapshot);
       if (ok) {
-        await refreshExpandedTree();
+        setCreatingTarget(null);
+        setCreateDraft('');
+        await refreshExpandedTree(true);
       }
     } finally {
       createSubmittingRef.current = false;
@@ -273,24 +323,17 @@ export function FolderDrawer({
     if (renameSubmittingRef.current) return;
     const rawDraft = renameDraft;
     const oldName = normalizeFsPath(targetPath).split('/').pop() ?? '';
-    setRenamingPath(null);
-    if (rawDraft.replace(/ /g, '').length === 0 || rawDraft.trim() === oldName) return;
+    if (rawDraft.trim().length === 0 || rawDraft.trim() === oldName) {
+      setRenamingPath(null);
+      return;
+    }
     renameSubmittingRef.current = true;
     try {
       const ok = await onRenameEntry(targetPath, rawDraft);
       if (ok) {
-        setExpandedDirs((prev) => {
-          const next = new Set<string>();
-          const normT = normalizeFsPathForMatch(targetPath);
-          for (const d of prev) {
-            const nd = normalizeFsPathForMatch(d);
-            if (nd !== normT && !nd.startsWith(`${normT}/`)) {
-              next.add(d);
-            }
-          }
-          return next;
-        });
-        await refreshExpandedTree();
+        setRenamingPath(null);
+        pruneSubtreeState(targetPath);
+        await refreshExpandedTree(true);
       }
     } finally {
       renameSubmittingRef.current = false;
@@ -319,18 +362,28 @@ export function FolderDrawer({
 
   const startResizeDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startW = width;
     const onMove = (mv: MouseEvent) => {
       onResizeWidth(startW - (mv.clientX - startX));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', onEnd);
+      window.removeEventListener('blur', onEnd);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
+    const onEnd = () => {
+      cleanup();
       onResizeCommit?.();
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', onEnd);
+    window.addEventListener('blur', onEnd);
   };
 
   const entryMatchesFilter = (entry: DirEntryItem): boolean => {
@@ -472,19 +525,11 @@ export function FolderDrawer({
                       onClick={(e) => {
                         e.stopPropagation();
                         const target = entry.path;
-                        const normT = normalizeFsPathForMatch(target);
                         void onDeleteEntry(target, entry.isDir).then((ok) => {
                           if (ok) {
-                            setExpandedDirs((prev) => {
-                              const next = new Set<string>();
-                              for (const d of prev) {
-                                const nd = normalizeFsPathForMatch(d);
-                                if (nd !== normT && !nd.startsWith(`${normT}/`)) next.add(d);
-                              }
-                              return next;
-                            });
+                            pruneSubtreeState(target);
                           }
-                          void refreshExpandedTree();
+                          void refreshExpandedTree(true);
                         });
                       }}
                     >
@@ -557,7 +602,7 @@ export function FolderDrawer({
                 title="刷新目录"
                 aria-label="刷新目录"
                 data-testid="sidebar-refresh-btn"
-                onClick={() => void refreshExpandedTree()}
+                onClick={() => void refreshExpandedTree(true)}
               >
                 <IconRefresh size={13} />
               </button>
@@ -700,17 +745,9 @@ export function FolderDrawer({
                   setTreeMenu(null);
                   void onDeleteEntry(p, isD).then((ok) => {
                     if (ok) {
-                      const normT = normalizeFsPathForMatch(p);
-                      setExpandedDirs((prev) => {
-                        const next = new Set<string>();
-                        for (const d of prev) {
-                          const nd = normalizeFsPathForMatch(d);
-                          if (nd !== normT && !nd.startsWith(`${normT}/`)) next.add(d);
-                        }
-                        return next;
-                      });
+                      pruneSubtreeState(p);
                     }
-                    void refreshExpandedTree();
+                    void refreshExpandedTree(true);
                   });
                 }}
               >
@@ -724,7 +761,7 @@ export function FolderDrawer({
             role="menuitem"
             onClick={() => {
               setTreeMenu(null);
-              void refreshExpandedTree();
+              void refreshExpandedTree(true);
             }}
           >
             <span>刷新目录</span>
@@ -756,4 +793,4 @@ export function FolderDrawer({
       )}
     </aside>
   );
-}
+});

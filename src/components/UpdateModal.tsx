@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { UpdateCheckResult, UpdateProgressPayload } from '../bridge/tauri-api';
 import { IconClose } from './Icons';
+import { ESCAPE_PRIORITY, useModalBehavior } from './modal-layer';
 
 export const MAX_RELEASE_NOTES_CHARS = 16_384;
 
@@ -143,7 +144,7 @@ interface UpdateModalProps {
   onClose: () => void;
 }
 
-export function UpdateModal({
+export const UpdateModal = memo(function UpdateModal({
   open,
   result,
   dirtyCount,
@@ -155,32 +156,28 @@ export function UpdateModal({
   onClose,
 }: UpdateModalProps) {
   const [confirmingDirty, setConfirmingDirty] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) {
-      setConfirmingDirty(false);
-    }
+    setConfirmingDirty(false);
   }, [open, result?.version]);
 
-  useEffect(() => {
-    if (!open || updating) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        if (confirmingDirty) {
-          setConfirmingDirty(false);
-        } else {
-          onClose();
-        }
+  const isVisible = Boolean(open && result && result.available && result.version);
+  const { onBackdropMouseDown, onBackdropClick } = useModalBehavior(isVisible, dialogRef, {
+    priority: ESCAPE_PRIORITY.MODAL,
+    canClose: !updating,
+    onClose: () => {
+      if (confirmingDirty) {
+        setConfirmingDirty(false);
+      } else {
+        onClose();
       }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [confirmingDirty, onClose, open, updating]);
+    },
+  });
 
   const noteBlocks = useMemo(() => parseSafeReleaseNotes(result?.notes), [result?.notes]);
 
-  if (!open || !result || !result.available || !result.version) return null;
+  if (!isVisible || !result || !result.version) return null;
 
   const percent =
     progress?.phase === 'downloading' && progress.totalBytes && progress.totalBytes > 0
@@ -204,11 +201,11 @@ export function UpdateModal({
     <div
       className="modal-backdrop"
       data-testid="update-modal"
-      onClick={() => {
-        if (!updating) onClose();
-      }}
+      onMouseDown={onBackdropMouseDown}
+      onClick={onBackdropClick}
     >
       <div
+        ref={dialogRef}
         className="license-dialog update-dialog"
         role="dialog"
         aria-modal="true"
@@ -390,4 +387,4 @@ export function UpdateModal({
       </div>
     </div>
   );
-}
+});

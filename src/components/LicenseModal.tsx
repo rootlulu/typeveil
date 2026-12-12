@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { desktopApi, type LicenseStatusPayload } from '../bridge/tauri-api';
 import { IconClose } from './Icons';
+import { ESCAPE_PRIORITY, useModalBehavior } from './modal-layer';
 
 interface LicenseModalProps {
   open: boolean;
@@ -10,7 +11,7 @@ interface LicenseModalProps {
   onClose: () => void;
 }
 
-export function LicenseModal({
+export const LicenseModal = memo(function LicenseModal({
   open,
   locked,
   status,
@@ -21,15 +22,41 @@ export function LicenseModal({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const canClose = !locked && !submitting;
+  const isVisible = Boolean(open && status);
+  const { onBackdropMouseDown, onBackdropClick } = useModalBehavior(
+    isVisible && !locked,
+    dialogRef,
+    {
+      priority: ESCAPE_PRIORITY.MODAL,
+      canClose,
+      onClose,
+    },
+  );
 
   useEffect(() => {
-    if (!open || locked) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+    if (!open) {
+      setCodeInput('');
+      setErrorMsg(null);
+      setCopied(false);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    }
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [locked, onClose, open]);
+  }, []);
 
   if (!open || !status) return null;
 
@@ -39,7 +66,13 @@ export function LicenseModal({
     try {
       await navigator.clipboard.writeText(status.machineCode);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       // Fallback if clipboard API unavailable
       setCopied(false);
@@ -65,6 +98,7 @@ export function LicenseModal({
 
   const card = (
     <div
+      ref={dialogRef}
       className="license-dialog"
       role="dialog"
       aria-modal="true"
@@ -94,7 +128,10 @@ export function LicenseModal({
             type="button"
             className="pane-icon-btn"
             aria-label="关闭激活窗口"
-            onClick={onClose}
+            disabled={submitting}
+            onClick={() => {
+              if (canClose) onClose();
+            }}
           >
             <IconClose size={12} />
           </button>
@@ -175,7 +212,14 @@ export function LicenseModal({
             )}
             <div className="license-actions">
               {!locked && (
-                <button type="button" className="license-secondary-btn" onClick={onClose}>
+                <button
+                  type="button"
+                  className="license-secondary-btn"
+                  disabled={submitting}
+                  onClick={() => {
+                    if (canClose) onClose();
+                  }}
+                >
                   继续试用
                 </button>
               )}
@@ -203,8 +247,12 @@ export function LicenseModal({
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={onBackdropMouseDown}
+      onClick={onBackdropClick}
+    >
       {card}
     </div>
   );
-}
+});

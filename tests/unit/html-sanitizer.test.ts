@@ -156,6 +156,33 @@ describe('sanitizeRawHtml & URL allowlists', () => {
     expect(sanitizeHtmlImageSrc('DATA:IMAGE/PNG;BASE64,AbCdEf+/=')).toBe(
       'data:image/png;base64,AbCdEf+/=',
     );
+    // Percent-encoded traversal & separator bypasses are rejected by shared relative path validator
+    expect(sanitizeHtmlImageSrc('%2e%2e/secret.png')).toBeNull();
+    expect(sanitizeHtmlImageSrc('assets/%2E%2E/secret.png')).toBeNull();
+    expect(sanitizeHtmlImageSrc('assets/%2f/a.png')).toBeNull();
+    expect(sanitizeHtmlImageSrc('assets/pic%201.png')).toBe('assets/pic%201.png');
+  });
+
+  it('caps image width/height attributes and truncates oversized raw HTML over 256 KiB', () => {
+    const dimRes = sanitizeRawHtml(
+      '<p><img src="https://example.com/a.png" width="999999" height="150%"><img src="https://example.com/b.png" width="320" height="50%"></p>',
+      document,
+      null,
+    );
+    expect(dimRes.kind).toBe('render');
+    const host = document.createElement('div');
+    host.appendChild(dimRes.fragment);
+    const imgs = host.querySelectorAll('img');
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0].hasAttribute('width')).toBe(false);
+    expect(imgs[0].hasAttribute('height')).toBe(false);
+    expect(imgs[1].getAttribute('width')).toBe('320');
+    expect(imgs[1].getAttribute('height')).toBe('50%');
+
+    const huge = `<p>${'a'.repeat(262_200)}</p>`;
+    const trunc = sanitizeRawHtml(huge, document, null);
+    expect(trunc.kind).toBe('truncated');
+    expect(trunc.isBlock).toBe(true);
   });
 
   it('unwraps block HTML across headings, inline marks, and multi-block paragraphs without escaping flow containers', () => {

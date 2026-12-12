@@ -39,13 +39,25 @@ export function renderMermaidDiagram(
     try {
       const mod = await loadMermaid();
       const mermaid = mod.default ?? mod;
-      const lockedKeys = lockLightAppearance
-        ? ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'theme', 'themeVariables', 'themeCSS']
-        : ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize'];
+      const lockedKeys = [
+        'secure',
+        'securityLevel',
+        'startOnLoad',
+        'maxTextSize',
+        'maxEdges',
+        'suppressErrorRendering',
+        'themeCSS',
+        'themeVariables',
+        'fontFamily',
+        'htmlLabels',
+        ...(lockLightAppearance ? ['theme'] : []),
+      ];
       mermaid.initialize({
         startOnLoad: false,
         securityLevel: 'strict',
         secure: lockedKeys,
+        htmlLabels: false,
+        flowchart: { htmlLabels: false },
         theme: lockLightAppearance || colorScheme === 'light' ? 'neutral' : 'dark',
       });
       const { svg } = await mermaid.render(id, effectiveSource);

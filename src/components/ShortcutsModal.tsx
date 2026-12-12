@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { memo, useRef } from 'react';
+import { ESCAPE_PRIORITY, useModalBehavior } from './modal-layer';
 
 interface ShortcutsModalProps {
   open: boolean;
@@ -12,7 +13,7 @@ const SHORTCUT_GROUPS: Array<{ title: string; items: Array<[string, string]> }> 
       ['新建标签页 / 打开 / 保存', 'Ctrl+N / Ctrl+O / Ctrl+S'],
       ['关闭当前标签页 / 切换标签页', 'Ctrl+W / Ctrl+Tab'],
       ['打开文件夹', 'Ctrl+Shift+O'],
-      ['聚焦大纲 / 展开文件树', 'Ctrl+Shift+1 / Ctrl+Shift+2'],
+      ['聚焦大纲 / 切换文件夹面板', 'Ctrl+Shift+1 / Ctrl+Shift+2'],
       ['显示 / 隐藏左侧栏', 'Ctrl+Shift+L'],
       ['导出 / 打印 PDF', 'Ctrl+P'],
     ],
@@ -33,32 +34,30 @@ const SHORTCUT_GROUPS: Array<{ title: string; items: Array<[string, string]> }> 
       ['1–6 级标题 / 普通段落', 'Ctrl+1..6 / Ctrl+0'],
       ['插入表格 / 代码块 / 公式块', 'Ctrl+T / Ctrl+Shift+K / Ctrl+Shift+M'],
       ['无序 / 有序 / 任务列表', 'Ctrl+Shift+] / [ / X'],
-      ['引用块', 'Ctrl+Shift+Q'],
+      ['引用块', 'Ctrl+Shift+Q (Mac: Cmd+Alt+Q)'],
     ],
   },
   {
     title: '行内格式',
     items: [
       ['加粗 / 斜体 / 删除线', 'Ctrl+B / Ctrl+I / Alt+Shift+5'],
-      ['行内代码 / 超链接', 'Ctrl+` / Ctrl+K'],
+      ['行内代码 / 超链接', 'Ctrl+` (Mac 同) / Ctrl+K'],
       ['插入本地图片 / 清除格式', 'Ctrl+Shift+I / Ctrl+\\'],
       ['复制为富文本 HTML', 'Ctrl+Shift+C'],
     ],
   },
 ];
 
-export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, open]);
+export const ShortcutsModal = memo(function ShortcutsModal({
+  open,
+  onClose,
+}: ShortcutsModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const { onBackdropMouseDown, onBackdropClick } = useModalBehavior(open, dialogRef, {
+    priority: ESCAPE_PRIORITY.MODAL,
+    canClose: true,
+    onClose,
+  });
 
   if (!open) return null;
 
@@ -66,11 +65,17 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
     <div
       className="modal-backdrop"
       data-testid="shortcuts-modal"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      onMouseDown={onBackdropMouseDown}
+      onClick={onBackdropClick}
     >
-      <div className="shortcuts-dialog" role="dialog" aria-label="快捷键一览">
+      <div
+        ref={dialogRef}
+        className="shortcuts-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="快捷键一览"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="shortcuts-header">
           <strong>快捷键一览 (macOS 将 Ctrl 换为 Cmd)</strong>
           <button type="button" className="find-icon-btn" onClick={onClose} aria-label="关闭">
@@ -93,4 +98,4 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
       </div>
     </div>
   );
-}
+});

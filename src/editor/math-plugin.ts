@@ -33,6 +33,8 @@ export async function renderLatexSafe(
       throwOnError: false,
       trust: false,
       strict: 'ignore',
+      maxSize: 20,
+      maxExpand: 1000,
       output,
     });
     return { ok: true, html };
@@ -205,16 +207,17 @@ export const mathInlineInputRule = $inputRule((ctx) => {
 export const mathBlockInputRule = $inputRule((ctx) => {
   return new InputRule(/^\$\$\s$/, (state, _match, start, end) => {
     const $from = state.doc.resolve(start);
-    if ($from.parent.type.spec.code || $from.depth !== 1) return null;
+    if ($from.parent.type.spec.code || $from.depth !== 1 || end !== $from.end()) return null;
     const mathType = mathBlockSchema.type(ctx);
     if (!$from.node(0).canReplaceWith($from.index(0), $from.indexAfter(0), mathType)) {
       return null;
     }
+    const blockStart = $from.before(1);
+    const blockEnd = $from.after(1);
     const node = mathType.create({ value: '' });
-    const tr = state.tr.replaceWith(start - 1, end, node);
-    const pos = Math.max(0, start - 1);
-    if (tr.doc.nodeAt(pos)?.type === mathType) {
-      tr.setSelection(NodeSelection.create(tr.doc, pos));
+    const tr = state.tr.replaceWith(blockStart, blockEnd, node);
+    if (tr.doc.nodeAt(blockStart)?.type === mathType) {
+      tr.setSelection(NodeSelection.create(tr.doc, blockStart));
     }
     return tr;
   });
@@ -229,11 +232,15 @@ class MathInlineNodeView implements NodeView {
   private getPos: () => number | undefined;
   private imeGuard: ImeAndInputGuard;
   private unregisterDraft: (() => void) | null = null;
+  private onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
+  private readonly draftToken = Symbol('mathInlineDraft');
+  private reportedDraftDirty = false;
   private draftDirty = false;
   private draftOwnerNode: ProseNode | null = null;
   private updating = false;
   private destroyed = false;
   private renderSeq = 0;
+  private lastRenderedTex: string | null = null;
 
   constructor(
     node: ProseNode,
@@ -241,11 +248,13 @@ class MathInlineNodeView implements NodeView {
     getPos: () => number | undefined,
     imeGuard: ImeAndInputGuard,
     draftRegistry: MathDraftRegistry,
+    onDraftDirtyChange?: (token: symbol, dirty: boolean) => void,
   ) {
     this.node = node;
     this.view = view;
     this.getPos = getPos;
     this.imeGuard = imeGuard;
+    this.onDraftDirtyChange = onDraftDirtyChange;
 
     this.dom = document.createElement('span');
     this.dom.className = 'typeveil-math-inline';
@@ -269,7 +278,15 @@ class MathInlineNodeView implements NodeView {
     void this.renderFormula(String(node.attrs.value || ''));
   }
 
+  private setReportedDraftDirty(dirty: boolean): void {
+    if (this.reportedDraftDirty === dirty) return;
+    this.reportedDraftDirty = dirty;
+    this.onDraftDirtyChange?.(this.draftToken, dirty);
+  }
+
   private async renderFormula(tex: string): Promise<void> {
+    if (this.lastRenderedTex === tex) return;
+    this.lastRenderedTex = tex;
     const seq = ++this.renderSeq;
     this.dom.setAttribute('data-latex', tex);
     if (!tex.trim()) {
@@ -303,6 +320,7 @@ class MathInlineNodeView implements NodeView {
         this.draftDirty = true;
         this.draftOwnerNode = this.node;
       }
+      this.setReportedDraftDirty(true);
       void this.renderFormula(input.value);
       this.imeGuard.runWhenSettled(() => {
         this.commitDraft(false);
@@ -363,11 +381,15 @@ class MathInlineNodeView implements NodeView {
           value: nextVal,
         });
         this.updating = true;
-        this.view.dispatch(tr);
-        this.node = this.view.state.doc.nodeAt(pos) ?? this.node;
-        this.updating = false;
+        try {
+          this.view.dispatch(tr);
+          this.node = this.view.state.doc.nodeAt(pos) ?? this.node;
+        } finally {
+          this.updating = false;
+        }
       }
     }
+    this.setReportedDraftDirty(false);
     if (restoreEditorFocus) {
       this.closeInlineEditor(true);
     }
@@ -375,6 +397,7 @@ class MathInlineNodeView implements NodeView {
 
   private closeInlineEditor(focusEditor: boolean): void {
     if (!this.inputEl) return;
+    this.setReportedDraftDirty(false);
     this.inputEl.remove();
     this.inputEl = null;
     this.dom.classList.remove('editing');
@@ -400,6 +423,7 @@ class MathInlineNodeView implements NodeView {
       // External Undo/Redo replaced this node: discard stale draft so old blur cannot overwrite Undo!
       this.draftDirty = false;
       this.draftOwnerNode = null;
+      this.setReportedDraftDirty(false);
       if (this.inputEl && this.inputEl.value !== val) {
         this.inputEl.value = val;
       }
@@ -423,6 +447,7 @@ class MathInlineNodeView implements NodeView {
   destroy(): void {
     this.destroyed = true;
     this.renderSeq++;
+    this.setReportedDraftDirty(false);
     this.unregisterDraft?.();
     this.unregisterDraft = null;
   }
@@ -438,12 +463,16 @@ class MathBlockNodeView implements NodeView {
   private getPos: () => number | undefined;
   private imeGuard: ImeAndInputGuard;
   private unregisterDraft: (() => void) | null = null;
+  private onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
+  private readonly draftToken = Symbol('mathBlockDraft');
+  private reportedDraftDirty = false;
   private draftDirty = false;
   private draftOwnerNode: ProseNode | null = null;
   private updating = false;
   private editing = false;
   private destroyed = false;
   private renderSeq = 0;
+  private lastRenderedTex: string | null = null;
 
   constructor(
     node: ProseNode,
@@ -451,11 +480,13 @@ class MathBlockNodeView implements NodeView {
     getPos: () => number | undefined,
     imeGuard: ImeAndInputGuard,
     draftRegistry: MathDraftRegistry,
+    onDraftDirtyChange?: (token: symbol, dirty: boolean) => void,
   ) {
     this.node = node;
     this.view = view;
     this.getPos = getPos;
     this.imeGuard = imeGuard;
+    this.onDraftDirtyChange = onDraftDirtyChange;
 
     const initialVal = String(node.attrs.value || '');
 
@@ -497,6 +528,7 @@ class MathBlockNodeView implements NodeView {
         this.draftDirty = true;
         this.draftOwnerNode = this.node;
       }
+      this.setReportedDraftDirty(true);
       this.textarea.rows = Math.max(2, this.textarea.value.split('\n').length);
       void this.renderPreview(this.textarea.value);
       this.imeGuard.runWhenSettled(() => {
@@ -557,7 +589,15 @@ class MathBlockNodeView implements NodeView {
     }
   }
 
+  private setReportedDraftDirty(dirty: boolean): void {
+    if (this.reportedDraftDirty === dirty) return;
+    this.reportedDraftDirty = dirty;
+    this.onDraftDirtyChange?.(this.draftToken, dirty);
+  }
+
   private async renderPreview(tex: string): Promise<void> {
+    if (this.lastRenderedTex === tex) return;
+    this.lastRenderedTex = tex;
     const seq = ++this.renderSeq;
     this.dom.setAttribute('data-latex', tex);
     if (!tex.trim()) {
@@ -595,24 +635,29 @@ class MathBlockNodeView implements NodeView {
     this.draftDirty = false;
     this.draftOwnerNode = null;
     const pos = this.getPos();
-    if (typeof pos !== 'number' || !owner) return;
-    const liveNode = this.view.state.doc.nodeAt(pos);
-    if (liveNode !== owner) return;
-    if (nextVal !== String(owner.attrs.value || '')) {
-      const tr = this.view.state.tr.setNodeMarkup(pos, undefined, {
-        ...owner.attrs,
-        value: nextVal,
-      });
-      this.updating = true;
-      this.view.dispatch(tr);
-      this.node = this.view.state.doc.nodeAt(pos) ?? this.node;
-      this.updating = false;
+    if (typeof pos === 'number' && owner) {
+      const liveNode = this.view.state.doc.nodeAt(pos);
+      if (liveNode === owner && nextVal !== String(owner.attrs.value || '')) {
+        const tr = this.view.state.tr.setNodeMarkup(pos, undefined, {
+          ...owner.attrs,
+          value: nextVal,
+        });
+        this.updating = true;
+        try {
+          this.view.dispatch(tr);
+          this.node = this.view.state.doc.nodeAt(pos) ?? this.node;
+        } finally {
+          this.updating = false;
+        }
+      }
     }
+    this.setReportedDraftDirty(false);
   }
 
   private exitEditMode(moveCursorBelow: boolean): void {
     if (!this.editing) return;
     this.editing = false;
+    this.setReportedDraftDirty(false);
     this.editorWrap.hidden = true;
     this.dom.classList.remove('editing');
     void this.renderPreview(String(this.node.attrs.value || ''));
@@ -642,6 +687,7 @@ class MathBlockNodeView implements NodeView {
     if (isExternalChange) {
       this.draftDirty = false;
       this.draftOwnerNode = null;
+      this.setReportedDraftDirty(false);
       if (this.textarea.value !== val) {
         this.textarea.value = val;
       }
@@ -665,6 +711,7 @@ class MathBlockNodeView implements NodeView {
   destroy(): void {
     this.destroyed = true;
     this.renderSeq++;
+    this.setReportedDraftDirty(false);
     this.unregisterDraft?.();
     this.unregisterDraft = null;
   }
@@ -673,16 +720,17 @@ class MathBlockNodeView implements NodeView {
 export function createMathViewPlugins(
   imeGuard: ImeAndInputGuard,
   draftRegistry: MathDraftRegistry,
+  onDraftDirtyChange?: (token: symbol, dirty: boolean) => void,
 ) {
   const inlineView = $view(
     mathInlineSchema.node,
     () => (node, view, getPos) =>
-      new MathInlineNodeView(node, view, getPos, imeGuard, draftRegistry),
+      new MathInlineNodeView(node, view, getPos, imeGuard, draftRegistry, onDraftDirtyChange),
   );
   const blockView = $view(
     mathBlockSchema.node,
     () => (node, view, getPos) =>
-      new MathBlockNodeView(node, view, getPos, imeGuard, draftRegistry),
+      new MathBlockNodeView(node, view, getPos, imeGuard, draftRegistry, onDraftDirtyChange),
   );
   return [inlineView, blockView];
 }

@@ -50,11 +50,41 @@ html[data-theme='nord'] {
     border-left-color: #a3be8c;
     background-color: rgba(163, 190, 140, 0.1);
   }
+
+  html[data-theme='nord'] .typeveil-prosemirror blockquote.typeveil-callout-warning {
+    border-left-color: #ebcb8b;
+    background-color: rgba(235, 203, 139, 0.11);
+  }
+
+  html[data-theme='nord'] .typeveil-prosemirror blockquote.typeveil-callout-caution,
+  html[data-theme='nord'] .typeveil-prosemirror blockquote.typeveil-callout-important {
+    border-left-color: #ef8a93;
+    background-color: rgba(239, 138, 147, 0.12);
+  }
 }
 
 html[data-theme='nord'] .theme-pill.active,
 html[data-theme='nord'] .license-primary-btn,
-html[data-theme='nord'] .typeveil-link-popover-btn {
+html[data-theme='nord'] .typeveil-link-popover-btn,
+html[data-theme='nord'] .typeveil-html-action-btn.primary {
   color: #1f242e;
   font-weight: 600;
+}
+
+html[data-theme='nord'] .license-error,
+html[data-theme='nord'] .license-notice-banner,
+html[data-theme='nord'] .license-pill.expired,
+html[data-theme='nord'] .trial-status-btn.urgent,
+html[data-theme='nord'] .typeveil-link-popover-icon-btn.danger:hover {
+  color: #ef8a93;
+}
+
+html[data-theme='nord'] .license-notice-banner,
+html[data-theme='nord'] .license-pill.expired {
+  background: rgba(239, 138, 147, 0.15);
+}
+
+html[data-theme='nord'] .license-pill.activated {
+  color: #a3be8c;
+  background: rgba(163, 190, 140, 0.16);
 }

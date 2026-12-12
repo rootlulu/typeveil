@@ -1,12 +1,38 @@
 import { defaultKeymap, indentWithTab } from '@codemirror/commands';
 import { languages } from '@codemirror/language-data';
-import { Compartment, EditorState } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
+import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state';
+import {
+  Decoration as CmDecoration,
+  type DecorationSet as CmDecorationSet,
+  EditorView,
+  keymap,
+} from '@codemirror/view';
 import type { Node as ProseNode } from '@milkdown/kit/prose/model';
 import { Selection, TextSelection } from '@milkdown/kit/prose/state';
-import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
+import type {
+  Decoration as PmDecoration,
+  DecorationSource,
+  EditorView as ProseEditorView,
+  NodeView,
+} from '@milkdown/kit/prose/view';
+import { desktopApi } from '../bridge/tauri-api';
 import { COMMON_EDITOR_CONTENT_ATTRS, minimalCmBaseTheme, typeveilSyntaxHighlight } from './cm6-theme';
 import { renderMermaidDiagram } from './mermaid-renderer';
+
+const setBlockSearchDecoEffect = StateEffect.define<CmDecorationSet>();
+const blockSearchDecoField = StateField.define<CmDecorationSet>({
+  create: () => CmDecoration.none,
+  update(prev, tr) {
+    let next = tr.docChanged ? prev.map(tr.changes) : prev;
+    for (const eff of tr.effects) {
+      if (eff.is(setBlockSearchDecoEffect)) {
+        next = eff.value;
+      }
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 // Exclude Mod-/ from CodeMirror's defaultKeymap so Cmd/Ctrl+/ exclusively triggers Mode Toggle.
 const filteredCmKeymap = defaultKeymap.filter((b) => b.key !== 'Mod-/' && b.mac !== 'Mod-/');
@@ -53,9 +79,16 @@ export class CodeBlockCm6NodeView implements NodeView {
   private mermaidSeq = 0;
   private mermaidDebounce: ReturnType<typeof setTimeout> | null = null;
   private themeObserver: MutationObserver | null = null;
+  private lastInnerDecorations: DecorationSource | null = null;
   private destroyed = false;
 
-  constructor(node: ProseNode, view: ProseEditorView, getPos: () => number | undefined) {
+  constructor(
+    node: ProseNode,
+    view: ProseEditorView,
+    getPos: () => number | undefined,
+    _decorations?: readonly PmDecoration[],
+    innerDecorations?: DecorationSource,
+  ) {
     this.node = node;
     this.view = view;
     this.getPos = getPos;
@@ -76,11 +109,39 @@ export class CodeBlockCm6NodeView implements NodeView {
     this.mermaidPreview = document.createElement('div');
     this.mermaidPreview.className = 'typeveil-mermaid-preview';
     this.mermaidPreview.hidden = true;
+    const findMermaidAnchor = (target: EventTarget | null): Element | null =>
+      target instanceof Element ? target.closest('a[href], a[xlink\\:href]') : null;
     this.mermaidPreview.addEventListener('mousedown', (e) => {
       if (!this.isMermaid()) return;
+      if (findMermaidAnchor(e.target) && (e.ctrlKey || e.metaKey || e.button === 1)) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       this.dom.classList.add('mermaid-editing');
       this.cm.focus();
+    });
+    this.mermaidPreview.addEventListener('click', (e) => {
+      const anchor = findMermaidAnchor(e.target);
+      if (!anchor) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.ctrlKey || e.metaKey) {
+        const href = (
+          anchor.getAttribute('href') ||
+          anchor.getAttribute('xlink:href') ||
+          ''
+        ).trim();
+        if (/^https?:\/\//i.test(href)) {
+          void desktopApi.openExternalUrl(href);
+        }
+      }
+    });
+    this.mermaidPreview.addEventListener('auxclick', (e) => {
+      const anchor = findMermaidAnchor(e.target);
+      if (!anchor) return;
+      e.preventDefault();
+      e.stopPropagation();
     });
 
     const topToolbar = document.createElement('div');
@@ -241,6 +302,7 @@ export class CodeBlockCm6NodeView implements NodeView {
       openLangMenu(true);
     });
     this.langInput.addEventListener('blur', () => {
+      if (this.destroyed) return;
       const trimmed = this.langInput.value.trim();
       this.langInput.value = trimmed;
       updateClearVisibility();
@@ -248,6 +310,7 @@ export class CodeBlockCm6NodeView implements NodeView {
       closeLangMenu();
     });
     this.langInput.addEventListener('typeveil-flush-lang', () => {
+      if (this.destroyed) return;
       const trimmed = this.langInput.value.trim();
       this.commitLanguage(trimmed);
     });
@@ -313,6 +376,7 @@ export class CodeBlockCm6NodeView implements NodeView {
           EditorView.contentAttributes.of(COMMON_EDITOR_CONTENT_ATTRS),
           minimalCmBaseTheme,
           typeveilSyntaxHighlight,
+          blockSearchDecoField,
           this.langCompartment.of([]),
           EditorView.domEventHandlers({
             focus: () => {
@@ -370,6 +434,8 @@ export class CodeBlockCm6NodeView implements NodeView {
                       pos + this.node.nodeSize,
                       this.view.state.schema.nodes.paragraph,
                     );
+                    const safePos = Math.min(pos + 1, tr.doc.content.size);
+                    tr.setSelection(TextSelection.near(tr.doc.resolve(safePos)));
                     this.view.dispatch(tr);
                     this.view.focus();
                     return true;
@@ -400,6 +466,7 @@ export class CodeBlockCm6NodeView implements NodeView {
     });
 
     this.syncMermaidState(true);
+    this.syncSearchDecorations(innerDecorations);
     void this.loadLanguageExtension(this.currentLang);
 
     if (typeof MutationObserver !== 'undefined') {
@@ -492,8 +559,35 @@ export class CodeBlockCm6NodeView implements NodeView {
     }
   }
 
+  private syncSearchDecorations(innerDecorations?: DecorationSource): void {
+    if (this.destroyed || !innerDecorations) return;
+    if (this.lastInnerDecorations === innerDecorations) return;
+    this.lastInnerDecorations = innerDecorations;
+    const docLen = this.cm.state.doc.length;
+    const ranges: Array<ReturnType<ReturnType<typeof CmDecoration.mark>['range']>> = [];
+    innerDecorations.forEachSet((set) => {
+      for (const d of set.find()) {
+        const spec = d.spec as { searchMatch?: boolean; active?: boolean } | undefined;
+        if (!spec?.searchMatch) continue;
+        const from = Math.max(0, Math.min(d.from, docLen));
+        const to = Math.max(0, Math.min(d.to, docLen));
+        if (from < to) {
+          ranges.push(
+            CmDecoration.mark({
+              class: spec.active
+                ? 'typeveil-find-match typeveil-find-match-active'
+                : 'typeveil-find-match',
+            }).range(from, to),
+          );
+        }
+      }
+    });
+    const nextDeco = ranges.length > 0 ? CmDecoration.set(ranges, true) : CmDecoration.none;
+    this.cm.dispatch({ effects: setBlockSearchDecoEffect.of(nextDeco) });
+  }
+
   private commitLanguage(nextLang: string): void {
-    if (nextLang === this.currentLang) return;
+    if (this.destroyed || nextLang === this.currentLang) return;
     const pos = this.getPos();
     if (typeof pos !== 'number') return;
     this.currentLang = nextLang;
@@ -502,17 +596,23 @@ export class CodeBlockCm6NodeView implements NodeView {
       language: nextLang,
     });
     this.updating = true;
-    this.view.dispatch(tr);
-    this.node = this.view.state.doc.nodeAt(pos) ?? this.node;
-    this.updating = false;
+    try {
+      this.view.dispatch(tr);
+      this.node = this.view.state.doc.nodeAt(pos) ?? this.node;
+    } finally {
+      this.updating = false;
+    }
     this.syncMermaidState(true);
     void this.loadLanguageExtension(nextLang);
   }
 
   private async loadLanguageExtension(langName: string): Promise<void> {
+    if (this.destroyed) return;
     const seq = ++this.loadSeq;
     if (!langName) {
-      this.cm.dispatch({ effects: this.langCompartment.reconfigure([]) });
+      if (!this.destroyed && this.cm.dom.isConnected) {
+        this.cm.dispatch({ effects: this.langCompartment.reconfigure([]) });
+      }
       return;
     }
     const desc = languages.find(
@@ -521,7 +621,9 @@ export class CodeBlockCm6NodeView implements NodeView {
         l.alias.some((a) => a.toLowerCase() === langName.toLowerCase()),
     );
     if (!desc) {
-      this.cm.dispatch({ effects: this.langCompartment.reconfigure([]) });
+      if (!this.destroyed && this.cm.dom.isConnected) {
+        this.cm.dispatch({ effects: this.langCompartment.reconfigure([]) });
+      }
       return;
     }
     try {
@@ -535,6 +637,7 @@ export class CodeBlockCm6NodeView implements NodeView {
   }
 
   private forwardDocChangeToProseMirror(): void {
+    if (this.destroyed) return;
     const pos = this.getPos();
     if (typeof pos !== 'number') return;
     const newText = this.cm.state.doc.toString();
@@ -565,8 +668,11 @@ export class CodeBlockCm6NodeView implements NodeView {
         : [],
     );
     this.updating = true;
-    this.view.dispatch(tr);
-    this.updating = false;
+    try {
+      this.view.dispatch(tr);
+    } finally {
+      this.updating = false;
+    }
   }
 
   private maybeEscape(dir: 'up' | 'down' | 'left' | 'right'): boolean {
@@ -609,7 +715,11 @@ export class CodeBlockCm6NodeView implements NodeView {
     return true;
   }
 
-  update(node: ProseNode): boolean {
+  update(
+    node: ProseNode,
+    _decorations?: readonly PmDecoration[],
+    innerDecorations?: DecorationSource,
+  ): boolean {
     if (node.type !== this.node.type) return false;
     this.node = node;
     const nextLang = String(node.attrs.language || '');
@@ -645,15 +755,19 @@ export class CodeBlockCm6NodeView implements NodeView {
         newEnd--;
       }
       this.updating = true;
-      this.cm.dispatch({
-        changes: { from: start, to: curEnd, insert: newText.slice(start, newEnd) },
-      });
-      this.printPre.textContent = newText;
-      this.updating = false;
+      try {
+        this.cm.dispatch({
+          changes: { from: start, to: curEnd, insert: newText.slice(start, newEnd) },
+        });
+        this.printPre.textContent = newText;
+      } finally {
+        this.updating = false;
+      }
       if (this.isMermaid()) {
         this.scheduleMermaidRender(newText, 120);
       }
     }
+    this.syncSearchDecorations(innerDecorations);
     return true;
   }
 

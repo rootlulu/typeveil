@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { memo, useRef } from 'react';
+import { ESCAPE_PRIORITY, useModalBehavior } from './modal-layer';
 
 interface CloseConfirmModalProps {
   open: boolean;
@@ -9,7 +10,7 @@ interface CloseConfirmModalProps {
   onCancel: () => void;
 }
 
-export function CloseConfirmModal({
+export const CloseConfirmModal = memo(function CloseConfirmModal({
   open,
   dirtyCount,
   saving,
@@ -17,17 +18,14 @@ export function CloseConfirmModal({
   onDiscardAndClose,
   onCancel,
 }: CloseConfirmModalProps) {
-  useEffect(() => {
-    if (!open || saving) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onCancel, open, saving]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const saveBtnRef = useRef<HTMLButtonElement | null>(null);
+  const { onBackdropMouseDown, onBackdropClick } = useModalBehavior(open, dialogRef, {
+    priority: ESCAPE_PRIORITY.MODAL,
+    canClose: !saving,
+    onClose: onCancel,
+    initialFocusRef: saveBtnRef,
+  });
 
   if (!open) return null;
 
@@ -35,11 +33,11 @@ export function CloseConfirmModal({
     <div
       className="modal-backdrop"
       data-testid="close-confirm-modal"
-      onClick={() => {
-        if (!saving) onCancel();
-      }}
+      onMouseDown={onBackdropMouseDown}
+      onClick={onBackdropClick}
     >
       <div
+        ref={dialogRef}
         className="close-confirm-dialog"
         role="dialog"
         aria-modal="true"
@@ -72,6 +70,7 @@ export function CloseConfirmModal({
             不保存并关闭
           </button>
           <button
+            ref={saveBtnRef}
             type="button"
             className="license-primary-btn"
             data-testid="close-confirm-save"
@@ -84,4 +83,4 @@ export function CloseConfirmModal({
       </div>
     </div>
   );
-}
+});

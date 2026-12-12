@@ -603,6 +603,31 @@ describe('DocSessionStore & Markdown utilities', () => {
   it('rejects parent traversal in asset URL helper while keeping remote URLs intact', () => {
     expect(resolveMdAssetUrl('https://example.com/a.png', 'tok')).toBe('https://example.com/a.png');
     expect(resolveMdAssetUrl('data:image/png;base64,AAA', 'tok')).toBe('data:image/png;base64,AAA');
+
+    const win = window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> };
+    const hadInternals = '__TAURI_INTERNALS__' in win;
+    const prevInternals = win.__TAURI_INTERNALS__;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      expect(resolveMdAssetUrl('../secret.png', 'tok')).toBe('');
+      expect(resolveMdAssetUrl('assets/../../secret.png', 'tok')).toBe('');
+      expect(resolveMdAssetUrl('%2e%2e/secret.png', 'tok')).toBe('');
+      expect(resolveMdAssetUrl('assets/%2f/secret.png', 'tok')).toBe('');
+      expect(resolveMdAssetUrl('/etc/passwd', 'tok')).toBe('');
+      expect(resolveMdAssetUrl('file:///etc/passwd', 'tok')).toBe('');
+      expect(resolveMdAssetUrl('assets/pic.png', null)).toBe('');
+
+      const resolved = resolveMdAssetUrl('./assets/demo 1.png', 'tok-123');
+      expect(resolved).toMatch(
+        /^(?:mdasset:\/\/localhost|http:\/\/mdasset\.localhost)\/tok-123\/assets\/demo%201\.png$/,
+      );
+    } finally {
+      if (hadInternals) {
+        win.__TAURI_INTERNALS__ = prevInternals;
+      } else {
+        delete win.__TAURI_INTERNALS__;
+      }
+    }
   });
 
   it('manages multiple open document tabs across the top bar while preserving per-tab dirty state and outline', () => {
@@ -703,6 +728,90 @@ describe('DocSessionStore & Markdown utilities', () => {
       .tabs.map((t) => getTabDisplayLabel(t, store.getState().tabs));
     expect(afterNewLabels).toContain('Untitled.md');
     expect(afterNewLabels).toContain('Untitled-2.md');
+  });
+
+  it('computes single-pass word stats accurately for CJK, Latin contractions/hyphens, and CRLF', () => {
+    expect(computeWordStats('')).toEqual({ words: 0, chars: 0, lines: 1, readingMinutes: 0 });
+    expect(computeWordStats("你好, don't stop-now!\r\nSecond line\r\n")).toEqual({
+      words: 6, // 你, 好, don't, stop-now, Second, line
+      chars: 30, // 19 + 11 (excluding \r and \n)
+      lines: 3,
+      readingMinutes: 1,
+    });
+  });
+
+  it('handles discardAllDirtyChanges, orphan draft dirty persistence, clean reload sync, and mode switch ratios', () => {
+    const store = new DocSessionStore('');
+    store.loadOpenedDocument({
+      path: '/ws/clean.md',
+      dirPath: '/ws',
+      docToken: 'tok-c1',
+      content: '# V1\n',
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 100,
+      byteLen: 5,
+      lineCount: 2,
+    });
+    const cleanTabId = store.getState().activeTabId;
+
+    // Reopening unchanged clean tab preserves tabId and skips remount
+    const unchanged = store.loadOpenedDocument({
+      path: '/ws/clean.md',
+      dirPath: '/ws',
+      docToken: 'tok-c2',
+      content: '# V1\n',
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 100,
+      byteLen: 5,
+      lineCount: 2,
+    });
+    expect(unchanged.remountRequired).toBe(false);
+    expect(store.getState().activeTabId).toBe(cleanTabId);
+
+    // Reopening clean tab with updated disk content syncs fresh content and requires remount
+    const changed = store.loadOpenedDocument({
+      path: '/ws/clean.md',
+      dirPath: '/ws',
+      docToken: 'tok-c3',
+      content: '# V2 from disk\n',
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 200,
+      byteLen: 15,
+      lineCount: 2,
+    });
+    expect(changed.remountRequired).toBe(true);
+    expect(store.getState().currentMarkdown).toBe('# V2 from disk\n');
+    expect(store.getState().isDirty).toBe(false);
+
+    // switchMode carries scrollRatio & anchorRatio
+    store.switchMode('source', undefined, 2, { scrollRatio: 0.42, anchorRatio: 0.35 });
+    expect(store.getState().mode).toBe('source');
+    expect(store.getTabById(store.getState().activeTabId)?.viewState.scrollRatio).toBe(0.42);
+    expect(store.getTabById(store.getState().activeTabId)?.viewState.anchorRatio).toBe(0.35);
+
+    // Orphan tab stays dirty even after clearing uncommitted draft token on empty content
+    const orphanTabId = store.createNewTab().tabId;
+    store.applyUserEdit('temp', 'rich', orphanTabId);
+    const orphanTab = store.getTabById(orphanTabId)!;
+    orphanTab.orphanFileName = 'deleted.md';
+    store.applyUserEdit('', 'rich', orphanTabId);
+    const tok = Symbol('math');
+    store.setTabUncommittedDraft(orphanTabId, tok, true);
+    store.setTabUncommittedDraft(orphanTabId, tok, false);
+    expect(store.getTabById(orphanTabId)?.isDirty).toBe(true);
+
+    // Dirty the saved tab, then discardAllDirtyChanges() reverts saved tab & drops dirty untitled/orphan tab
+    store.activateTab(store.getState().tabs[0].tabId);
+    store.applyUserEdit('# Local unsaved edit\n', 'source');
+    expect(store.getState().anyDirty).toBe(true);
+    const discarded = store.discardAllDirtyChanges();
+    expect(store.getState().anyDirty).toBe(false);
+    expect(store.getState().tabs).toHaveLength(1);
+    expect(store.getState().currentMarkdown).toBe('# V2 from disk\n');
+    expect(discarded.nextActiveDocToken).toBe('tok-c3');
   });
 });
 

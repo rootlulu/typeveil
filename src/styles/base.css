@@ -97,7 +97,7 @@ body,
   color: var(--text-secondary);
   font-family: var(--font-ui);
   user-select: none;
-  z-index: 40;
+  z-index: 70;
 }
 
 .titlebar-mac {
@@ -368,11 +368,13 @@ body,
 }
 
 .doc-tab:hover .doc-tab-close,
-.doc-tab.active .doc-tab-close {
+.doc-tab.active .doc-tab-close,
+.doc-tab:focus-within .doc-tab-close {
   opacity: 0.8;
 }
 
-.doc-tab-close:hover {
+.doc-tab-close:hover,
+.doc-tab-close:focus-visible {
   opacity: 1 !important;
   background-color: var(--hover-bg);
   color: var(--text-primary);
@@ -949,6 +951,10 @@ body,
   outline: none;
 }
 
+.file-inline-input:focus {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color) 18%, transparent);
+}
+
 .file-inline-editor {
   padding: 2px 4px 4px;
 }
@@ -1054,7 +1060,8 @@ body,
   border-radius: 4px;
 }
 
-.file-entry-row:hover .file-entry-hover-ops {
+.file-entry-row:hover .file-entry-hover-ops,
+.file-entry-row:focus-within .file-entry-hover-ops {
   display: flex;
 }
 
@@ -1824,6 +1831,11 @@ body.exported-paper .typeveil-prosemirror td,
   outline: none;
 }
 
+.typeveil-math-inline-input:focus {
+  border-color: var(--accent-color);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color) 16%, transparent);
+}
+
 .typeveil-math-block {
   margin: 1.05em 0;
   padding: 8px 12px;
@@ -1864,6 +1876,11 @@ body.exported-paper .typeveil-prosemirror td,
   border-radius: 4px;
   resize: vertical;
   outline: none;
+}
+
+.typeveil-math-block-textarea:focus {
+  border-color: var(--accent-color);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color) 16%, transparent);
 }
 
 .typeveil-math-block-preview {
@@ -2072,6 +2089,11 @@ body.exported-paper .typeveil-prosemirror td,
   overflow-x: auto;
 }
 
+.typeveil-html-textarea:focus {
+  border-color: var(--accent-color);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color) 16%, transparent);
+}
+
 /* Focus Mode (F8) & Typewriter Mode (F9) */
 .paper-column.typewriter-mode-enabled {
   padding-bottom: 50vh;
@@ -2220,6 +2242,8 @@ body.exported-paper .typeveil-prosemirror td,
   position: fixed;
   z-index: 80;
   min-width: 212px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   padding: 5px;
   background: var(--popover-bg);
   border: 1px solid var(--border-subtle);
@@ -2270,6 +2294,10 @@ body.exported-paper .typeveil-prosemirror td,
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.modal-backdrop.modal-backdrop-topmost {
+  z-index: 110;
 }
 
 .shortcuts-dialog {
@@ -2573,7 +2601,22 @@ html[data-theme='nord'] .typeveil-image-bar-btn.danger {
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+.statusbar-left {
   flex-shrink: 0;
+}
+
+.statusbar-right {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.statusbar-right::-webkit-scrollbar {
+  display: none;
 }
 
 .statusbar-center {
@@ -2647,6 +2690,8 @@ html[data-theme='nord'] .typeveil-image-bar-btn.danger {
   right: 10px;
   bottom: 32px;
   width: 242px;
+  max-height: min(70vh, 420px);
+  overflow-y: auto;
   padding: 10px 12px;
   background: var(--popover-bg);
   border: 1px solid var(--border-subtle);
@@ -3093,8 +3138,18 @@ html[data-theme='nord'] .close-confirm-danger-btn {
   transition: width 0.12s ease;
 }
 
+@keyframes typeveil-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
 .update-progress-fill.indeterminate {
   width: 38%;
+  animation: typeveil-indeterminate 1.2s ease-in-out infinite;
 }
 
 .update-dirty-confirm {

@@ -1,4 +1,4 @@
-import { resolveMdAssetUrl } from '../bridge/tauri-api';
+import { normalizeSafeRelativeAssetSegments, resolveMdAssetUrl } from '../bridge/tauri-api';
 
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 
@@ -141,6 +141,16 @@ const ASCII_CTRL_RE = /[\u0000-\u001f\u007f]/;
 const SAFE_DATA_IMAGE_RE =
   /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i;
 const SAFE_DIM_RE = /^\d+(?:\.\d+)?%?$/;
+const HTML_SANITIZER_MAX_RAW_LENGTH = 256 * 1024;
+const HTML_SANITIZER_MAX_PX_DIM = 10_000;
+
+function isSafeHtmlDim(raw: string): boolean {
+  if (!SAFE_DIM_RE.test(raw)) return false;
+  const isPercent = raw.endsWith('%');
+  const num = Number.parseFloat(isPercent ? raw.slice(0, -1) : raw);
+  if (!Number.isFinite(num) || num < 0) return false;
+  return isPercent ? num <= 100 : num <= HTML_SANITIZER_MAX_PX_DIM;
+}
 const SAFE_ALIGN_VALUES = new Set(['left', 'center', 'right', 'justify']);
 const SAFE_VALIGN_VALUES = new Set(['top', 'middle', 'bottom', 'baseline']);
 const SAFE_SCOPE_VALUES = new Set(['row', 'col', 'rowgroup', 'colgroup']);
@@ -192,10 +202,8 @@ export function sanitizeHtmlImageSrc(raw: string): string | null {
   }
   // Reject any other explicit scheme (`javascript:`, `blob:`, `file:`, `data:image/svg+xml`, etc.).
   if (trimmed.includes(':')) return null;
-  // Safe document-relative asset path (no leading slash, no backslash traversal, no `..` segment).
-  const noQuery = trimmed.split(/[?#]/, 1)[0];
-  const cleaned = noQuery.replace(/\\/g, '/').replace(/^\.\//, '');
-  if (!cleaned || cleaned.startsWith('/') || cleaned.split('/').includes('..')) {
+  // Safe document-relative asset path (decoded per-segment; blocks `..`, `%2e%2e`, `%2f`, `\`, `\0`).
+  if (!normalizeSafeRelativeAssetSegments(trimmed)) {
     return null;
   }
   return trimmed;
@@ -243,19 +251,19 @@ function copySafeAttributes(
     if (scope && SAFE_SCOPE_VALUES.has(scope)) dstEl.setAttribute('scope', scope);
 
     const width = srcEl.getAttribute('width')?.trim();
-    if (width && SAFE_DIM_RE.test(width)) dstEl.setAttribute('width', width);
+    if (width && isSafeHtmlDim(width)) dstEl.setAttribute('width', width);
 
     const height = srcEl.getAttribute('height')?.trim();
-    if (height && SAFE_DIM_RE.test(height)) dstEl.setAttribute('height', height);
+    if (height && isSafeHtmlDim(height)) dstEl.setAttribute('height', height);
     return;
   }
 
   if (tag === 'table') {
     const width = srcEl.getAttribute('width')?.trim();
-    if (width && SAFE_DIM_RE.test(width)) dstEl.setAttribute('width', width);
+    if (width && isSafeHtmlDim(width)) dstEl.setAttribute('width', width);
 
     const height = srcEl.getAttribute('height')?.trim();
-    if (height && SAFE_DIM_RE.test(height)) dstEl.setAttribute('height', height);
+    if (height && isSafeHtmlDim(height)) dstEl.setAttribute('height', height);
 
     const align = srcEl.getAttribute('align')?.trim().toLowerCase();
     if (align && (align === 'left' || align === 'center' || align === 'right')) {
@@ -269,7 +277,7 @@ function copySafeAttributes(
     if (span && /^[1-9]\d*$/.test(span)) dstEl.setAttribute('span', span);
 
     const width = srcEl.getAttribute('width')?.trim();
-    if (width && SAFE_DIM_RE.test(width)) dstEl.setAttribute('width', width);
+    if (width && isSafeHtmlDim(width)) dstEl.setAttribute('width', width);
     return;
   }
 
@@ -302,10 +310,10 @@ function copySafeAttributes(
     if (alt !== null) dstEl.setAttribute('alt', alt);
 
     const width = srcEl.getAttribute('width')?.trim();
-    if (width && SAFE_DIM_RE.test(width)) dstEl.setAttribute('width', width);
+    if (width && isSafeHtmlDim(width)) dstEl.setAttribute('width', width);
 
     const height = srcEl.getAttribute('height')?.trim();
-    if (height && SAFE_DIM_RE.test(height)) dstEl.setAttribute('height', height);
+    if (height && isSafeHtmlDim(height)) dstEl.setAttribute('height', height);
 
     const rawSrc = srcEl.getAttribute('src');
     if (rawSrc !== null) {
@@ -337,6 +345,9 @@ export function sanitizeRawHtml(
 
   if (!trimmed) {
     return { kind: 'fragment', isBlock: false, fragment: emptyFragment, nodeCount: 0, badgeLabel };
+  }
+  if (rawHtml.length > HTML_SANITIZER_MAX_RAW_LENGTH) {
+    return { kind: 'truncated', isBlock: true, fragment: emptyFragment, nodeCount: 0, badgeLabel };
   }
 
   // Standalone non-void opening/closing tag (e.g. remark splits `<kbd>Ctrl</kbd>` into `<kbd>`, `Ctrl`, `</kbd>`).

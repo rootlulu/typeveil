@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { TocHeading } from '../store/doc-session';
 import { IconChevronRight, IconFoldVertical } from './Icons';
 
 interface SidebarProps {
   open: boolean;
   width: number;
+  activeTabId: string;
   toc: TocHeading[];
   activeHeadingIndex: number;
   onResizeWidth: (width: number) => void;
@@ -12,16 +13,28 @@ interface SidebarProps {
   onJumpHeading: (index: number, line: number) => void;
 }
 
-export function Sidebar({
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+export const Sidebar = memo(function Sidebar({
   open,
   width,
+  activeTabId,
   toc,
   activeHeadingIndex,
   onResizeWidth,
   onResizeCommit,
   onJumpHeading,
 }: SidebarProps) {
-  const [collapsedHeadingIds, setCollapsedHeadingIds] = useState<Set<string>>(() => new Set());
+  const [collapsedByTab, setCollapsedByTab] = useState<Record<string, Set<string>>>({});
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const collapsedHeadingIds = collapsedByTab[activeTabId] ?? EMPTY_SET;
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
 
   const visibleTocRows = useMemo(() => {
     const result: Array<{ item: TocHeading; index: number; hasChildren: boolean; collapsed: boolean }> = [];
@@ -46,10 +59,30 @@ export function Sidebar({
     return result;
   }, [toc, collapsedHeadingIds]);
 
+  const showFoldGutter = useMemo(() => visibleTocRows.some((r) => r.hasChildren), [visibleTocRows]);
+  const hasAnyCollapsed = useMemo(() => visibleTocRows.some((r) => r.collapsed), [visibleTocRows]);
+
   if (!open) return null;
 
+  const updateCurrentTabCollapsed = (updater: (prev: ReadonlySet<string>) => Set<string>) => {
+    setCollapsedByTab((prev) => {
+      const nextSet = updater(prev[activeTabId] ?? EMPTY_SET);
+      const nextMap: Record<string, Set<string>> = { ...prev, [activeTabId]: nextSet };
+      const keys = Object.keys(nextMap);
+      if (keys.length > 32) {
+        for (const k of keys) {
+          if (k !== activeTabId) {
+            delete nextMap[k];
+            break;
+          }
+        }
+      }
+      return nextMap;
+    });
+  };
+
   const toggleHeadingFold = (id: string) => {
-    setCollapsedHeadingIds((prev) => {
+    updateCurrentTabCollapsed((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -58,31 +91,41 @@ export function Sidebar({
   };
 
   const toggleFoldAll = () => {
-    if (collapsedHeadingIds.size > 0) {
-      setCollapsedHeadingIds(new Set());
+    if (hasAnyCollapsed) {
+      updateCurrentTabCollapsed(() => new Set());
     } else {
       const parents = new Set<string>();
       for (let i = 0; i < toc.length - 1; i++) {
         if (toc[i + 1].level > toc[i].level) parents.add(toc[i].id);
       }
-      setCollapsedHeadingIds(parents);
+      updateCurrentTabCollapsed(() => parents);
     }
   };
 
   const startResizeDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startW = width;
     const onMove = (mv: MouseEvent) => {
       onResizeWidth(startW + (mv.clientX - startX));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', onEnd);
+      window.removeEventListener('blur', onEnd);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
+    const onEnd = () => {
+      cleanup();
       onResizeCommit();
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', onEnd);
+    window.addEventListener('blur', onEnd);
   };
 
   return (
@@ -98,8 +141,8 @@ export function Sidebar({
             <button
               type="button"
               className="pane-icon-btn"
-              title={collapsedHeadingIds.size > 0 ? '全部展开' : '折叠子标题'}
-              aria-label={collapsedHeadingIds.size > 0 ? '全部展开' : '折叠子标题'}
+              title={hasAnyCollapsed ? '全部展开' : '折叠子标题'}
+              aria-label={hasAnyCollapsed ? '全部展开' : '折叠子标题'}
               onClick={toggleFoldAll}
             >
               <IconFoldVertical size={13} />
@@ -115,9 +158,8 @@ export function Sidebar({
             <span className="sidebar-hint-sub">输入 # 标题 或按 Ctrl+1 生成目录</span>
           </div>
         ) : (
-          <ul className={`toc-list ${visibleTocRows.some((r) => r.hasChildren) ? 'has-fold' : 'flat-toc'}`} data-testid="toc-list">
+          <ul className={`toc-list ${showFoldGutter ? 'has-fold' : 'flat-toc'}`} data-testid="toc-list">
             {visibleTocRows.map(({ item, index, hasChildren, collapsed }) => {
-              const showFoldGutter = visibleTocRows.some((r) => r.hasChildren);
               return (
                 <li key={item.id} className={`toc-item toc-level-${item.level}`}>
                   <div className={`toc-row ${index === activeHeadingIndex ? 'active' : ''}`}>
@@ -159,4 +201,4 @@ export function Sidebar({
       />
     </aside>
   );
-}
+});

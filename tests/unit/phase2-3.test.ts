@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { sanitizeCustomCssStrict } from '../../src/bridge/tauri-api';
+import {
+  sanitizeCustomCssStrict,
+  sanitizeExportStylesheetText,
+} from '../../src/bridge/tauri-api';
 import { renderLatexSafe } from '../../src/editor/math-plugin';
 import { findLiteralSpans } from '../../src/editor/search-highlight';
 import { DocSessionStore } from '../../src/store/doc-session';
@@ -29,6 +32,13 @@ describe('Phase 2 & 3 core contracts', () => {
     const untrusted = await renderLatexSafe('\\href{javascript:alert(1)}{click}', false);
     expect(untrusted.html).not.toContain('<a ');
     expect(untrusted.html).not.toContain('href=');
+
+    // KaTeX DoS bounds: maxSize caps huge rules to 20em and maxExpand rejects recursive macros
+    const hugeRule = await renderLatexSafe('\\rule{999999em}{999999em}', false);
+    expect(hugeRule.html).toContain('border-right-width:20em');
+    expect(hugeRule.html).not.toContain('width:999999em');
+    const recursiveMacro = await renderLatexSafe('\\def\\a{\\a}\\a', false);
+    expect(recursiveMacro.html).toContain('katex-error');
   });
 
   it('sanitizes multiline/minified CSS while preserving base64 // fonts and rejecting backslash escape obfuscation', () => {
@@ -43,6 +53,30 @@ describe('Phase 2 & 3 core contracts', () => {
     expect(clean).not.toContain('https://evil.example');
 
     expect(() => sanitizeCustomCssStrict('@\\69 mport "https://evil.example/x.css";')).toThrow();
+
+    // Blocks CSS <bad-string-token> newline desync, single-pass @import reconstruction, SVG data URI, and export escapes
+    const badStringCss =
+      '.a{content:"\n}\nbody{background:url(https://evil.example/exfil.png);color:#222;}';
+    const cleanedBadStr = sanitizeCustomCssStrict(badStringCss);
+    expect(cleanedBadStr).not.toContain('https://evil.example');
+
+    const reconstructed =
+      'u@import "";rl(https://evil.example/p.png);@im@import "";port "https://evil.example/c.css";';
+    const cleanedRecon = sanitizeCustomCssStrict(reconstructed);
+    expect(cleanedRecon).not.toContain('url(');
+    expect(cleanedRecon.toLowerCase()).not.toContain('@import');
+
+    const svgDataCss =
+      'body{background:url("data:image/svg+xml;base64,PHN2Zz4=");color:#111;} .ok{background:url("data:image/png;base64,iVBORw0KGgo=");}';
+    const cleanedSvg = sanitizeCustomCssStrict(svgDataCss);
+    expect(cleanedSvg).not.toContain('svg+xml');
+    expect(cleanedSvg).toContain('data:image/png;base64,iVBORw0KGgo=');
+
+    const exportEscape = sanitizeExportStylesheetText(
+      'body{background:u\\72 l(https://evil.example/e.png);}',
+    );
+    expect(exportEscape).not.toContain('https://evil.example');
+    expect(exportEscape).not.toContain('url(');
   });
 
   it('tracks focus/typewriter toggles and deduplicates recent files up to 10 items', () => {

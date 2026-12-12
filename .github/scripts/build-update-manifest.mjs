@@ -32,7 +32,26 @@ export function compareSemver(rawA, rawB) {
   if (preA === preB) return 0;
   if (preA === null) return 1;
   if (preB === null) return -1;
-  return preA.localeCompare(preB);
+  const partsA = preA.split('.');
+  const partsB = preB.split('.');
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= partsA.length) return -1;
+    if (i >= partsB.length) return 1;
+    const segA = partsA[i];
+    const segB = partsB[i];
+    if (segA === segB) continue;
+    const numA = /^\d+$/.test(segA);
+    const numB = /^\d+$/.test(segB);
+    if (numA && numB) {
+      const diff = BigInt(segA) - BigInt(segB);
+      if (diff !== 0n) return diff > 0n ? 1 : -1;
+      continue;
+    }
+    if (numA !== numB) return numA ? -1 : 1;
+    return segA < segB ? -1 : 1;
+  }
+  return 0;
 }
 
 export function verifyVersionConsistency({
@@ -256,12 +275,21 @@ async function runPrepareCli(rootDir) {
   }
 
   // Reuse an existing draft release for the same tag if present; refuse to clobber an already published release.
-  const listRes = await ghRequest(apiBase, token, `/repos/${repo}/releases?per_page=30`);
-  if (!listRes.ok) {
-    throw new Error(`Failed to list releases: HTTP ${listRes.status}`);
+  let existing = null;
+  for (let page = 1; page <= 20; page++) {
+    const listRes = await ghRequest(
+      apiBase,
+      token,
+      `/repos/${repo}/releases?per_page=100&page=${page}`,
+    );
+    if (!listRes.ok) {
+      throw new Error(`Failed to list releases (page ${page}): HTTP ${listRes.status}`);
+    }
+    const pageReleases = await listRes.json();
+    if (!Array.isArray(pageReleases) || pageReleases.length === 0) break;
+    existing = pageReleases.find((r) => r.tag_name === tagName) ?? null;
+    if (existing || pageReleases.length < 100) break;
   }
-  const releases = await listRes.json();
-  const existing = releases.find((r) => r.tag_name === tagName);
 
   let release;
   if (existing) {

@@ -345,6 +345,12 @@ test.describe('Typeveil core desktop workflow', () => {
   test('supports Find & Replace with isolated Undo history, Focus Mode (F8), Typewriter Mode (F9), and Recent Files', async ({
     page,
   }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
     await page.goto('/');
     await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
@@ -632,6 +638,12 @@ test.describe('Typeveil core desktop workflow', () => {
   test('fixes Ctrl+B/I double-toggle, Source Mode Ctrl+I/Ctrl+Shift+Z/Ctrl+Y & blank-click focus, self-containing replace, and Shortcuts Esc', async ({
     page,
   }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
     await page.goto('/');
     await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
@@ -683,6 +695,12 @@ test.describe('Typeveil core desktop workflow', () => {
   test('syncs external folder deletions/additions, renders clear nested folder indentation, and allows editing/deleting codeblock language', async ({
     page,
   }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
     await page.goto('/');
     await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
 
@@ -724,7 +742,7 @@ test.describe('Typeveil core desktop workflow', () => {
     expect(optionCount).toBeGreaterThan(10);
 
     // Select all + Backspace deletes cleanly without losing focus, then type 'sql' + Enter!
-    await page.keyboard.press('Control+a');
+    await page.keyboard.press('ControlOrMeta+a');
     await page.keyboard.press('Backspace');
     await expect(langInput).toHaveValue('');
     await page.keyboard.type('sql');
@@ -986,7 +1004,8 @@ test.describe('Typeveil core desktop workflow', () => {
     await expect(previewTable.locator('a[href]')).toHaveCount(0);
 
     // Edit HTML source lazily via edit button and commit with Ctrl+Enter
-    await page.getByTestId('html-edit-btn').first().click({ force: true });
+    await page.locator('.typeveil-prosemirror .typeveil-html-node').first().hover();
+    await page.getByTestId('html-edit-btn').first().click();
     const textarea = page.getByTestId('html-source-textarea');
     await expect(textarea).toBeVisible();
     await textarea.fill('<table><tr><td rowspan="2">bob</td><td><code>ok</code></td></tr><tr><td>2</td></tr></table>');
@@ -1008,10 +1027,13 @@ test.describe('Typeveil core desktop workflow', () => {
     const exportedCheck = await page.evaluate(() => {
       const raw =
         window.__TYPEVEIL_TEST_HOOKS__?.getMockFile('/workspace/HtmlTable.html')?.content ?? '';
+      const bodyIdx = raw.indexOf('<body');
+      const bodyRaw = bodyIdx >= 0 ? raw.slice(bodyIdx) : raw;
       const doc = new DOMParser().parseFromString(raw, 'text/html');
       return {
-        rawHasWrapper: raw.includes('data-typeveil-html-node') || raw.includes('typeveil-html-toolbar'),
-        rawHasInvalidBlockNesting: /<(?:p|h[1-6]|strong|em)\b[^>]*>\s*<table\b/i.test(raw),
+        rawHasWrapper:
+          bodyRaw.includes('data-typeveil-html-node') || bodyRaw.includes('typeveil-html-toolbar'),
+        rawHasInvalidBlockNesting: /<(?:p|h[1-6]|strong|em)\b[^>]*>\s*<table\b/i.test(bodyRaw),
         tableCount: doc.querySelectorAll('.typeveil-prosemirror > table').length,
         strayEmptyPCount: doc.querySelectorAll('.typeveil-prosemirror > p').length,
         hasToolbar: doc.querySelectorAll('.typeveil-html-toolbar, .typeveil-html-editor').length,
@@ -1165,11 +1187,16 @@ test.describe('Typeveil core desktop workflow', () => {
       '最后一段文字',
     );
 
-    // Click bottom heading in left outline -> highlight must stay on "底部章节" even after 350ms scroll lock expires
+    // Click bottom heading in left outline -> highlight must stay on "底部章节" after scroll alignment settles
     const bottomTocBtn = page.getByTestId('toc-list').getByRole('button', { name: '底部章节' });
     await bottomTocBtn.click();
     await expect(bottomTocBtn).toHaveClass(/active/);
-    await page.waitForTimeout(450);
+    await expect(page.locator('.typeveil-source-host .cm-line.cm-focus-active-line')).toContainText(
+      '底部章节',
+    );
+    await page.evaluate(
+      () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+    );
     await expect(bottomTocBtn).toHaveClass(/active/);
   });
 

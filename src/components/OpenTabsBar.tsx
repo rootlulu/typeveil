@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { getTabDisplayLabel, type OpenDocTab } from '../store/doc-session';
 import { IconClose, IconFileText, IconPlus } from './Icons';
 
@@ -10,7 +10,7 @@ interface OpenTabsBarProps {
   onNewTab: () => void;
 }
 
-export function OpenTabsBar({
+export const OpenTabsBar = memo(function OpenTabsBar({
   tabs,
   activeTabId,
   onSelectTab,
@@ -30,7 +30,7 @@ export function OpenTabsBar({
       aria-label="已打开文档标签栏"
       data-testid="open-tabs-bar"
       onWheel={(e) => {
-        if (e.deltaY !== 0) {
+        if (e.deltaY !== 0 && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
           e.currentTarget.scrollLeft += e.deltaY;
         }
       }}
@@ -60,6 +60,15 @@ export function OpenTabsBar({
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 onSelectTab(tab.tabId);
+              } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                if (tabs.length <= 1) return;
+                e.preventDefault();
+                const curIdx = tabs.findIndex((t) => t.tabId === tab.tabId);
+                if (curIdx < 0) return;
+                const nextIdx = (curIdx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+                onSelectTab(tabs[nextIdx].tabId);
+                const tabEls = e.currentTarget.parentElement?.querySelectorAll<HTMLElement>('[role="tab"]');
+                tabEls?.[nextIdx]?.focus();
               }
             }}
           >
@@ -106,4 +115,4 @@ export function OpenTabsBar({
       </button>
     </div>
   );
-}
+});

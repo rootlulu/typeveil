@@ -42,6 +42,20 @@ export function findLiteralSpans(
   return out;
 }
 
+const MAX_SEARCH_DECORATIONS = 2000;
+
+function computeDecorationWindow(total: number, activeIndex: number): [number, number] {
+  if (total <= MAX_SEARCH_DECORATIONS) return [0, total];
+  const half = Math.floor(MAX_SEARCH_DECORATIONS / 2);
+  let start = Math.max(0, activeIndex - half);
+  let end = start + MAX_SEARCH_DECORATIONS;
+  if (end > total) {
+    end = total;
+    start = Math.max(0, end - MAX_SEARCH_DECORATIONS);
+  }
+  return [start, end];
+}
+
 /**
  * Scans ProseMirror textblocks, concatenating contiguous text runs across inline marks
  * while breaking cleanly at atomic inline nodes (`image`, `hardbreak`, `math_inline`) and block boundaries.
@@ -57,29 +71,49 @@ export function collectProseMirrorMatches(
   doc.descendants((node, pos) => {
     if (!node.isTextblock) return true;
 
-    let runText = '';
-    let posMap: number[] = [];
+    const chunks: string[] = [];
+    const spans: Array<{ textStart: number; docStart: number; len: number }> = [];
+    let runLen = 0;
+
+    const mapOffsetToDoc = (targetOffset: number): number => {
+      let lo = 0;
+      let hi = spans.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const s = spans[mid];
+        if (targetOffset < s.textStart) {
+          hi = mid - 1;
+        } else if (targetOffset >= s.textStart + s.len) {
+          lo = mid + 1;
+        } else {
+          return s.docStart + (targetOffset - s.textStart);
+        }
+      }
+      const last = spans[spans.length - 1];
+      return last.docStart + last.len;
+    };
 
     const flushSegment = () => {
-      if (!runText) return;
+      if (chunks.length === 0) return;
+      const runText = chunks.length === 1 ? chunks[0] : chunks.join('');
       const localHits = findLiteralSpans(runText, query, caseSensitive);
       for (const hit of localHits) {
         matches.push({
-          from: posMap[hit.start],
-          to: posMap[hit.end - 1] + 1,
+          from: mapOffsetToDoc(hit.start),
+          to: mapOffsetToDoc(hit.end - 1) + 1,
         });
       }
-      runText = '';
-      posMap = [];
+      chunks.length = 0;
+      spans.length = 0;
+      runLen = 0;
     };
 
     node.forEach((child, offset) => {
       if (child.isText && child.text) {
         const childStart = pos + 1 + offset;
-        for (let i = 0; i < child.text.length; i++) {
-          runText += child.text[i];
-          posMap.push(childStart + i);
-        }
+        chunks.push(child.text);
+        spans.push({ textStart: runLen, docStart: childStart, len: child.text.length });
+        runLen += child.text.length;
       } else {
         flushSegment();
       }
@@ -104,11 +138,22 @@ function buildPmSearchState(doc: ProseNode, spec: SearchQuerySpec) {
   }
   const clampedIdx = ((spec.activeIndex % matches.length) + matches.length) % matches.length;
   const normalizedSpec = { ...spec, activeIndex: clampedIdx };
-  const decos = matches.map((m, idx) =>
-    PmDecoration.inline(m.from, m.to, {
-      class: idx === clampedIdx ? 'typeveil-find-match typeveil-find-match-active' : 'typeveil-find-match',
-    }),
-  );
+  const [winStart, winEnd] = computeDecorationWindow(matches.length, clampedIdx);
+  const decos: PmDecoration[] = [];
+  for (let idx = winStart; idx < winEnd; idx++) {
+    const m = matches[idx];
+    const active = idx === clampedIdx;
+    decos.push(
+      PmDecoration.inline(
+        m.from,
+        m.to,
+        {
+          class: active ? 'typeveil-find-match typeveil-find-match-active' : 'typeveil-find-match',
+        },
+        { searchMatch: true, active },
+      ),
+    );
+  }
   return {
     spec: normalizedSpec,
     matches,
@@ -116,7 +161,9 @@ function buildPmSearchState(doc: ProseNode, spec: SearchQuerySpec) {
   };
 }
 
-export function createProseMirrorSearchPlugin(): Plugin {
+export function createProseMirrorSearchPlugin(
+  onMatchesChange?: (stats: { total: number; activeIndex: number }) => void,
+): Plugin {
   return new Plugin({
     key: pmSearchPluginKey,
     state: {
@@ -133,6 +180,20 @@ export function createProseMirrorSearchPlugin(): Plugin {
         return prev;
       },
     },
+    view: () => ({
+      update: (view, prevState) => {
+        if (!onMatchesChange || view.state.doc.eq(prevState.doc)) return;
+        const cur = pmSearchPluginKey.getState(view.state);
+        const prev = pmSearchPluginKey.getState(prevState);
+        if (!cur?.spec.query) return;
+        if (
+          cur.matches.length !== prev?.matches.length ||
+          cur.spec.activeIndex !== prev?.spec.activeIndex
+        ) {
+          onMatchesChange({ total: cur.matches.length, activeIndex: cur.spec.activeIndex });
+        }
+      },
+    }),
     props: {
       decorations(state) {
         return pmSearchPluginKey.getState(state)?.deco ?? PmDecorationSet.empty;
@@ -161,9 +222,13 @@ export function updateProseMirrorSearch(
   if (scrollToActive) {
     const active = next.matches[next.spec.activeIndex];
     if (active) {
-      const domPos = view.domAtPos(active.from);
-      const el = domPos.node instanceof HTMLElement ? domPos.node : domPos.node.parentElement;
-      el?.scrollIntoView({ block: 'center' });
+      try {
+        const domPos = view.domAtPos(active.from);
+        const el = domPos.node instanceof HTMLElement ? domPos.node : domPos.node.parentElement;
+        el?.scrollIntoView({ block: 'center' });
+      } catch {
+        // Ignore transient DOM lookup errors inside custom NodeViews.
+      }
     }
   }
   return { total: next.matches.length, activeIndex: next.spec.activeIndex };
@@ -256,11 +321,17 @@ export const cmSearchField = StateField.define<{
       return { spec: { ...spec, activeIndex: 0 }, matches, deco: CmDecoration.none };
     }
     const clampedIdx = ((spec.activeIndex % matches.length) + matches.length) % matches.length;
-    const decos = matches.map((m, idx) =>
-      CmDecoration.mark({
-        class: idx === clampedIdx ? 'typeveil-find-match typeveil-find-match-active' : 'typeveil-find-match',
-      }).range(m.from, m.to),
-    );
+    const [winStart, winEnd] = computeDecorationWindow(matches.length, clampedIdx);
+    const decos = [];
+    for (let idx = winStart; idx < winEnd; idx++) {
+      const m = matches[idx];
+      decos.push(
+        CmDecoration.mark({
+          class:
+            idx === clampedIdx ? 'typeveil-find-match typeveil-find-match-active' : 'typeveil-find-match',
+        }).range(m.from, m.to),
+      );
+    }
     return {
       spec: { ...spec, activeIndex: clampedIdx },
       matches,

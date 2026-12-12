@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { CustomThemeItem, LicenseStatusPayload } from '../bridge/tauri-api';
 import { BUILTIN_THEMES, type EditorMode, type ThemeId, type WordStats } from '../store/doc-session';
 import { IconCode, IconHelpCircle, IconSidebarLeft, IconSidebarRight } from './Icons';
+import { ESCAPE_PRIORITY, useEscapeLayer } from './modal-layer';
 
 interface StatusBarProps {
   sidebarOpen: boolean;
@@ -31,7 +32,7 @@ interface StatusBarProps {
   onOpenThemePopover: () => void;
 }
 
-export function StatusBar({
+export const StatusBar = memo(function StatusBar({
   sidebarOpen,
   folderPanelOpen,
   mode,
@@ -62,6 +63,8 @@ export function StatusBar({
   const statsPopoverRef = useRef<HTMLDivElement | null>(null);
   const wordcountBtnRef = useRef<HTMLButtonElement | null>(null);
 
+  useEscapeLayer(statsOpen, ESCAPE_PRIORITY.POPOVER, () => setStatsOpen(false));
+
   useEffect(() => {
     if (!statsOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -74,14 +77,9 @@ export function StatusBar({
         setStatsOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setStatsOpen(false);
-    };
     window.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
     };
   }, [statsOpen]);
 
@@ -187,6 +185,8 @@ export function StatusBar({
           ref={wordcountBtnRef}
           type="button"
           className="status-ghost-btn"
+          aria-expanded={statsOpen}
+          aria-haspopup="dialog"
           data-testid="wordcount-btn"
           onClick={() => {
             const next = !statsOpen;
@@ -217,63 +217,62 @@ export function StatusBar({
           <IconSidebarRight size={13} />
           <span>文件夹</span>
         </button>
+      </div>
 
-        {statsOpen && (
-          <div
-            ref={statsPopoverRef}
-            className="stats-popover"
-            data-testid="stats-popover"
-            onMouseLeave={() => setStatsOpen(false)}
-          >
-            <div className="stats-row">
-              <span>词数</span>
-              <strong>{stats.words}</strong>
-            </div>
-            <div className="stats-row">
-              <span>字符（不含换行）</span>
-              <strong>{stats.chars}</strong>
-            </div>
-            <div className="stats-row">
-              <span>行数</span>
-              <strong>{stats.lines}</strong>
-            </div>
-            <div className="stats-row">
-              <span>预计阅读</span>
-              <strong>{stats.readingMinutes === 0 ? '0 分钟' : `约 ${stats.readingMinutes} 分钟`}</strong>
-            </div>
-            <div className="stats-divider" />
-            <div className="theme-pills" role="group" aria-label="内置主题切换">
-              {BUILTIN_THEMES.map((t) => (
+      {statsOpen && (
+        <div
+          ref={statsPopoverRef}
+          className="stats-popover"
+          data-testid="stats-popover"
+        >
+          <div className="stats-row">
+            <span>词数</span>
+            <strong>{stats.words}</strong>
+          </div>
+          <div className="stats-row">
+            <span>字符（不含换行）</span>
+            <strong>{stats.chars}</strong>
+          </div>
+          <div className="stats-row">
+            <span>行数</span>
+            <strong>{stats.lines}</strong>
+          </div>
+          <div className="stats-row">
+            <span>预计阅读</span>
+            <strong>{stats.readingMinutes === 0 ? '0 分钟' : `约 ${stats.readingMinutes} 分钟`}</strong>
+          </div>
+          <div className="stats-divider" />
+          <div className="theme-pills" role="group" aria-label="内置主题切换">
+            {BUILTIN_THEMES.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                data-testid={`theme-pill-${t.id}`}
+                className={`theme-pill ${theme === t.id ? 'active' : ''}`}
+                title={t.label}
+                onClick={() => onSelectTheme(t.id)}
+              >
+                {t.shortLabel}
+              </button>
+            ))}
+          </div>
+          {customThemes.length > 0 && (
+            <div className="custom-themes-list" data-testid="custom-themes-list">
+              {customThemes.map((ct) => (
                 <button
-                  key={t.id}
+                  key={ct.id}
                   type="button"
-                  data-testid={`theme-pill-${t.id}`}
-                  className={`theme-pill ${theme === t.id ? 'active' : ''}`}
-                  title={t.label}
-                  onClick={() => onSelectTheme(t.id)}
+                  data-testid={`theme-pill-${ct.id}`}
+                  className={`theme-pill custom-theme-pill ${theme === ct.id ? 'active' : ''}`}
+                  onClick={() => onSelectTheme(ct.id as ThemeId)}
                 >
-                  {t.shortLabel}
+                  {ct.label}
                 </button>
               ))}
             </div>
-            {customThemes.length > 0 && (
-              <div className="custom-themes-list" data-testid="custom-themes-list">
-                {customThemes.map((ct) => (
-                  <button
-                    key={ct.id}
-                    type="button"
-                    data-testid={`theme-pill-${ct.id}`}
-                    className={`theme-pill custom-theme-pill ${theme === ct.id ? 'active' : ''}`}
-                    onClick={() => onSelectTheme(ct.id as ThemeId)}
-                  >
-                    {ct.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </footer>
   );
-}
+});

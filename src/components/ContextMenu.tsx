@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ESCAPE_PRIORITY, useEscapeLayer } from './modal-layer';
 
 interface ContextMenuProps {
   open: boolean;
@@ -9,8 +10,34 @@ interface ContextMenuProps {
   onClose: () => void;
 }
 
-export function ContextMenu({ open, x, y, inTable, onAction, onClose }: ContextMenuProps) {
+export const ContextMenu = memo(function ContextMenu({
+  open,
+  x,
+  y,
+  inTable,
+  onAction,
+  onClose,
+}: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
+
+  useEscapeLayer(open, ESCAPE_PRIORITY.POPOVER, onClose);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const el = menuRef.current;
+    if (!el || typeof window === 'undefined') {
+      setPos({ left: Math.max(8, x), top: Math.max(8, y) });
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+    const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+    setPos({
+      left: Math.max(8, Math.min(x, maxLeft)),
+      top: Math.max(8, Math.min(y, maxTop)),
+    });
+  }, [open, x, y, inTable]);
 
   useEffect(() => {
     if (!open) return;
@@ -19,25 +46,16 @@ export function ContextMenu({ open, x, y, inTable, onAction, onClose }: ContextM
         onClose();
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
     const onBlur = () => onClose();
     window.addEventListener('mousedown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('mousedown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('blur', onBlur);
     };
   }, [open, onClose]);
 
   if (!open) return null;
-
-  const estHeight = inTable ? 470 : 350;
-  const safeLeft = typeof window !== 'undefined' ? Math.min(x, window.innerWidth - 245) : x;
-  const safeTop = typeof window !== 'undefined' ? Math.min(y, window.innerHeight - estHeight) : y;
 
   const trigger = (id: string) => {
     onClose();
@@ -49,7 +67,7 @@ export function ContextMenu({ open, x, y, inTable, onAction, onClose }: ContextM
       ref={menuRef}
       className="typeveil-context-menu"
       data-testid="editor-context-menu"
-      style={{ left: `${Math.max(8, safeLeft)}px`, top: `${Math.max(8, safeTop)}px` }}
+      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
       role="menu"
       onMouseDown={(e) => e.preventDefault()}
     >
@@ -118,4 +136,4 @@ export function ContextMenu({ open, x, y, inTable, onAction, onClose }: ContextM
       )}
     </div>
   );
-}
+});

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { type CustomThemeItem, desktopApi, isMacPlatform } from '../bridge/tauri-api';
 import { BUILTIN_THEMES, getDisplayFileName, type EditorMode, type ThemeId } from '../store/doc-session';
+import { ESCAPE_PRIORITY, useEscapeLayer } from './modal-layer';
 
 type TopMenuKey = 'file' | 'edit' | 'para' | 'fmt' | 'view' | 'theme' | 'help';
 
@@ -31,7 +32,7 @@ interface TitleBarProps {
   onMenuAction: (actionId: string) => void;
 }
 
-export function TitleBar({
+export const TitleBar = memo(function TitleBar({
   activeFileName,
   locked = false,
   sidebarOpen,
@@ -53,6 +54,8 @@ export function TitleBar({
   const [openMenu, setOpenMenu] = useState<TopMenuKey | null>(null);
   const menuBarRef = useRef<HTMLDivElement | null>(null);
 
+  useEscapeLayer(Boolean(openMenu), ESCAPE_PRIORITY.POPOVER, () => setOpenMenu(null));
+
   useEffect(() => {
     if (!openMenu) return;
     const onDocDown = (e: MouseEvent) => {
@@ -60,16 +63,11 @@ export function TitleBar({
         setOpenMenu(null);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu(null);
-    };
     const onBlur = () => setOpenMenu(null);
     window.addEventListener('mousedown', onDocDown);
-    window.addEventListener('keydown', onKey);
     window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('mousedown', onDocDown);
-      window.removeEventListener('keydown', onKey);
       window.removeEventListener('blur', onBlur);
     };
   }, [openMenu]);
@@ -153,7 +151,7 @@ export function TitleBar({
           { kind: 'item', id: 'para.table', label: '插入表格', shortcut: `${mod}T` },
           { kind: 'item', id: 'para.codeblock', label: '围栏代码块', shortcut: `${mod}Shift+K` },
           { kind: 'item', id: 'para.mathblock', label: '数学公式块', shortcut: `${mod}Shift+M` },
-          { kind: 'item', id: 'para.quote', label: '引用块', shortcut: `${mod}Shift+Q` },
+          { kind: 'item', id: 'para.quote', label: '引用块', shortcut: isMac ? 'Cmd+Alt+Q' : 'Ctrl+Shift+Q' },
           { kind: 'sep' },
           { kind: 'item', id: 'para.ul', label: '无序列表', shortcut: `${mod}Shift+]` },
           { kind: 'item', id: 'para.ol', label: '有序列表', shortcut: `${mod}Shift+[` },
@@ -166,7 +164,7 @@ export function TitleBar({
           { kind: 'item', id: 'fmt.bold', label: '加粗', shortcut: `${mod}B` },
           { kind: 'item', id: 'fmt.italic', label: '斜体', shortcut: `${mod}I` },
           { kind: 'item', id: 'fmt.strike', label: '删除线', shortcut: 'Alt+Shift+5' },
-          { kind: 'item', id: 'fmt.code', label: '行内代码', shortcut: `${mod}\`` },
+          { kind: 'item', id: 'fmt.code', label: '行内代码', shortcut: 'Ctrl+`' },
           { kind: 'sep' },
           { kind: 'item', id: 'fmt.link', label: '超链接…', shortcut: `${mod}K` },
           { kind: 'item', id: 'fmt.image', label: '插入本地图片…', shortcut: `${mod}Shift+I` },
@@ -379,4 +377,4 @@ export function TitleBar({
       </div>
     </header>
   );
-}
+});

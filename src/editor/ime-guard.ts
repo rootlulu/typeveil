@@ -5,28 +5,44 @@
 export class ImeAndInputGuard {
   private composing = false;
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
+  private focusOutTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingAfterComposition: Array<() => void> = [];
 
   get isComposing(): boolean {
     return this.composing;
   }
 
+  private clearTimers(): void {
+    if (this.settleTimer) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+    if (this.focusOutTimer) {
+      clearTimeout(this.focusOutTimer);
+      this.focusOutTimer = null;
+    }
+  }
+
   private flushPending(): void {
     this.composing = false;
     const queued = this.pendingAfterComposition.splice(0);
-    for (const fn of queued) fn();
+    for (const fn of queued) {
+      try {
+        fn();
+      } catch (err) {
+        console.error('[ImeAndInputGuard] settled callback failed:', err);
+      }
+    }
   }
 
   attach(container: HTMLElement): () => void {
     const onCompositionStart = () => {
-      if (this.settleTimer) {
-        clearTimeout(this.settleTimer);
-        this.settleTimer = null;
-      }
+      this.clearTimers();
       this.composing = true;
     };
 
     const onCompositionEnd = () => {
+      this.clearTimers();
       // Defer releasing composition lock by one macrotask so the final committed text
       // lands cleanly in ProseMirror / CodeMirror state before any mode switch or sync runs.
       this.settleTimer = setTimeout(() => {
@@ -37,11 +53,16 @@ export class ImeAndInputGuard {
 
     const onFocusOut = () => {
       if (!this.composing) return;
-      if (this.settleTimer) {
-        clearTimeout(this.settleTimer);
-        this.settleTimer = null;
+      // Delay fallback release slightly so WebKit/Blink can deliver native compositionend/input first.
+      if (this.focusOutTimer) {
+        clearTimeout(this.focusOutTimer);
       }
-      this.flushPending();
+      this.focusOutTimer = setTimeout(() => {
+        this.focusOutTimer = null;
+        if (this.composing && !this.settleTimer) {
+          this.flushPending();
+        }
+      }, 50);
     };
 
     const SMART_GLYPHS = new Set(['—', '–', '“', '”', '‘', '’', '…']);
@@ -57,10 +78,7 @@ export class ImeAndInputGuard {
     container.addEventListener('beforeinput', onBeforeInput, true);
 
     return () => {
-      if (this.settleTimer) {
-        clearTimeout(this.settleTimer);
-        this.settleTimer = null;
-      }
+      this.clearTimers();
       this.flushPending();
       container.removeEventListener('compositionstart', onCompositionStart, true);
       container.removeEventListener('compositionend', onCompositionEnd, true);

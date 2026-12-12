@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { memo, useRef } from 'react';
+import { ESCAPE_PRIORITY, useModalBehavior } from './modal-layer';
 
 export interface AppDialogRequest {
   kind: 'confirm' | 'alert';
@@ -14,26 +15,21 @@ interface AppDialogModalProps {
   onResolve: (confirmed: boolean) => void;
 }
 
-export function AppDialogModal({ request, onResolve }: AppDialogModalProps) {
+export const AppDialogModal = memo(function AppDialogModal({
+  request,
+  onResolve,
+}: AppDialogModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  useEffect(() => {
-    if (!request) return;
-    if (request.kind === 'confirm' && request.danger) {
-      cancelBtnRef.current?.focus();
-    } else {
-      confirmBtnRef.current?.focus();
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onResolve(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onResolve, request]);
+  const isDangerConfirm = Boolean(request && request.kind === 'confirm' && request.danger);
+  const { onBackdropMouseDown, onBackdropClick } = useModalBehavior(Boolean(request), dialogRef, {
+    priority: ESCAPE_PRIORITY.DIALOG_TOPMOST,
+    canClose: true,
+    onClose: () => onResolve(false),
+    initialFocusRef: isDangerConfirm ? cancelBtnRef : confirmBtnRef,
+  });
 
   if (!request) return null;
 
@@ -43,11 +39,13 @@ export function AppDialogModal({ request, onResolve }: AppDialogModalProps) {
 
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop modal-backdrop-topmost"
       data-testid="app-dialog-modal"
-      onClick={() => onResolve(false)}
+      onMouseDown={onBackdropMouseDown}
+      onClick={onBackdropClick}
     >
       <div
+        ref={dialogRef}
         className="close-confirm-dialog"
         role={isConfirm ? 'alertdialog' : 'dialog'}
         aria-modal="true"
@@ -81,4 +79,4 @@ export function AppDialogModal({ request, onResolve }: AppDialogModalProps) {
       </div>
     </div>
   );
-}
+});

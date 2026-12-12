@@ -28,6 +28,13 @@ body.exported-paper {
     --code-bg: #f6f8fa !important;
     --inline-code-bg: rgba(175, 184, 193, 0.2) !important;
     --table-stripe-bg: #f6f8fa !important;
+    --code-token-heading: #0550ae !important;
+    --code-token-keyword: #cf222e !important;
+    --code-token-string: #0a3069 !important;
+    --code-token-number: #0550ae !important;
+    --code-token-func: #8250df !important;
+    --code-token-type: #953800 !important;
+    --code-token-comment: #6e7781 !important;
   }
 
   /* Release 100vh viewport lock so WKWebView / WebView2 prints ALL pages instead of clipping page 1 */
@@ -56,6 +63,7 @@ body.exported-paper {
   .find-replace-bar,
   .typeveil-context-menu,
   .modal-backdrop,
+  .license-locked-stage,
   .typeveil-table-toolbar,
   .typeveil-heading-picker,
   .typeveil-image-editor-bar,
@@ -160,7 +168,9 @@ body.exported-paper {
 
   tr,
   blockquote,
-  img {
+  img,
+  .typeveil-math-block,
+  .typeveil-mermaid-export {
     break-inside: avoid;
     page-break-inside: avoid;
   }
