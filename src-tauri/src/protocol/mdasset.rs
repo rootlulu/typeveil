@@ -1,13 +1,23 @@
+use crate::commands::fs_atomic::path_eq_or_strip_prefix;
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tauri::http::{header, Method, Request, Response, StatusCode};
 
-static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+fn generate_doc_token() -> Result<String, String> {
+    let mut rnd = [0u8; 16];
+    typeveil_license_core::fill_random_bytes(&mut rnd)?;
+    let mut out = String::with_capacity(4 + 32);
+    out.push_str("doc-");
+    for b in rnd {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedNodeId {
@@ -126,6 +136,7 @@ impl VerifiedNodeId {
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(dir)
                 .map_err(|e| format!("打开目录句柄失败: {e}"))?;
+            crate::commands::fs_atomic::verify_windows_handle_matches_path(&f, dir)?;
             let meta = f
                 .metadata()
                 .map_err(|e| format!("读取目录句柄元数据失败: {e}"))?;
@@ -234,9 +245,48 @@ impl MdAssetRegistry {
         inherit_workspace_root: bool,
         promote_active: bool,
     ) -> Result<String, String> {
-        let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let doc_token = format!("doc-{pid:x}-{seq:x}");
+        let doc_token = generate_doc_token()?;
+        // Pre-compute target workspace root & its node identity outside the write lock to avoid blocking mdasset:// readers.
+        let (planned_ws, planned_root_id) = {
+            let guard = self
+                .scopes
+                .read()
+                .map_err(|_| "Asset scope lock poisoned".to_string())?;
+            let existing_ws = guard
+                .get(window_label)
+                .and_then(|entry| entry.workspace_root.clone());
+            let has_root_id = guard
+                .get(window_label)
+                .and_then(|entry| entry.workspace_root_id.as_ref())
+                .is_some();
+            let next_ws = if inherit_workspace_root {
+                existing_ws
+                    .clone()
+                    .filter(|root| canonical_dir.starts_with(root))
+                    .or(existing_ws.clone())
+                    .unwrap_or_else(|| canonical_dir.clone())
+            } else {
+                existing_ws
+                    .clone()
+                    .filter(|root| canonical_dir.starts_with(root))
+                    .unwrap_or_else(|| canonical_dir.clone())
+            };
+            let need_id = existing_ws.as_ref() != Some(&next_ws) || !has_root_id;
+            (next_ws, need_id)
+        };
+        let precomputed_root_id = if planned_root_id {
+            if planned_ws == canonical_dir {
+                match verified_dir_id {
+                    Some(id) if id.is_dir => Some(id),
+                    _ => Some(VerifiedNodeId::from_dir_path_nofollow(&planned_ws)?),
+                }
+            } else {
+                Some(VerifiedNodeId::from_dir_path_nofollow(&planned_ws)?)
+            }
+        } else {
+            None
+        };
+
         let mut guard = self
             .scopes
             .write()
@@ -258,12 +308,11 @@ impl MdAssetRegistry {
         };
         let root_changed = entry.workspace_root.as_ref() != Some(&next_ws);
         if root_changed || entry.workspace_root_id.is_none() {
-            // Bind handle-verified dir_id directly when the workspace root is the opened doc's parent;
-            // never overwrite an existing ancestor workspace_root_id with a child dir_id.
-            let root_id = if next_ws == canonical_dir {
-                match verified_dir_id {
-                    Some(id) if id.is_dir => id,
-                    _ => VerifiedNodeId::from_dir_path_nofollow(&next_ws)?,
+            let root_id = if next_ws == planned_ws {
+                if let Some(id) = precomputed_root_id {
+                    id
+                } else {
+                    VerifiedNodeId::from_dir_path_nofollow(&next_ws)?
                 }
             } else {
                 VerifiedNodeId::from_dir_path_nofollow(&next_ws)?
@@ -302,22 +351,28 @@ impl MdAssetRegistry {
         candidate_canonical: &Path,
         exclude_token: Option<&str>,
     ) -> bool {
-        let Ok(guard) = self.scopes.read() else {
-            return false;
-        };
-        let Some(entry) = guard.get(window_label) else {
-            return false;
-        };
-        entry.open_docs.values().any(|d| {
-            if Some(d.doc_token.as_str()) == exclude_token {
+        let other_paths: Vec<PathBuf> = {
+            let Ok(guard) = self.scopes.read() else {
                 return false;
+            };
+            let Some(entry) = guard.get(window_label) else {
+                return false;
+            };
+            let mut paths = Vec::new();
+            for d in entry.open_docs.values() {
+                if Some(d.doc_token.as_str()) == exclude_token {
+                    continue;
+                }
+                if d.canonical_doc_path == candidate_canonical {
+                    return true;
+                }
+                paths.push(d.canonical_doc_path.clone());
             }
-            if d.canonical_doc_path == candidate_canonical {
-                return true;
-            }
-            // Ask the live OS filesystem kernel directly (`GetFinalPathNameByHandleW` / `realpath`)
-            // whether `d.canonical_doc_path` resolves to the exact same on-disk entry as `candidate_canonical`!
-            fs::canonicalize(&d.canonical_doc_path)
+            paths
+        };
+        // Perform live OS path canonicalization outside `scopes` read lock.
+        other_paths.into_iter().any(|p| {
+            fs::canonicalize(&p)
                 .map(|live_p| live_p == candidate_canonical)
                 .unwrap_or(false)
         })
@@ -330,10 +385,11 @@ impl MdAssetRegistry {
         let Some(entry) = guard.get(window_label) else {
             return false;
         };
-        entry
-            .open_docs
-            .values()
-            .any(|d| d.canonical_doc_path == candidate)
+        entry.open_docs.values().any(|d| {
+            path_eq_or_strip_prefix(&d.canonical_doc_path, candidate)
+                .map(|rel| rel.as_os_str().is_empty())
+                .unwrap_or(false)
+        })
     }
 
     pub fn has_any_open_docs(&self, window_label: &str) -> bool {
@@ -497,24 +553,30 @@ impl MdAssetRegistry {
         old_base: &Path,
         new_base: &Path,
     ) -> Result<(Vec<RenamedTabPayload>, Option<PathBuf>), String> {
-        let mut guard = self
-            .scopes
-            .write()
-            .map_err(|_| "Asset scope lock poisoned".to_string())?;
-        let Some(entry) = guard.get_mut(window_label) else {
-            return Ok((Vec::new(), None));
-        };
-        let pid = std::process::id();
-        let mut matched_old = Vec::new();
-        for (tok, doc) in &entry.open_docs {
-            if doc.canonical_doc_path == old_base {
-                matched_old.push((tok.clone(), new_base.to_path_buf()));
-            } else if let Ok(rel) = doc.canonical_doc_path.strip_prefix(old_base) {
-                matched_old.push((tok.clone(), new_base.join(rel)));
+        let matched_old: Vec<(String, PathBuf)> = {
+            let guard = self
+                .scopes
+                .read()
+                .map_err(|_| "Asset scope lock poisoned".to_string())?;
+            let Some(entry) = guard.get(window_label) else {
+                return Ok((Vec::new(), None));
+            };
+            let mut out = Vec::new();
+            for (tok, doc) in &entry.open_docs {
+                if let Some(rel) = path_eq_or_strip_prefix(&doc.canonical_doc_path, old_base) {
+                    let next_path = if rel.as_os_str().is_empty() {
+                        new_base.to_path_buf()
+                    } else {
+                        new_base.join(rel)
+                    };
+                    out.push((tok.clone(), next_path));
+                }
             }
-        }
-        let mut payloads = Vec::with_capacity(matched_old.len());
-        let mut promoted_active_path = None;
+            out
+        };
+
+        // Canonicalize renamed paths & generate replacement tokens outside the write lock.
+        let mut prepared = Vec::with_capacity(matched_old.len());
         for (old_tok, next_doc_path) in matched_old {
             let parent = next_doc_path
                 .parent()
@@ -523,9 +585,23 @@ impl MdAssetRegistry {
                 fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
             let canonical_doc_path =
                 fs::canonicalize(&next_doc_path).unwrap_or_else(|_| next_doc_path.clone());
-            let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let new_tok = format!("doc-{pid:x}-{seq:x}");
-            entry.open_docs.remove(&old_tok);
+            let new_tok = generate_doc_token()?;
+            prepared.push((old_tok, new_tok, canonical_doc_path, canonical_dir));
+        }
+
+        let mut guard = self
+            .scopes
+            .write()
+            .map_err(|_| "Asset scope lock poisoned".to_string())?;
+        let Some(entry) = guard.get_mut(window_label) else {
+            return Ok((Vec::new(), None));
+        };
+        let mut payloads = Vec::with_capacity(prepared.len());
+        let mut promoted_active_path = None;
+        for (old_tok, new_tok, canonical_doc_path, canonical_dir) in prepared {
+            if entry.open_docs.remove(&old_tok).is_none() {
+                continue;
+            }
             entry.open_docs.insert(
                 new_tok.clone(),
                 AuthorizedDocEntry {
@@ -562,9 +638,7 @@ impl MdAssetRegistry {
         entry
             .open_docs
             .values()
-            .filter(|d| {
-                d.canonical_doc_path == target_base || d.canonical_doc_path.starts_with(target_base)
-            })
+            .filter(|d| path_eq_or_strip_prefix(&d.canonical_doc_path, target_base).is_some())
             .map(|d| (d.doc_token.clone(), d.canonical_doc_path.clone()))
             .collect()
     }
@@ -677,38 +751,48 @@ pub fn handle_mdasset_request(
         return empty_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     };
 
+    let (file, meta) = match crate::commands::fs_atomic::open_file_nofollow(&target) {
+        Ok(v) => v,
+        Err(_) => return empty_response(StatusCode::NOT_FOUND),
+    };
+    if meta.len() > crate::commands::fs_atomic::MAX_MDASSET_BYTES {
+        return empty_response(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
     if req.method() == Method::HEAD {
-        let Ok(meta) = fs::metadata(&target) else {
-            return empty_response(StatusCode::NOT_FOUND);
-        };
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
             .header(header::CONTENT_LENGTH, meta.len().to_string())
             .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .header(
                 header::CONTENT_SECURITY_POLICY,
                 "default-src 'none'; style-src 'unsafe-inline'",
             )
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .body(Vec::new())
             .unwrap_or_else(|_| Response::new(Vec::new()));
     }
 
-    let bytes = match fs::read(&target) {
+    let bytes = match crate::commands::fs_atomic::read_file_handle_bounded(
+        file,
+        &meta,
+        crate::commands::fs_atomic::MAX_MDASSET_BYTES,
+        "本地资源",
+    ) {
         Ok(b) => b,
-        Err(_) => return empty_response(StatusCode::NOT_FOUND),
+        Err(_) => return empty_response(StatusCode::PAYLOAD_TOO_LARGE),
     };
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(
             header::CONTENT_SECURITY_POLICY,
             "default-src 'none'; style-src 'unsafe-inline'",
         )
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(bytes)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
@@ -740,6 +824,7 @@ mod tests {
         let token = reg
             .authorize_document("main", &base.join("note.md"), false, true)
             .unwrap();
+        assert!(token.starts_with("doc-") && token.len() == 36);
         let scope = reg.get_scope("main").unwrap();
 
         let ok = resolve_authorized_asset_path(&scope, &format!("/{token}/assets/demo.png")).unwrap();

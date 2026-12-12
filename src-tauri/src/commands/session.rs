@@ -1,6 +1,6 @@
 use crate::commands::fs_atomic::{
     is_permanently_invalid_restorable_file, load_verified_handle_document_bounded,
-    open_file_nofollow, write_bytes_atomic, SingleWindowSaveLock, MAX_EXTERNAL_DOC_BYTES,
+    open_file_nofollow, write_private_bytes_atomic, SingleWindowSaveLock, MAX_EXTERNAL_DOC_BYTES,
 };
 use crate::commands::prefs::resolve_canonical_config_dir;
 use crate::license::LicenseManager;
@@ -11,8 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, State, Window};
+use tauri::{AppHandle, Manager, Window};
 
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SESSION_TABS: usize = 32;
@@ -30,9 +31,20 @@ enum LockOwnership {
     Unowned,
 }
 
-#[derive(Default)]
 pub struct SessionManager {
     lock: Mutex<LockOwnership>,
+    clean_boot_marked: AtomicBool,
+    deferred_clean_entries: Mutex<Vec<StoredSessionEntry>>,
+}
+
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self {
+            lock: Mutex::new(LockOwnership::default()),
+            clean_boot_marked: AtomicBool::new(true),
+            deferred_clean_entries: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -241,6 +253,11 @@ fn ensure_verified_subdir(canonical_parent: &Path, child_name: &str) -> Result<P
         }
     }
     fs::create_dir_all(&candidate).map_err(|e| format!("创建会话目录失败 ({child_name}): {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+    }
     let canonical = fs::canonicalize(&candidate)
         .map_err(|e| format!("规范化会话目录失败 ({child_name}): {e}"))?;
     if !canonical.starts_with(canonical_parent) {
@@ -434,7 +451,7 @@ fn write_manifest_atomic(manifest_path: &Path, manifest: &StoredSessionManifest)
     if bytes.len() as u64 > MAX_SESSION_JSON_BYTES {
         return Err("会话清单超出 256 KiB 体积上限".to_string());
     }
-    write_bytes_atomic(manifest_path, &bytes)
+    write_private_bytes_atomic(manifest_path, &bytes)
 }
 
 fn read_verified_draft_file(drafts_dir: &Path, draft_id: &str) -> Result<String, String> {
@@ -695,13 +712,16 @@ impl SessionManager {
                         continue;
                     }
                     let target_path = drafts_dir.join(format!("{next_draft_id}.md"));
-                    if let Err(err) = write_bytes_atomic(&target_path, content.as_bytes()) {
+                    let existed_before = fs::symlink_metadata(&target_path).is_ok();
+                    if let Err(err) = write_private_bytes_atomic(&target_path, content.as_bytes()) {
                         eprintln!("[typeveil] write session draft failed ({next_draft_id}): {err}");
                         all_dirty_persisted = false;
                         draft_assignments.insert(idx, None);
                         continue;
                     }
-                    newly_written_paths.push(target_path);
+                    if !existed_before {
+                        newly_written_paths.push(target_path);
+                    }
                     total_draft_bytes += len;
                     persisted_drafts.push(PersistedDraftAck {
                         entry_id: cand.entry_id.clone(),
@@ -746,13 +766,30 @@ impl SessionManager {
             });
         }
 
+        if let Ok(deferred) = self.deferred_clean_entries.lock() {
+            for extra in deferred.iter() {
+                if stored_entries.len() >= MAX_SESSION_TABS {
+                    break;
+                }
+                let dup_id = stored_entries.iter().any(|e| e.entry_id == extra.entry_id);
+                let dup_path = extra.path.as_ref().is_some_and(|ep| {
+                    stored_entries
+                        .iter()
+                        .any(|e| e.path.as_deref() == Some(ep.as_str()))
+                });
+                if !dup_id && !dup_path {
+                    stored_entries.push(extra.clone());
+                }
+            }
+        }
+
         let final_active = valid_active_id
             .filter(|aid| stored_entries.iter().any(|e| &e.entry_id == aid))
             .or_else(|| stored_entries.last().map(|e| e.entry_id.clone()));
 
         let manifest = StoredSessionManifest {
             version: SESSION_SCHEMA_VERSION,
-            unclean_run: false,
+            unclean_run: !self.clean_boot_marked.load(Ordering::SeqCst),
             active_entry_id: final_active,
             entries: stored_entries,
         };
@@ -822,28 +859,56 @@ impl SessionManager {
 
         let mut seen_ids = HashSet::new();
         let mut prepared = Vec::new();
-        for (order_idx, entry) in manifest.entries.into_iter().take(MAX_SESSION_TABS).enumerate() {
-            if !is_valid_session_id(&entry.entry_id) || !seen_ids.insert(entry.entry_id.clone()) {
-                continue;
-            }
-            let loaded_draft = if let Some(ref did) = entry.draft_id {
+        let mut preloaded_draft_bytes: usize = 0;
+        let mut kept_draft_ids: HashSet<String> = HashSet::new();
+
+        let raw_entries: Vec<(usize, StoredSessionEntry)> = manifest
+            .entries
+            .into_iter()
+            .take(MAX_SESSION_TABS)
+            .enumerate()
+            .filter(|(_, entry)| {
+                is_valid_session_id(&entry.entry_id) && seen_ids.insert(entry.entry_id.clone())
+            })
+            .collect();
+
+        // Preload drafts with active tab prioritized first, capping total in-memory drafts at 32 MiB
+        // while preserving any over-budget draft IDs in `kept_draft_ids` so disk drafts are never GC'd.
+        let mut draft_preload_order: Vec<usize> = (0..raw_entries.len()).collect();
+        draft_preload_order.sort_by_key(|&i| {
+            let is_act =
+                manifest.active_entry_id.as_deref() == Some(raw_entries[i].1.entry_id.as_str());
+            (if is_act { 0usize } else { 1usize }, raw_entries[i].0)
+        });
+        let mut loaded_drafts_by_idx: HashMap<usize, (String, u64, String)> = HashMap::new();
+        for idx in draft_preload_order {
+            let (_, ref entry) = raw_entries[idx];
+            if let Some(ref did) = entry.draft_id {
                 let expected_prefix = format!("{}-r", entry.entry_id);
                 if did.starts_with(&expected_prefix) {
-                    read_verified_draft_file(&drafts_dir, did)
-                        .ok()
-                        .map(|txt| (did.clone(), entry.draft_revision.unwrap_or(1).max(1), txt))
-                } else {
-                    None
+                    if let Ok(txt) = read_verified_draft_file(&drafts_dir, did) {
+                        if preloaded_draft_bytes.saturating_add(txt.len()) <= MAX_TOTAL_DRAFT_BYTES
+                        {
+                            preloaded_draft_bytes = preloaded_draft_bytes.saturating_add(txt.len());
+                            loaded_drafts_by_idx.insert(
+                                idx,
+                                (did.clone(), entry.draft_revision.unwrap_or(1).max(1), txt),
+                            );
+                        } else {
+                            kept_draft_ids.insert(did.clone());
+                        }
+                    }
                 }
-            } else {
-                None
-            };
+            }
+        }
+
+        for (idx, (order_idx, entry)) in raw_entries.into_iter().enumerate() {
             let is_stored_active =
                 manifest.active_entry_id.as_deref() == Some(entry.entry_id.as_str());
             prepared.push(PreparedEntry {
                 order_idx,
                 entry,
-                loaded_draft,
+                loaded_draft: loaded_drafts_by_idx.remove(&idx),
                 is_stored_active,
             });
         }
@@ -864,9 +929,75 @@ impl SessionManager {
         let mut seen_nodes: Vec<(VerifiedNodeId, String)> = Vec::new();
         let mut active_alias_target: Option<String> = None;
         let mut downgraded_missing_files: Vec<String> = Vec::new();
+        let mut deferred_clean: Vec<StoredSessionEntry> = Vec::new();
         let mut restored_by_order: Vec<(usize, RestoredTabPayload, StoredSessionEntry)> =
             Vec::with_capacity(prepared.len());
-        let mut kept_draft_ids: HashSet<String> = HashSet::new();
+
+        let push_orphan_dirty = |order_idx: usize,
+                                 entry: &StoredSessionEntry,
+                                 did: &str,
+                                 draft_rev: u64,
+                                 draft_text: &str,
+                                 raw_path: Option<&str>,
+                                 eol: String,
+                                 view: PersistedViewState,
+                                 used_payload_bytes: &mut usize,
+                                 kept_draft_ids: &mut HashSet<String>,
+                                 downgraded_missing_files: &mut Vec<String>,
+                                 restored_by_order: &mut Vec<(
+                                     usize,
+                                     RestoredTabPayload,
+                                     StoredSessionEntry,
+                                 )>| {
+            let orphan_name = sanitize_orphan_file_name(entry.orphan_file_name.as_deref())
+                .or_else(|| raw_path.and_then(extract_safe_basename));
+            if raw_path.is_some() {
+                if let Some(ref name) = orphan_name {
+                    downgraded_missing_files.push(name.clone());
+                }
+            }
+            let byte_len = draft_text.len();
+            let line_count = draft_text.bytes().filter(|&b| b == b'\n').count() + 1;
+            *used_payload_bytes = used_payload_bytes.saturating_add(byte_len);
+            kept_draft_ids.insert(did.to_string());
+            let synced_entry = StoredSessionEntry {
+                entry_id: entry.entry_id.clone(),
+                path: None,
+                untitled_index: entry.untitled_index.max(1),
+                orphan_file_name: orphan_name.clone(),
+                draft_id: Some(did.to_string()),
+                draft_revision: Some(draft_rev),
+                base_mtime_ms: None,
+                eol: eol.clone(),
+                has_bom: entry.has_bom,
+                view: view.clone(),
+            };
+            restored_by_order.push((
+                order_idx,
+                RestoredTabPayload {
+                    entry_id: entry.entry_id.clone(),
+                    path: None,
+                    dir_path: None,
+                    workspace_root: None,
+                    doc_token: None,
+                    untitled_index: entry.untitled_index.max(1),
+                    orphan_file_name: orphan_name,
+                    draft_id: Some(did.to_string()),
+                    draft_revision: draft_rev,
+                    raw_baseline: String::new(),
+                    current_markdown: draft_text.to_string(),
+                    eol,
+                    has_bom: entry.has_bom,
+                    mtime_ms: None,
+                    disk_mtime_ms: None,
+                    is_dirty: true,
+                    byte_len,
+                    line_count,
+                    view,
+                },
+                synced_entry,
+            ));
+        };
 
         for idx in load_order {
             let item = &prepared[idx];
@@ -885,19 +1016,33 @@ impl SessionManager {
                         MAX_RESTORE_BASELINE_BYTES,
                     ) {
                         Ok((doc, _canon, node_id)) => {
-                            if let Some((_, first_entry_id)) =
-                                seen_nodes.iter().find(|(id, _)| id == &node_id)
-                            {
-                                if item.is_stored_active && active_alias_target.is_none() {
-                                    active_alias_target = Some(first_entry_id.clone());
-                                }
+                            if seen_nodes.iter().any(|(id, _)| id == &node_id) {
+                                // Duplicate hard-link/alias for a dirty draft: downgrade to orphan dirty tab
+                                // so user edits are never dropped or deleted by GC.
                                 asset_registry.release_tab_token(window_label, &doc.doc_token);
+                                push_orphan_dirty(
+                                    item.order_idx,
+                                    entry,
+                                    did,
+                                    draft_rev,
+                                    draft_text,
+                                    Some(raw_path.as_str()),
+                                    eol,
+                                    view,
+                                    &mut used_payload_bytes,
+                                    &mut kept_draft_ids,
+                                    &mut downgraded_missing_files,
+                                    &mut restored_by_order,
+                                );
                                 continue;
                             }
-                            seen_nodes.push((node_id, entry.entry_id.clone()));
 
-                            if *draft_text == doc.content {
-                                // Draft already matches disk: restore clean and allow redundant draft to be GC'd.
+                            if *draft_text == doc.content
+                                && eol == doc.eol
+                                && entry.has_bom == doc.has_bom
+                            {
+                                seen_nodes.push((node_id, entry.entry_id.clone()));
+                                // Draft already matches disk (including EOL & BOM): restore clean and allow redundant draft to be GC'd.
                                 used_payload_bytes =
                                     used_payload_bytes.saturating_add(doc.byte_len);
                                 let synced_entry = StoredSessionEntry {
@@ -939,6 +1084,31 @@ impl SessionManager {
                                 ));
                             } else {
                                 let byte_len = draft_text.len();
+                                if !item.is_stored_active
+                                    && used_payload_bytes
+                                        .saturating_add(doc.byte_len)
+                                        .saturating_add(byte_len)
+                                        > MAX_RESTORE_TOTAL_PAYLOAD_BYTES
+                                {
+                                    // Preserve 100% of dirty draft text as an orphan tab without fabricating an empty baseline.
+                                    asset_registry.release_tab_token(window_label, &doc.doc_token);
+                                    push_orphan_dirty(
+                                        item.order_idx,
+                                        entry,
+                                        did,
+                                        draft_rev,
+                                        draft_text,
+                                        Some(raw_path.as_str()),
+                                        eol,
+                                        view,
+                                        &mut used_payload_bytes,
+                                        &mut kept_draft_ids,
+                                        &mut downgraded_missing_files,
+                                        &mut restored_by_order,
+                                    );
+                                    continue;
+                                }
+                                seen_nodes.push((node_id, entry.entry_id.clone()));
                                 let line_count =
                                     draft_text.bytes().filter(|&b| b == b'\n').count() + 1;
                                 used_payload_bytes = used_payload_bytes
@@ -987,102 +1157,38 @@ impl SessionManager {
                         Err(_) => {
                             // Underlying file was deleted, moved, turned into symlink, or exceeded 16 MiB:
                             // downgrade to a dirty Untitled tab so zero user draft text is ever lost.
-                            let orphan_name = sanitize_orphan_file_name(
-                                entry.orphan_file_name.as_deref(),
-                            )
-                            .or_else(|| extract_safe_basename(raw_path));
-                            if let Some(ref name) = orphan_name {
-                                downgraded_missing_files.push(name.clone());
-                            }
-                            let byte_len = draft_text.len();
-                            let line_count =
-                                draft_text.bytes().filter(|&b| b == b'\n').count() + 1;
-                            used_payload_bytes = used_payload_bytes.saturating_add(byte_len);
-                            kept_draft_ids.insert(did.clone());
-                            let synced_entry = StoredSessionEntry {
-                                entry_id: entry.entry_id.clone(),
-                                path: None,
-                                untitled_index: entry.untitled_index.max(1),
-                                orphan_file_name: orphan_name.clone(),
-                                draft_id: Some(did.clone()),
-                                draft_revision: Some(draft_rev),
-                                base_mtime_ms: None,
-                                eol: eol.clone(),
-                                has_bom: entry.has_bom,
-                                view: view.clone(),
-                            };
-                            restored_by_order.push((
+                            push_orphan_dirty(
                                 item.order_idx,
-                                RestoredTabPayload {
-                                    entry_id: entry.entry_id.clone(),
-                                    path: None,
-                                    dir_path: None,
-                                    workspace_root: None,
-                                    doc_token: None,
-                                    untitled_index: entry.untitled_index.max(1),
-                                    orphan_file_name: orphan_name,
-                                    draft_id: Some(did.clone()),
-                                    draft_revision: draft_rev,
-                                    raw_baseline: String::new(),
-                                    current_markdown: draft_text.clone(),
-                                    eol,
-                                    has_bom: entry.has_bom,
-                                    mtime_ms: None,
-                                    disk_mtime_ms: None,
-                                    is_dirty: true,
-                                    byte_len,
-                                    line_count,
-                                    view,
-                                },
-                                synced_entry,
-                            ));
+                                entry,
+                                did,
+                                draft_rev,
+                                draft_text,
+                                Some(raw_path.as_str()),
+                                eol,
+                                view,
+                                &mut used_payload_bytes,
+                                &mut kept_draft_ids,
+                                &mut downgraded_missing_files,
+                                &mut restored_by_order,
+                            );
                         }
                     }
                 } else {
                     // Dirty Untitled draft
-                    let orphan_name =
-                        sanitize_orphan_file_name(entry.orphan_file_name.as_deref());
-                    let byte_len = draft_text.len();
-                    let line_count = draft_text.bytes().filter(|&b| b == b'\n').count() + 1;
-                    used_payload_bytes = used_payload_bytes.saturating_add(byte_len);
-                    kept_draft_ids.insert(did.clone());
-                    let synced_entry = StoredSessionEntry {
-                        entry_id: entry.entry_id.clone(),
-                        path: None,
-                        untitled_index: entry.untitled_index.max(1),
-                        orphan_file_name: orphan_name.clone(),
-                        draft_id: Some(did.clone()),
-                        draft_revision: Some(draft_rev),
-                        base_mtime_ms: None,
-                        eol: eol.clone(),
-                        has_bom: entry.has_bom,
-                        view: view.clone(),
-                    };
-                    restored_by_order.push((
+                    push_orphan_dirty(
                         item.order_idx,
-                        RestoredTabPayload {
-                            entry_id: entry.entry_id.clone(),
-                            path: None,
-                            dir_path: None,
-                            workspace_root: None,
-                            doc_token: None,
-                            untitled_index: entry.untitled_index.max(1),
-                            orphan_file_name: orphan_name,
-                            draft_id: Some(did.clone()),
-                            draft_revision: draft_rev,
-                            raw_baseline: String::new(),
-                            current_markdown: draft_text.clone(),
-                            eol,
-                            has_bom: entry.has_bom,
-                            mtime_ms: None,
-                            disk_mtime_ms: None,
-                            is_dirty: true,
-                            byte_len,
-                            line_count,
-                            view,
-                        },
-                        synced_entry,
-                    ));
+                        entry,
+                        did,
+                        draft_rev,
+                        draft_text,
+                        None,
+                        eol,
+                        view,
+                        &mut used_payload_bytes,
+                        &mut kept_draft_ids,
+                        &mut downgraded_missing_files,
+                        &mut restored_by_order,
+                    );
                 }
             } else if let Some(ref raw_path) = entry.path {
                 // Clean named file entry (or entry whose draft file was missing)
@@ -1153,7 +1259,13 @@ impl SessionManager {
                     }
                     Err(_) => {
                         if !is_permanently_invalid_restorable_file(raw_path) {
-                            // Transiently unreadable clean file is skipped for this run without panic.
+                            // Preserve transiently unreadable clean entries (e.g. unmounted volume) in session.json.
+                            deferred_clean.push(StoredSessionEntry {
+                                draft_id: None,
+                                draft_revision: None,
+                                base_mtime_ms: None,
+                                ..entry.clone()
+                            });
                         }
                     }
                 }
@@ -1163,10 +1275,19 @@ impl SessionManager {
         restored_by_order.sort_by_key(|(ord, _, _)| *ord);
 
         let mut tabs = Vec::with_capacity(restored_by_order.len());
-        let mut next_stored_entries = Vec::with_capacity(restored_by_order.len());
+        let mut next_stored_entries =
+            Vec::with_capacity(restored_by_order.len() + deferred_clean.len());
         for (_, tab, stored) in restored_by_order {
             tabs.push(tab);
             next_stored_entries.push(stored);
+        }
+        for extra in &deferred_clean {
+            if next_stored_entries.len() < MAX_SESSION_TABS {
+                next_stored_entries.push(extra.clone());
+            }
+        }
+        if let Ok(mut slot) = self.deferred_clean_entries.lock() {
+            *slot = deferred_clean;
         }
 
         let desired_active = manifest.active_entry_id.as_deref();
@@ -1189,9 +1310,11 @@ impl SessionManager {
 
         // Arm crash-loop breaker (`unclean_run = true`) until frontend editor confirms clean boot,
         // and immediately prune unreferenced draft files & stale temp files.
+        let armed_unclean = !tabs.is_empty();
+        self.clean_boot_marked.store(!armed_unclean, Ordering::SeqCst);
         let updated_manifest = StoredSessionManifest {
             version: SESSION_SCHEMA_VERSION,
-            unclean_run: !tabs.is_empty(),
+            unclean_run: armed_unclean,
             active_entry_id: resolved_active_entry_id.clone(),
             entries: next_stored_entries,
         };
@@ -1207,6 +1330,15 @@ impl SessionManager {
         })
     }
 
+    pub(crate) fn check_lock_ownership_in_dir(&self, canonical_config: &Path) -> Result<bool, String> {
+        let mut guard = self
+            .lock
+            .lock()
+            .map_err(|_| "会话存储互斥锁异常".to_string())?;
+        let (session_dir, _) = resolve_session_dirs(canonical_config)?;
+        ensure_lock_ownership(&mut guard, &session_dir)
+    }
+
     pub(crate) fn mark_clean_boot_in_dir(&self, canonical_config: &Path) -> Result<(), String> {
         let mut guard = self
             .lock
@@ -1216,6 +1348,7 @@ impl SessionManager {
         if !ensure_lock_ownership(&mut guard, &session_dir)? {
             return Ok(());
         }
+        self.clean_boot_marked.store(true, Ordering::SeqCst);
         let manifest_path = session_dir.join("session.json");
         if let Ok(Some(mut manifest)) = read_manifest_strict(&manifest_path) {
             if manifest.unclean_run {
@@ -1252,32 +1385,38 @@ pub async fn persist_session(
 }
 
 #[tauri::command]
-pub fn restore_session(
+pub async fn restore_session(
     app: AppHandle,
     window: Window,
     next_session_id: u64,
-    save_lock: State<'_, SingleWindowSaveLock>,
-    asset_registry: State<'_, MdAssetRegistry>,
-    lifecycle: State<'_, WindowLifecycleRegistry>,
-    session_mgr: State<'_, SessionManager>,
-    license_mgr: State<'_, LicenseManager>,
 ) -> Result<RestoreSessionPayload, String> {
-    license_mgr.ensure_allowed(&app)?;
-    let _guard = save_lock
-        .0
-        .lock()
-        .map_err(|_| "文件保存队列锁异常".to_string())?;
-    if !lifecycle.is_newer_session(window.label(), next_session_id)
-        || asset_registry.has_any_open_docs(window.label())
-    {
-        return Ok(RestoreSessionPayload::empty(true));
-    }
-    let config_dir = resolve_canonical_config_dir(&app)?;
-    let outcome = session_mgr.restore_session_in_dir(&config_dir, window.label(), &asset_registry)?;
-    if !outcome.tabs.is_empty() {
-        lifecycle.reset_for_new_session(window.label(), next_session_id);
-    }
-    Ok(outcome)
+    let window_label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<LicenseManager>().ensure_allowed(&app)?;
+        let save_lock = app.state::<SingleWindowSaveLock>();
+        let asset_registry = app.state::<MdAssetRegistry>();
+        let lifecycle = app.state::<WindowLifecycleRegistry>();
+        let session_mgr = app.state::<SessionManager>();
+        let _guard = save_lock
+            .0
+            .lock()
+            .map_err(|_| "文件保存队列锁异常".to_string())?;
+        let config_dir = resolve_canonical_config_dir(&app)?;
+        if !lifecycle.is_newer_session(&window_label, next_session_id)
+            || asset_registry.has_any_open_docs(&window_label)
+        {
+            let owned = session_mgr.check_lock_ownership_in_dir(&config_dir)?;
+            return Ok(RestoreSessionPayload::empty(owned));
+        }
+        let outcome =
+            session_mgr.restore_session_in_dir(&config_dir, &window_label, &asset_registry)?;
+        if !outcome.tabs.is_empty() {
+            lifecycle.reset_for_new_session(&window_label, next_session_id);
+        }
+        Ok(outcome)
+    })
+    .await
+    .map_err(|e| format!("会话恢复后台任务异常: {e}"))?
 }
 
 #[tauri::command]

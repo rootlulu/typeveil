@@ -2,20 +2,19 @@ use crate::window_setup::WindowLifecycleRegistry;
 use serde::Serialize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::utils::config::BundleType;
 use tauri::utils::platform::{bundle_type, current_exe};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::UpdaterExt;
 
 const GITHUB_RELEASES_BASE: &str = "https://github.com/rootlulu/typeveil/releases";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
 
 #[derive(Default)]
 pub struct AppUpdaterState {
-    cached_update: Mutex<Option<Update>>,
     installing: AtomicBool,
 }
 
@@ -197,10 +196,7 @@ fn emit_progress(app: &AppHandle, payload: UpdateProgressPayload) {
 }
 
 #[tauri::command]
-pub async fn check_app_update(
-    app: AppHandle,
-    state: State<'_, AppUpdaterState>,
-) -> Result<UpdateCheckResult, String> {
+pub async fn check_app_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
     let current_version = app.package_info().version.to_string();
     let (can_in_place_update, unsupported_reason) = detect_current_in_place_support(&app);
 
@@ -216,9 +212,6 @@ pub async fn check_app_update(
         .map_err(|e| format!("检查更新失败：{e}"))?;
 
     let Some(update) = found else {
-        if let Ok(mut guard) = state.cached_update.lock() {
-            *guard = None;
-        }
         return Ok(UpdateCheckResult {
             available: false,
             current_version,
@@ -238,10 +231,6 @@ pub async fn check_app_update(
     });
     let notes = update.body.clone();
     let release_url = build_release_url(&version);
-
-    if let Ok(mut guard) = state.cached_update.lock() {
-        *guard = Some(update);
-    }
 
     Ok(UpdateCheckResult {
         available: true,
@@ -277,35 +266,22 @@ pub async fn install_app_update(
     }
     let _install_guard = InstallGuard(&state.installing);
 
-    let cached = state
-        .cached_update
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .filter(|u| u.version == expected_version);
-
-    let update = match cached {
-        Some(u) => u,
-        None => {
-            let updater = app
-                .updater_builder()
-                .timeout(CHECK_TIMEOUT)
-                .build()
-                .map_err(|e| format!("初始化更新器失败：{e}"))?;
-            let fresh = updater
-                .check()
-                .await
-                .map_err(|e| format!("重新核对更新信息失败：{e}"))?
-                .ok_or_else(|| "当前未检测到可用更新".to_string())?;
-            if fresh.version != expected_version {
-                return Err(format!(
-                    "远端最新版本已变更为 v{}，请重新查看更新日志后再确认升级",
-                    fresh.version
-                ));
-            }
-            fresh
-        }
-    };
+    let updater = app
+        .updater_builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(|e| format!("初始化更新器失败：{e}"))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| format!("重新核对更新信息失败：{e}"))?
+        .ok_or_else(|| "当前未检测到可用更新".to_string())?;
+    if update.version != expected_version {
+        return Err(format!(
+            "远端最新版本已变更为 v{}，请重新查看更新日志后再确认升级",
+            update.version
+        ));
+    }
 
     emit_progress(
         &app,
@@ -350,12 +326,7 @@ pub async fn install_app_update(
             },
         )
         .await
-        .map_err(|e| {
-            if let Ok(mut guard) = state.cached_update.lock() {
-                *guard = None;
-            }
-            format!("下载或签名校验失败：{e}")
-        })?;
+        .map_err(|e| format!("下载或签名校验失败：{e}"))?;
 
     emit_progress(
         &app,

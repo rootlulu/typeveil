@@ -38,6 +38,7 @@ struct WindowDirtyRecord {
     stage: CloseStage,
     active_handshake_id: u64,
     quit_whole_app: bool,
+    last_title: String,
 }
 
 impl Default for WindowDirtyRecord {
@@ -50,6 +51,7 @@ impl Default for WindowDirtyRecord {
             stage: CloseStage::Idle,
             active_handshake_id: 0,
             quit_whole_app: false,
+            last_title: String::new(),
         }
     }
 }
@@ -74,18 +76,23 @@ impl WindowLifecycleRegistry {
         revision: u64,
         saved_revision: u64,
         is_dirty: bool,
-    ) -> bool {
+        title: &str,
+    ) -> Option<bool> {
         if let Ok(mut guard) = self.records.lock() {
             let rec = guard.entry(label.to_string()).or_default();
             if rec.session_id != session_id {
-                return false;
+                return None;
             }
             rec.current_revision = revision;
             rec.saved_revision = saved_revision;
             rec.is_dirty = is_dirty;
-            return true;
+            let title_changed = rec.last_title != title;
+            if title_changed {
+                rec.last_title = title.to_string();
+            }
+            return Some(title_changed);
         }
-        false
+        None
     }
 
     pub fn current_session_id(&self, label: &str) -> u64 {
@@ -371,6 +378,27 @@ pub fn handle_close_request_step<R: Runtime>(
     }
 }
 
+pub fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => {
+            if url.host_str() == Some("tauri.localhost") {
+                return true;
+            }
+            #[cfg(debug_assertions)]
+            if matches!(url.host_str(), Some("127.0.0.1" | "localhost")) && url.port() == Some(5173)
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 pub fn create_main_window<R: Runtime>(
     app: &AppHandle<R>,
     lifecycle: WindowLifecycleRegistry,
@@ -379,7 +407,8 @@ pub fn create_main_window<R: Runtime>(
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title("Untitled — Typeveil")
         .inner_size(1240.0, 820.0)
-        .min_inner_size(640.0, 440.0);
+        .min_inner_size(640.0, 440.0)
+        .on_navigation(|url| is_allowed_main_navigation(url));
 
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -450,7 +479,9 @@ pub fn sync_dirty_state(
     title: String,
     lifecycle: State<'_, WindowLifecycleRegistry>,
 ) {
-    if lifecycle.sync_revision(window.label(), session_id, revision, saved_revision, is_dirty) {
+    if let Some(true) =
+        lifecycle.sync_revision(window.label(), session_id, revision, saved_revision, is_dirty, &title)
+    {
         let _ = window.set_title(&title);
     }
 }
@@ -643,5 +674,27 @@ mod tests {
             PrecheckOutcome::CloseClean
         ));
         assert!(lc.is_quit_whole_app("main"));
+    }
+
+    #[test]
+    fn main_navigation_policy_allows_app_origins_and_blocks_external_urls() {
+        assert!(is_allowed_main_navigation(
+            &tauri::Url::parse("tauri://localhost/index.html").unwrap()
+        ));
+        assert!(is_allowed_main_navigation(
+            &tauri::Url::parse("http://tauri.localhost/").unwrap()
+        ));
+        assert!(is_allowed_main_navigation(
+            &tauri::Url::parse("https://tauri.localhost/").unwrap()
+        ));
+        assert!(is_allowed_main_navigation(
+            &tauri::Url::parse("about:blank").unwrap()
+        ));
+        assert!(!is_allowed_main_navigation(
+            &tauri::Url::parse("https://evil.example/phish").unwrap()
+        ));
+        assert!(!is_allowed_main_navigation(
+            &tauri::Url::parse("file:///etc/passwd").unwrap()
+        ));
     }
 }

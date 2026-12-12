@@ -20,12 +20,10 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         MenuItem::with_id(app, "file.export_pdf", "导出 / 打印 PDF…", true, Some("CmdOrCtrl+P"))?;
     let file_export_html =
         MenuItem::with_id(app, "file.export_html", "导出单文件 HTML…", true, None::<&str>)?;
-    #[cfg(target_os = "macos")]
-    let app_quit = MenuItem::with_id(app, "app.quit", "退出", true, None::<&str>)?;
     #[cfg(not(target_os = "macos"))]
     let app_quit = MenuItem::with_id(app, "app.quit", "退出", true, Some("CmdOrCtrl+Q"))?;
 
-    let file_menu = SubmenuBuilder::new(app, "文件")
+    let file_builder = SubmenuBuilder::new(app, "文件")
         .item(&file_new)
         .item(&file_open)
         .item(&file_open_folder)
@@ -36,10 +34,10 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         .item(&file_autosave)
         .separator()
         .item(&file_export_pdf)
-        .item(&file_export_html)
-        .separator()
-        .item(&app_quit)
-        .build()?;
+        .item(&file_export_html);
+    #[cfg(not(target_os = "macos"))]
+    let file_builder = file_builder.separator().item(&app_quit);
+    let file_menu = file_builder.build()?;
 
     // 2. 编辑 (Edit)
     let edit_undo = MenuItem::with_id(app, "edit.undo", "撤销", true, Some("CmdOrCtrl+Z"))?;
@@ -86,8 +84,11 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         MenuItem::with_id(app, "para.codeblock", "围栏代码块", true, Some("CmdOrCtrl+Shift+K"))?;
     let para_math =
         MenuItem::with_id(app, "para.mathblock", "公式块", true, Some("CmdOrCtrl+Shift+M"))?;
-    let para_quote =
-        MenuItem::with_id(app, "para.quote", "引用块", true, Some("CmdOrCtrl+Shift+Q"))?;
+    #[cfg(target_os = "macos")]
+    let quote_accel = "CmdOrCtrl+Alt+Q";
+    #[cfg(not(target_os = "macos"))]
+    let quote_accel = "CmdOrCtrl+Shift+Q";
+    let para_quote = MenuItem::with_id(app, "para.quote", "引用块", true, Some(quote_accel))?;
     let para_ul =
         MenuItem::with_id(app, "para.ul", "无序列表", true, Some("CmdOrCtrl+Shift+]"))?;
     let para_ol =
@@ -123,8 +124,11 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     let fmt_italic = MenuItem::with_id(app, "fmt.italic", "斜体", true, Some("CmdOrCtrl+I"))?;
     let fmt_strike =
         MenuItem::with_id(app, "fmt.strike", "删除线", true, Some("Alt+Shift+5"))?;
-    let fmt_code =
-        MenuItem::with_id(app, "fmt.code", "行内代码", true, Some("CmdOrCtrl+`"))?;
+    #[cfg(target_os = "macos")]
+    let inline_code_accel = "Ctrl+`";
+    #[cfg(not(target_os = "macos"))]
+    let inline_code_accel = "CmdOrCtrl+`";
+    let fmt_code = MenuItem::with_id(app, "fmt.code", "行内代码", true, Some(inline_code_accel))?;
     let fmt_link = MenuItem::with_id(app, "fmt.link", "超链接…", true, Some("CmdOrCtrl+K"))?;
     let fmt_image =
         MenuItem::with_id(app, "fmt.image", "插入本地图片…", true, Some("CmdOrCtrl+Shift+I"))?;
@@ -146,8 +150,13 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     // 5. 视图与主题 (View & Themes)
     let view_outline =
         MenuItem::with_id(app, "view.show_outline", "大纲", true, Some("CmdOrCtrl+Shift+1"))?;
-    let view_files =
-        MenuItem::with_id(app, "view.show_files", "文件列表", true, Some("CmdOrCtrl+Shift+2"))?;
+    let view_files = MenuItem::with_id(
+        app,
+        "view.toggle_folder_panel",
+        "文件列表",
+        true,
+        Some("CmdOrCtrl+Shift+2"),
+    )?;
     let view_toggle_sidebar = MenuItem::with_id(
         app,
         "view.toggle_sidebar",
@@ -183,14 +192,16 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     let theme_nord = MenuItem::with_id(app, "theme.nord", "主题：Nord 极光", true, None::<&str>)?;
     let theme_folder =
         MenuItem::with_id(app, "theme.open_folder", "自定义主题目录路径…", true, None::<&str>)?;
+    #[cfg(not(target_os = "macos"))]
     let help_check_update =
         MenuItem::with_id(app, "help.check_update", "检查更新…", true, None::<&str>)?;
+    #[cfg(not(target_os = "macos"))]
     let help_license =
         MenuItem::with_id(app, "help.license", "输入激活码 / 授权信息…", true, None::<&str>)?;
     let help_shortcuts =
         MenuItem::with_id(app, "help.shortcuts", "快捷键一览…", true, Some("F1"))?;
 
-    let view_menu = SubmenuBuilder::new(app, "视图与主题")
+    let view_builder = SubmenuBuilder::new(app, "视图与主题")
         .item(&view_outline)
         .item(&view_files)
         .item(&view_toggle_sidebar)
@@ -210,11 +221,10 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         .item(&theme_night)
         .item(&theme_nord)
         .separator()
-        .item(&theme_folder)
-        .item(&help_check_update)
-        .item(&help_license)
-        .item(&help_shortcuts)
-        .build()?;
+        .item(&theme_folder);
+    #[cfg(not(target_os = "macos"))]
+    let view_builder = view_builder.item(&help_check_update).item(&help_license);
+    let view_menu = view_builder.item(&help_shortcuts).build()?;
 
     #[cfg(target_os = "macos")]
     {

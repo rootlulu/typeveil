@@ -62,6 +62,17 @@ struct TrialRecord {
     mac: String,
 }
 
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn write_atomic_local(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
@@ -69,18 +80,25 @@ pub fn write_atomic_local(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let raw_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state");
+    let safe_prefix = truncate_utf8_prefix(raw_name, 140);
     let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("state"),
+        ".{safe_prefix}.tmp.{}.{}",
         std::process::id(),
         seq
     );
     let tmp_path: PathBuf = parent.join(tmp_name);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut f = open_opts
         .open(&tmp_path)
         .map_err(|e| format!("创建临时文件失败: {e}"))?;
     if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
@@ -102,6 +120,10 @@ pub fn write_atomic_local(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    getrandom::fill(buf).map_err(|e| format!("生成安全随机字节失败: {e}"))
 }
 
 pub fn current_unix_secs() -> u64 {
@@ -506,8 +528,11 @@ pub fn evaluate_license_in_dirs(
     machine_code: &str,
     now_unix: u64,
 ) -> LicenseStatusPayload {
-    // 1. Check persisted activated license first — valid license always unlocks cleanly;
-    //    expired/mismatched paid license reports its real reason instead of silently dropping to trial.
+    let primary_path = config_dir.join("trial.dat");
+    let mirror_path = local_data_dir.join(".tv_trial_state");
+
+    // 1. Check persisted activated license first — valid permanent license always unlocks cleanly;
+    //    timed paid license additionally checks dual-mirror monotonic clock rollback.
     let license_path = config_dir.join("license.lic");
     if let Ok(saved_code) = fs::read_to_string(&license_path) {
         if !saved_code.trim().is_empty() {
@@ -518,6 +543,83 @@ pub fn evaluate_license_in_dirs(
                 now_unix,
             ) {
                 Ok(verified) => {
+                    if verified.expire_day != 0 {
+                        let primary_res = read_trial_file(&primary_path, raw_device_secret);
+                        let mirror_res = read_trial_file(&mirror_path, raw_device_secret);
+                        if matches!(primary_res, TrialReadResult::Tampered)
+                            || matches!(mirror_res, TrialReadResult::Tampered)
+                        {
+                            return LicenseStatusPayload {
+                                status: "expired".to_string(),
+                                allowed: false,
+                                machine_code: machine_code.to_string(),
+                                trial_days_left: 0,
+                                license_id: None,
+                                expire_date: None,
+                                reason: Some("授权时间状态校验失败，请重新校准时间或联系获取续期码".to_string()),
+                            };
+                        }
+                        let primary = match primary_res {
+                            TrialReadResult::Valid(rec) => Some(rec),
+                            _ => None,
+                        };
+                        let mirror = match mirror_res {
+                            TrialReadResult::Valid(rec) => Some(rec),
+                            _ => None,
+                        };
+                        let (first_run, last_seen, need_sync) = match (primary, mirror) {
+                            (None, None) => (now_unix, now_unix, true),
+                            (Some(p), None) => (p.first_run_unix, p.last_seen_unix, true),
+                            (None, Some(m)) => (m.first_run_unix, m.last_seen_unix, true),
+                            (Some(p), Some(m)) => {
+                                let first = p.first_run_unix.min(m.first_run_unix);
+                                let last = p.last_seen_unix.max(m.last_seen_unix);
+                                let drifted = p.first_run_unix != m.first_run_unix
+                                    || p.last_seen_unix != m.last_seen_unix;
+                                (first, last, drifted)
+                            }
+                        };
+                        if now_unix.saturating_add(CLOCK_ROLLBACK_TOLERANCE_SECS) < last_seen {
+                            return LicenseStatusPayload {
+                                status: "expired".to_string(),
+                                allowed: false,
+                                machine_code: machine_code.to_string(),
+                                trial_days_left: 0,
+                                license_id: None,
+                                expire_date: None,
+                                reason: Some("检测到系统时间异常回拨，请校准时间后继续使用限时授权".to_string()),
+                            };
+                        }
+                        let new_last_seen = last_seen.max(now_unix);
+                        if unix_to_epoch_day(new_last_seen) > verified.expire_day {
+                            return LicenseStatusPayload {
+                                status: "expired".to_string(),
+                                allowed: false,
+                                machine_code: machine_code.to_string(),
+                                trial_days_left: 0,
+                                license_id: None,
+                                expire_date: None,
+                                reason: Some(format!(
+                                    "该激活码已于 {} 过期，请联系获取续期码",
+                                    verified.expire_date
+                                )),
+                            };
+                        }
+                        if need_sync || new_last_seen >= last_seen.saturating_add(300) {
+                            let _ = write_trial_file(
+                                &primary_path,
+                                raw_device_secret,
+                                first_run,
+                                new_last_seen,
+                            );
+                            let _ = write_trial_file(
+                                &mirror_path,
+                                raw_device_secret,
+                                first_run,
+                                new_last_seen,
+                            );
+                        }
+                    }
                     return LicenseStatusPayload {
                         status: "activated".to_string(),
                         allowed: true,
@@ -544,8 +646,6 @@ pub fn evaluate_license_in_dirs(
     }
 
     // 2. Evaluate dual-mirror 7-day offline trial.
-    let primary_path = config_dir.join("trial.dat");
-    let mirror_path = local_data_dir.join(".tv_trial_state");
 
     let primary_res = read_trial_file(&primary_path, raw_device_secret);
     let mirror_res = read_trial_file(&mirror_path, raw_device_secret);
@@ -746,5 +846,31 @@ mod tests {
         assert_eq!(format_epoch_day(0), "永久授权");
         assert_eq!(format_epoch_day(365), "2026-01-01");
         assert_eq!(format_epoch_day(1154), "2028-02-29");
+    }
+
+    #[test]
+    fn timed_paid_license_blocks_clock_rollback() {
+        let sk = test_signing_key();
+        let pk = sk.verifying_key().to_bytes();
+        let cfg = unique_temp_dir("timed-cfg");
+        let loc = unique_temp_dir("timed-loc");
+        let secret = "win-guid:timed-rollback-machine";
+        let mid = derive_machine_code(secret);
+        let (code, _) = sign_activation_code(&sk, &mid, 600, 0x1234_5678).unwrap();
+        fs::write(cfg.join("license.lic"), &code).unwrap();
+
+        let t_valid = LICENSE_EPOCH_UNIX + 550 * SECONDS_PER_DAY;
+        let s1 = evaluate_license_in_dirs(&pk, &cfg, &loc, secret, &mid, t_valid);
+        assert_eq!(s1.status, "activated");
+        assert!(s1.allowed);
+
+        // Rolling clock back beyond 1 hour tolerance blocks timed license
+        let t_back = t_valid - 2 * 3600;
+        let s_back = evaluate_license_in_dirs(&pk, &cfg, &loc, secret, &mid, t_back);
+        assert_eq!(s_back.status, "expired");
+        assert!(!s_back.allowed);
+
+        let _ = fs::remove_dir_all(&cfg);
+        let _ = fs::remove_dir_all(&loc);
     }
 }

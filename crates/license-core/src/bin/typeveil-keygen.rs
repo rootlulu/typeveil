@@ -30,12 +30,6 @@ fn generate_nonce() -> Result<u32, String> {
 }
 
 fn cmd_init(out_path: &Path) -> Result<(), String> {
-    if out_path.exists() {
-        return Err(format!(
-            "私钥文件已存在：{}（为防误覆盖已发出的授权密钥，请先手动备份/移走）",
-            out_path.display()
-        ));
-    }
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
@@ -47,13 +41,30 @@ fn cmd_init(out_path: &Path) -> Result<(), String> {
     let pk = sk.verifying_key().to_bytes();
 
     let encoded_sk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(seed);
-    fs::write(out_path, format!("{encoded_sk}\n"))
-        .map_err(|e| format!("写入私钥失败: {e}"))?;
-
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(out_path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(out_path).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            format!(
+                "私钥文件已存在：{}（为防误覆盖已发出的授权密钥，请先手动备份/移走）",
+                out_path.display()
+            )
+        } else {
+            format!("创建私钥文件失败: {e}")
+        }
+    })?;
+    if let Err(e) = file
+        .write_all(format!("{encoded_sk}\n").as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(out_path);
+        return Err(format!("写入私钥失败: {e}"));
     }
 
     let pk_rust: Vec<String> = pk.iter().map(|b| format!("0x{b:02X}")).collect();
@@ -78,8 +89,15 @@ fn append_issue_log(
     buyer_note: &str,
     code: &str,
 ) {
-    let need_header = !log_path.exists();
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(log_path) {
+        let need_header = file.metadata().map(|m| m.len() == 0).unwrap_or(false);
         if need_header {
             let _ = writeln!(
                 file,

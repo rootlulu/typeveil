@@ -1,5 +1,6 @@
 use crate::commands::fs_atomic::{
-    load_document_internal, write_bytes_atomic, DocumentPayload, SingleWindowSaveLock,
+    load_document_internal, path_eq_or_strip_prefix, validate_single_normal_filename,
+    write_private_bytes_atomic, DocumentPayload, SingleWindowSaveLock,
 };
 use crate::license::LicenseManager;
 use crate::protocol::mdasset::MdAssetRegistry;
@@ -123,17 +124,50 @@ impl PrefsManager {
     }
 
     fn read_strict_or_default_if_missing(prefs_path: &Path) -> Result<UserPreferences, String> {
-        match fs::read_to_string(prefs_path) {
-            Ok(s) => serde_json::from_str::<UserPreferences>(&s)
-                .map_err(|e| format!("解析偏好文件失败: {e}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UserPreferences::default()),
-            Err(e) => Err(format!("读取偏好文件失败: {e}")),
+        for attempt in 0..3 {
+            match fs::read_to_string(prefs_path) {
+                Ok(s) => {
+                    return serde_json::from_str::<UserPreferences>(&s)
+                        .map_err(|e| format!("解析偏好文件失败: {e}"));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(UserPreferences::default());
+                }
+                Err(e) => {
+                    let retryable = cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                    if retryable && attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            25 * (attempt + 1) as u64,
+                        ));
+                        continue;
+                    }
+                    return Err(format!("读取偏好文件失败: {e}"));
+                }
+            }
         }
+        Err("读取偏好文件失败".to_string())
     }
 
     fn write_unlocked(prefs_path: &Path, prefs: &UserPreferences) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
-        write_bytes_atomic(prefs_path, &json)
+        write_private_bytes_atomic(prefs_path, &json)
+    }
+
+    fn mutate_strict<T, F>(&self, app: &AppHandle, mutator: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut UserPreferences) -> (bool, T),
+    {
+        let _g = self
+            .lock
+            .lock()
+            .map_err(|_| "偏好存储锁异常".to_string())?;
+        let prefs_path = resolve_prefs_file(app)?;
+        let mut prefs = Self::read_strict_or_default_if_missing(&prefs_path)?;
+        let (dirty, out) = mutator(&mut prefs);
+        if dirty {
+            Self::write_unlocked(&prefs_path, &prefs)?;
+        }
+        Ok(out)
     }
 
     pub fn load(&self, app: &AppHandle) -> UserPreferences {
@@ -147,12 +181,6 @@ impl PrefsManager {
     }
 
     pub fn record_recent_best_effort(&self, app: &AppHandle, file_path: &Path) {
-        let Ok(_g) = self.lock.lock() else {
-            return;
-        };
-        let Ok(prefs_path) = resolve_prefs_file(app) else {
-            return;
-        };
         // Only record verified canonical paths so allowlist entries never rely on mutable symlinks.
         let Ok(canonical) = fs::canonicalize(file_path) else {
             return;
@@ -161,23 +189,32 @@ impl PrefsManager {
             return;
         }
         let entry = canonical.to_string_lossy().to_string();
-        let mut prefs = Self::read_unlocked(&prefs_path);
-        prefs.recent_files.retain(|p| p != &entry);
-        prefs.recent_files.insert(0, entry);
-        prefs.recent_files.truncate(MAX_RECENT_FILES);
-        let _ = Self::write_unlocked(&prefs_path, &prefs);
+        let _ = self.mutate_strict(app, |prefs| {
+            prefs.recent_files.retain(|p| {
+                path_eq_or_strip_prefix(Path::new(p), &canonical)
+                    .map(|rel| !rel.as_os_str().is_empty())
+                    .unwrap_or(true)
+            });
+            prefs.recent_files.insert(0, entry);
+            prefs.recent_files.truncate(MAX_RECENT_FILES);
+            (true, ())
+        });
     }
 
     pub fn remove_recent(&self, app: &AppHandle, target_path: &str) {
-        let Ok(_g) = self.lock.lock() else {
-            return;
-        };
-        let Ok(prefs_path) = resolve_prefs_file(app) else {
-            return;
-        };
-        let mut prefs = Self::read_unlocked(&prefs_path);
-        prefs.recent_files.retain(|p| p != target_path);
-        let _ = Self::write_unlocked(&prefs_path, &prefs);
+        let target_pb = Path::new(target_path);
+        let _ = self.mutate_strict(app, |prefs| {
+            let before = prefs.recent_files.len();
+            prefs.recent_files.retain(|p| {
+                if p == target_path {
+                    return false;
+                }
+                path_eq_or_strip_prefix(Path::new(p), target_pb)
+                    .map(|rel| !rel.as_os_str().is_empty())
+                    .unwrap_or(true)
+            });
+            (prefs.recent_files.len() != before, ())
+        });
     }
 
     pub fn rewrite_recent_prefix(
@@ -187,45 +224,44 @@ impl PrefsManager {
         new_base: &Path,
         promote_active: Option<&Path>,
     ) -> Result<Vec<String>, String> {
-        let _g = self
-            .lock
-            .lock()
-            .map_err(|_| "偏好存储锁异常".to_string())?;
-        let prefs_path = resolve_prefs_file(app)?;
-        let mut prefs = Self::read_strict_or_default_if_missing(&prefs_path)?;
-        let mut updated = Vec::with_capacity(prefs.recent_files.len() + 1);
-        if let Some(active) = promote_active {
-            let entry = fs::canonicalize(active)
-                .unwrap_or_else(|_| active.to_path_buf())
-                .to_string_lossy()
-                .to_string();
-            updated.push(entry);
-        }
-        for raw in prefs.recent_files {
-            let pb = Path::new(&raw);
-            let mapped = if pb == old_base {
-                new_base.to_string_lossy().to_string()
-            } else if let Ok(rel) = pb.strip_prefix(old_base) {
-                new_base.join(rel).to_string_lossy().to_string()
-            } else {
-                raw
-            };
-            if !updated.contains(&mapped) {
-                updated.push(mapped);
+        self.mutate_strict(app, |prefs| {
+            let mut updated = Vec::with_capacity(prefs.recent_files.len() + 1);
+            if let Some(active) = promote_active {
+                let entry = fs::canonicalize(active)
+                    .unwrap_or_else(|_| active.to_path_buf())
+                    .to_string_lossy()
+                    .to_string();
+                updated.push(entry);
             }
-        }
-        updated.truncate(MAX_RECENT_FILES);
-        prefs.recent_files = updated.clone();
-        if let Some(ref ws) = prefs.last_workspace_dir {
-            let pb = Path::new(ws);
-            if pb == old_base {
-                prefs.last_workspace_dir = Some(new_base.to_string_lossy().to_string());
-            } else if let Ok(rel) = pb.strip_prefix(old_base) {
-                prefs.last_workspace_dir = Some(new_base.join(rel).to_string_lossy().to_string());
+            for raw in prefs.recent_files.drain(..) {
+                let pb = Path::new(&raw);
+                let mapped = if let Some(rel) = path_eq_or_strip_prefix(pb, old_base) {
+                    if rel.as_os_str().is_empty() {
+                        new_base.to_string_lossy().to_string()
+                    } else {
+                        new_base.join(rel).to_string_lossy().to_string()
+                    }
+                } else {
+                    raw
+                };
+                if !updated.contains(&mapped) {
+                    updated.push(mapped);
+                }
             }
-        }
-        Self::write_unlocked(&prefs_path, &prefs)?;
-        Ok(updated)
+            updated.truncate(MAX_RECENT_FILES);
+            prefs.recent_files = updated.clone();
+            if let Some(ref ws) = prefs.last_workspace_dir {
+                let pb = Path::new(ws);
+                if let Some(rel) = path_eq_or_strip_prefix(pb, old_base) {
+                    prefs.last_workspace_dir = Some(if rel.as_os_str().is_empty() {
+                        new_base.to_string_lossy().to_string()
+                    } else {
+                        new_base.join(rel).to_string_lossy().to_string()
+                    });
+                }
+            }
+            (true, updated)
+        })
     }
 
     pub fn remove_recent_under(
@@ -234,70 +270,60 @@ impl PrefsManager {
         target_base: &Path,
         only_if_missing: bool,
     ) -> Result<Vec<String>, String> {
-        let _g = self
-            .lock
-            .lock()
-            .map_err(|_| "偏好存储锁异常".to_string())?;
-        let prefs_path = resolve_prefs_file(app)?;
-        let mut prefs = Self::read_strict_or_default_if_missing(&prefs_path)?;
-        prefs.recent_files.retain(|raw| {
-            let pb = Path::new(raw);
-            let matched = pb == target_base || pb.starts_with(target_base);
-            if !matched {
-                true
-            } else if only_if_missing {
-                !matches!(
-                    fs::symlink_metadata(pb),
-                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-                )
-            } else {
-                false
-            }
-        });
-        let out = prefs.recent_files.clone();
-        if let Some(ref ws) = prefs.last_workspace_dir {
-            let pb = Path::new(ws);
-            let matched = pb == target_base || pb.starts_with(target_base);
-            if matched {
-                let should_clear = if only_if_missing {
-                    matches!(
+        self.mutate_strict(app, |prefs| {
+            prefs.recent_files.retain(|raw| {
+                let pb = Path::new(raw);
+                let matched = path_eq_or_strip_prefix(pb, target_base).is_some();
+                if !matched {
+                    true
+                } else if only_if_missing {
+                    !matches!(
                         fs::symlink_metadata(pb),
                         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
                     )
                 } else {
-                    true
-                };
-                if should_clear {
-                    prefs.last_workspace_dir = None;
+                    false
+                }
+            });
+            let out = prefs.recent_files.clone();
+            if let Some(ref ws) = prefs.last_workspace_dir {
+                let pb = Path::new(ws);
+                let matched = path_eq_or_strip_prefix(pb, target_base).is_some();
+                if matched {
+                    let should_clear = if only_if_missing {
+                        matches!(
+                            fs::symlink_metadata(pb),
+                            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                        )
+                    } else {
+                        true
+                    };
+                    if should_clear {
+                        prefs.last_workspace_dir = None;
+                    }
                 }
             }
-        }
-        Self::write_unlocked(&prefs_path, &prefs)?;
-        Ok(out)
+            (true, out)
+        })
     }
 
     pub fn clear_recent(&self, app: &AppHandle) -> Result<Vec<String>, String> {
-        let _g = self
-            .lock
-            .lock()
-            .map_err(|_| "偏好存储锁异常".to_string())?;
-        let prefs_path = resolve_prefs_file(app)?;
-        let mut prefs = Self::read_unlocked(&prefs_path);
-        prefs.recent_files.clear();
-        Self::write_unlocked(&prefs_path, &prefs)?;
-        Ok(prefs.recent_files)
+        self.mutate_strict(app, |prefs| {
+            let had_any = !prefs.recent_files.is_empty();
+            prefs.recent_files.clear();
+            (had_any, Vec::new())
+        })
     }
 
     pub fn save_theme(&self, app: &AppHandle, theme: &str) {
-        let Ok(_g) = self.lock.lock() else {
-            return;
-        };
-        let Ok(prefs_path) = resolve_prefs_file(app) else {
-            return;
-        };
-        let mut prefs = Self::read_unlocked(&prefs_path);
-        prefs.theme = theme.to_string();
-        let _ = Self::write_unlocked(&prefs_path, &prefs);
+        let next = theme.to_string();
+        let _ = self.mutate_strict(app, |prefs| {
+            if prefs.theme == next {
+                return (false, ());
+            }
+            prefs.theme = next;
+            (true, ())
+        });
     }
 
     pub fn save_ui_state(
@@ -310,20 +336,27 @@ impl PrefsManager {
         auto_save: bool,
         zoom_percent: u32,
     ) {
-        let Ok(_g) = self.lock.lock() else {
-            return;
-        };
-        let Ok(prefs_path) = resolve_prefs_file(app) else {
-            return;
-        };
-        let mut prefs = Self::read_unlocked(&prefs_path);
-        prefs.sidebar_open = sidebar_open;
-        prefs.sidebar_width = sidebar_width.clamp(150, 460);
-        prefs.folder_panel_open = folder_panel_open;
-        prefs.folder_panel_width = folder_panel_width.clamp(150, 440);
-        prefs.auto_save = auto_save;
-        prefs.zoom_percent = zoom_percent.clamp(80, 160);
-        let _ = Self::write_unlocked(&prefs_path, &prefs);
+        let sw = sidebar_width.clamp(150, 460);
+        let fw = folder_panel_width.clamp(150, 440);
+        let zp = zoom_percent.clamp(80, 160);
+        let _ = self.mutate_strict(app, |prefs| {
+            let changed = prefs.sidebar_open != sidebar_open
+                || prefs.sidebar_width != sw
+                || prefs.folder_panel_open != folder_panel_open
+                || prefs.folder_panel_width != fw
+                || prefs.auto_save != auto_save
+                || prefs.zoom_percent != zp;
+            if !changed {
+                return (false, ());
+            }
+            prefs.sidebar_open = sidebar_open;
+            prefs.sidebar_width = sw;
+            prefs.folder_panel_open = folder_panel_open;
+            prefs.folder_panel_width = fw;
+            prefs.auto_save = auto_save;
+            prefs.zoom_percent = zp;
+            (true, ())
+        });
     }
 
     pub fn get_last_workspace_dir(&self, app: &AppHandle) -> Option<String> {
@@ -342,28 +375,25 @@ impl PrefsManager {
         if !canonical.is_dir() {
             return Err("目标路径不是有效目录".to_string());
         }
-        let _g = self
-            .lock
-            .lock()
-            .map_err(|_| "偏好存储锁异常".to_string())?;
-        let prefs_path = resolve_prefs_file(app)?;
-        let mut prefs = Self::read_unlocked(&prefs_path);
-        prefs.last_workspace_dir = Some(canonical.to_string_lossy().to_string());
-        Self::write_unlocked(&prefs_path, &prefs)
+        let next = Some(canonical.to_string_lossy().to_string());
+        self.mutate_strict(app, |prefs| {
+            if prefs.last_workspace_dir == next {
+                return (false, ());
+            }
+            prefs.last_workspace_dir = next;
+            (true, ())
+        })
     }
 
     pub fn clear_last_workspace_dir(&self, app: &AppHandle) {
-        let Ok(_g) = self.lock.lock() else {
-            return;
-        };
-        let Ok(prefs_path) = resolve_prefs_file(app) else {
-            return;
-        };
-        let mut prefs = Self::read_unlocked(&prefs_path);
-        if prefs.last_workspace_dir.is_some() {
-            prefs.last_workspace_dir = None;
-            let _ = Self::write_unlocked(&prefs_path, &prefs);
-        }
+        let _ = self.mutate_strict(app, |prefs| {
+            if prefs.last_workspace_dir.is_some() {
+                prefs.last_workspace_dir = None;
+                (true, ())
+            } else {
+                (false, ())
+            }
+        });
     }
 
     pub fn is_exact_authorized_recent(&self, app: &AppHandle, canonical_str: &str) -> bool {
@@ -375,7 +405,12 @@ impl PrefsManager {
         };
         let prefs = Self::read_unlocked(&prefs_path);
         // Compare directly against the persisted canonical string (never re-canonicalize stored entries).
-        prefs.recent_files.iter().any(|stored| stored == canonical_str)
+        prefs.recent_files.iter().any(|stored| {
+            stored == canonical_str
+                || path_eq_or_strip_prefix(Path::new(stored), Path::new(canonical_str))
+                    .map(|rel| rel.as_os_str().is_empty())
+                    .unwrap_or(false)
+        })
     }
 }
 
@@ -385,6 +420,8 @@ impl PrefsManager {
 /// - Strips multiline/inline `@import` rules without dropping neighboring rules on the same line;
 /// - Rewrites every `url(...)` token across lines, allowing ONLY offline `data:font/`, `data:image/`, or `#` fragment URLs;
 /// - Neutralizes any case-insensitive `</style` tag breakout.
+const MAX_CUSTOM_THEME_CSS_BYTES: u64 = 512 * 1024;
+
 pub fn sanitize_custom_theme_css(raw: &str) -> Result<String, String> {
     let without_comments = strip_css_comments(raw);
     if has_unquoted_backslash(&without_comments) {
@@ -396,6 +433,9 @@ pub fn sanitize_custom_theme_css(raw: &str) -> Result<String, String> {
 
 pub fn sanitize_export_stylesheet(raw: &str) -> String {
     let without_comments = strip_css_comments(raw);
+    if has_unquoted_backslash(&without_comments) {
+        return "/* css-escape-blocked */".to_string();
+    }
     let filtered = filter_css_imports_and_urls(&without_comments);
     neutralize_style_close(&filtered)
 }
@@ -409,15 +449,20 @@ fn strip_css_comments(input: &str) -> String {
         let b = bytes[i];
         if quote != 0 {
             if b == b'\\' && i + 1 < bytes.len() {
-                let ch = input[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                let next_ch = input[i..].chars().next().unwrap();
-                out.push(next_ch);
-                i += next_ch.len_utf8();
+                out.push('\\');
+                i += 1;
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    out.push('\r');
+                    out.push('\n');
+                    i += 2;
+                } else {
+                    let next_ch = input[i..].chars().next().unwrap();
+                    out.push(next_ch);
+                    i += next_ch.len_utf8();
+                }
                 continue;
             }
-            if b == quote {
+            if b == quote || b == b'\n' || b == b'\r' || b == b'\x0c' {
                 quote = 0;
             }
             let ch = input[i..].chars().next().unwrap();
@@ -455,10 +500,14 @@ fn has_unquoted_backslash(input: &str) -> bool {
         let b = bytes[i];
         if quote != 0 {
             if b == b'\\' {
-                i += 2;
+                if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                    i += 3;
+                } else {
+                    i = (i + 2).min(bytes.len());
+                }
                 continue;
             }
-            if b == quote {
+            if b == quote || b == b'\n' || b == b'\r' || b == b'\x0c' {
                 quote = 0;
             }
             i += 1;
@@ -486,20 +535,54 @@ fn is_safe_inline_css_url(raw_inner: &str) -> bool {
     } else {
         trimmed
     };
-    if unquoted.is_empty() || unquoted.contains('\\') {
+    if unquoted.is_empty()
+        || unquoted.contains('\\')
+        || unquoted.contains('"')
+        || unquoted.contains('\'')
+        || unquoted.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return false;
     }
     if unquoted.starts_with('#') {
         return true;
     }
     let lower = unquoted.to_ascii_lowercase();
-    lower.starts_with("data:font/")
+    if lower.starts_with("data:font/")
         || lower.starts_with("data:application/font")
         || lower.starts_with("data:application/x-font")
-        || lower.starts_with("data:image/")
+    {
+        return true;
+    }
+    for prefix in [
+        "data:image/png",
+        "data:image/jpeg",
+        "data:image/jpg",
+        "data:image/gif",
+        "data:image/webp",
+        "data:image/avif",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.starts_with(';') || rest.starts_with(',') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn filter_css_imports_and_urls(input: &str) -> String {
+    let mut cur = filter_css_imports_and_urls_once(input);
+    for _ in 0..3 {
+        let next = filter_css_imports_and_urls_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn filter_css_imports_and_urls_once(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -509,15 +592,20 @@ fn filter_css_imports_and_urls(input: &str) -> String {
         let b = bytes[i];
         if quote != 0 {
             if b == b'\\' && i + 1 < bytes.len() {
-                let ch = input[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                let next_ch = input[i..].chars().next().unwrap();
-                out.push(next_ch);
-                i += next_ch.len_utf8();
+                out.push('\\');
+                i += 1;
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    out.push('\r');
+                    out.push('\n');
+                    i += 2;
+                } else {
+                    let next_ch = input[i..].chars().next().unwrap();
+                    out.push(next_ch);
+                    i += next_ch.len_utf8();
+                }
                 continue;
             }
-            if b == quote {
+            if b == quote || b == b'\n' || b == b'\r' || b == b'\x0c' {
                 quote = 0;
             }
             let ch = input[i..].chars().next().unwrap();
@@ -544,10 +632,15 @@ fn filter_css_imports_and_urls(input: &str) -> String {
                     let c = bytes[i];
                     if inner_q != 0 {
                         if c == b'\\' {
-                            i = (i + 2).min(bytes.len());
+                            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n')
+                            {
+                                i += 3;
+                            } else {
+                                i = (i + 2).min(bytes.len());
+                            }
                             continue;
                         }
-                        if c == inner_q {
+                        if c == inner_q || c == b'\n' || c == b'\r' || c == b'\x0c' {
                             inner_q = 0;
                         }
                         i += 1;
@@ -572,6 +665,7 @@ fn filter_css_imports_and_urls(input: &str) -> String {
                     }
                     i += 1;
                 }
+                out.push(' ');
                 continue;
             }
         }
@@ -610,10 +704,15 @@ fn filter_css_imports_and_urls(input: &str) -> String {
                     let c = bytes[k];
                     if uq != 0 {
                         if c == b'\\' {
-                            k = (k + 2).min(bytes.len());
+                            if bytes.get(k + 1) == Some(&b'\r') && bytes.get(k + 2) == Some(&b'\n')
+                            {
+                                k += 3;
+                            } else {
+                                k = (k + 2).min(bytes.len());
+                            }
                             continue;
                         }
-                        if c == uq {
+                        if c == uq || c == b'\n' || c == b'\r' || c == b'\x0c' {
                             uq = 0;
                         }
                         k += 1;
@@ -653,10 +752,16 @@ fn filter_css_imports_and_urls(input: &str) -> String {
                         let c = bytes[k];
                         if uq != 0 {
                             if c == b'\\' {
-                                k = (k + 2).min(bytes.len());
+                                if bytes.get(k + 1) == Some(&b'\r')
+                                    && bytes.get(k + 2) == Some(&b'\n')
+                                {
+                                    k += 3;
+                                } else {
+                                    k = (k + 2).min(bytes.len());
+                                }
                                 continue;
                             }
-                            if c == uq {
+                            if c == uq || c == b'\n' || c == b'\r' || c == b'\x0c' {
                                 uq = 0;
                             }
                             k += 1;
@@ -710,10 +815,7 @@ pub fn validate_plain_css_filename(file_name: &str) -> bool {
     !file_name.is_empty()
         && file_name.len() <= 128
         && file_name.to_ascii_lowercase().ends_with(".css")
-        && !file_name.contains('/')
-        && !file_name.contains('\\')
-        && !file_name.contains("..")
-        && !file_name.contains('\0')
+        && validate_single_normal_filename(file_name).is_ok()
 }
 
 #[tauri::command]
@@ -784,16 +886,33 @@ pub fn open_recent_document(
         return Err("过期的文档打开请求已忽略".to_string());
     }
 
-    if let Ok(sym_meta) = fs::symlink_metadata(&path) {
-        if sym_meta.file_type().is_symlink() {
+    if !prefs_mgr.is_exact_authorized_recent(&app, &path) {
+        return Err("路径不在最近文件白名单中，请通过打开对话框重新授权".to_string());
+    }
+
+    match fs::symlink_metadata(&path) {
+        Ok(sym_meta) => {
+            if sym_meta.file_type().is_symlink() {
+                prefs_mgr.remove_recent(&app, &path);
+                return Err("原文档位置已变为符号链接，请通过打开对话框重新授权".to_string());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             prefs_mgr.remove_recent(&app, &path);
-            return Err("原文档位置已变为符号链接，请通过打开对话框重新授权".to_string());
+            return Err("该文件已被移动或删除，已从最近打开列表中移除".to_string());
+        }
+        Err(e) => {
+            return Err(format!("暂时无法访问该文件: {e}"));
         }
     }
 
-    let Ok(canonical_target) = fs::canonicalize(&path) else {
-        prefs_mgr.remove_recent(&app, &path);
-        return Err("该文件已被移动或删除，已从最近打开列表中移除".to_string());
+    let canonical_target = match fs::canonicalize(&path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            prefs_mgr.remove_recent(&app, &path);
+            return Err("该文件已被移动或删除，已从最近打开列表中移除".to_string());
+        }
+        Err(e) => return Err(format!("暂时无法解析该文件路径: {e}")),
     };
     if !canonical_target.is_file() {
         prefs_mgr.remove_recent(&app, &path);
@@ -848,8 +967,13 @@ pub fn read_custom_theme_css(app: AppHandle, file_name: String) -> Result<String
     if !canonical_target.starts_with(&themes_dir) || !canonical_target.is_file() {
         return Err("拒绝读取主题目录之外的文件".to_string());
     }
-    let raw = fs::read_to_string(&canonical_target)
-        .map_err(|e| format!("读取自定义主题 CSS 失败: {e}"))?;
+    let (raw_bytes, _) = crate::commands::fs_atomic::read_file_nofollow_bounded(
+        &canonical_target,
+        MAX_CUSTOM_THEME_CSS_BYTES,
+        "自定义主题 CSS",
+    )?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|_| "自定义主题 CSS 必须为有效的 UTF-8 编码".to_string())?;
     sanitize_custom_theme_css(&raw)
 }
 
@@ -879,6 +1003,23 @@ mod tests {
 
         // Rejects CSS backslash identifier escape obfuscation
         assert!(sanitize_custom_theme_css("@\\69 mport 'https://evil.example/x.css';").is_err());
+
+        // Blocks bad-string-token newline desync, single-pass @import reconstruction, SVG data URI, and export escapes
+        let bad_str = ".a{content:\"\n}\nbody{background:url(https://evil.example/exfil.png);}";
+        let clean_bad_str = sanitize_custom_theme_css(bad_str).unwrap();
+        assert!(!clean_bad_str.contains("https://evil.example"));
+
+        let recon = "u@import \"\";rl(https://evil.example/p.png);@im@import \"\";port \"https://evil.example/c.css\";";
+        let clean_recon = sanitize_custom_theme_css(recon).unwrap();
+        assert!(!clean_recon.contains("url("));
+        assert!(!clean_recon.to_ascii_lowercase().contains("@import"));
+
+        let svg_url = "body{background:url(\"data:image/svg+xml,<svg/>\");color:red;}";
+        let clean_svg = sanitize_custom_theme_css(svg_url).unwrap();
+        assert!(!clean_svg.contains("svg+xml"));
+
+        let export_esc = sanitize_export_stylesheet("body{background:u\\72 l(https://evil.example/a.png);}");
+        assert!(!export_esc.contains("https://evil.example"));
     }
 
     #[test]

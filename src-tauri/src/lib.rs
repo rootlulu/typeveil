@@ -57,8 +57,13 @@ pub fn run() {
         .manage(lifecycle)
         .manage(dropped_allowlist)
         .manage(PendingOpenedFiles::default())
-        .register_uri_scheme_protocol("mdasset", move |ctx, request| {
-            handle_mdasset_request(&asset_for_scheme, ctx.webview_label(), request)
+        .register_asynchronous_uri_scheme_protocol("mdasset", move |ctx, request, responder| {
+            let registry = asset_for_scheme.clone();
+            let label = ctx.webview_label().to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                let response = handle_mdasset_request(&registry, &label, request);
+                responder.respond(response);
+            });
         })
         .setup(move |app| {
             let menu = build_unified_menu(app.handle())?;
@@ -68,6 +73,12 @@ pub fn run() {
             }
             app.manage(AppMenuState(menu));
             bind_menu_events(app.handle());
+            let app_for_prewarm = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                app_for_prewarm
+                    .state::<LicenseManager>()
+                    .prewarm(&app_for_prewarm);
+            });
             create_main_window(app.handle(), lifecycle_for_setup, dropped_for_setup)?;
             Ok(())
         })
