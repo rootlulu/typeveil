@@ -5,6 +5,9 @@ const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
   plugins: [react()],
+  define: {
+    __TYPEVEIL_TAURI_BUILD__: JSON.stringify(Boolean(process.env.TAURI_ENV_PLATFORM)),
+  },
   clearScreen: false,
   server: {
     port: 5173,
@@ -40,6 +43,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    css: true,
     include: ['tests/unit/**/*.test.ts'],
   },
 });

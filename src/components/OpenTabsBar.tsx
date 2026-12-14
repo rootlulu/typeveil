@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef } from 'react';
+import { isMacPlatform } from '../bridge/tauri-api';
 import { getTabDisplayLabel, type OpenDocTab } from '../store/doc-session';
 import { IconClose, IconFileText, IconPlus } from './Icons';
 
@@ -18,6 +19,7 @@ export const OpenTabsBar = memo(function OpenTabsBar({
   onNewTab,
 }: OpenTabsBarProps) {
   const activeTabRef = useRef<HTMLDivElement | null>(null);
+  const mod = isMacPlatform() ? '⌘' : 'Ctrl+';
 
   useEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
@@ -90,7 +92,7 @@ export const OpenTabsBar = memo(function OpenTabsBar({
             <button
               type="button"
               className="doc-tab-close"
-              title="关闭标签页 (Ctrl+W)"
+              title={`关闭标签页 (${mod}W)`}
               aria-label={`关闭 ${label}`}
               data-testid={isActive ? 'active-tab-close' : undefined}
               onClick={(e) => {
@@ -106,7 +108,7 @@ export const OpenTabsBar = memo(function OpenTabsBar({
       <button
         type="button"
         className="doc-tab-add-btn"
-        title="新建标签页 (Ctrl+N)"
+        title={`新建标签页 (${mod}N)`}
         aria-label="新建标签页"
         data-testid="new-tab-btn"
         onClick={onNewTab}

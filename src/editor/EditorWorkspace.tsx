@@ -2,7 +2,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import type { DocSessionStore, EditorMode, TabViewState } from '../store/doc-session';
 import { ImeAndInputGuard } from './ime-guard';
 import { MilkdownHeadlessController, type RichOrSourceCommand } from './milkdown-headless';
-import type { SearchQuerySpec } from './search-highlight';
+import type { SearchJumpTarget, SearchQuerySpec } from './search-highlight';
 import { SourceCm6Controller } from './source-cm6';
 
 export interface EditorWorkspaceHandle {
@@ -11,7 +11,7 @@ export interface EditorWorkspaceHandle {
   captureViewState: () => TabViewState | null;
   waitUntilEditorReady: () => Promise<void>;
   waitUntilMounted: (tabId: string, docSessionKey: number) => Promise<boolean>;
-  waitForImeSettled: () => Promise<void>;
+  waitForImeSettled: () => Promise<boolean>;
   waitUntilSettledAndSync: (expectedTabId?: string) => Promise<string>;
   toggleSourceMode: () => Promise<void>;
   getExportHtml: (
@@ -24,6 +24,10 @@ export interface EditorWorkspaceHandle {
   refreshAssetUrls: () => void;
   getSelectedSingleLineText: () => string;
   applySearch: (spec: SearchQuerySpec, scrollToActive: boolean) => { total: number; activeIndex: number };
+  jumpToSearchMatch: (
+    target: SearchJumpTarget,
+  ) => { found: boolean; total: number; activeIndex: number };
+  clearJumpHighlight: () => void;
   replaceSearch: (
     spec: SearchQuerySpec,
     replacement: string,
@@ -41,6 +45,7 @@ interface EditorWorkspaceProps {
   typewriterMode: boolean;
   activeSearchSpec: SearchQuerySpec | null;
   onSearchStatsUpdate: (stats: { total: number; activeIndex: number }) => void;
+  onJumpHighlightChange?: (active: boolean) => void;
   onPasteImageFile: (file: File, ownerTabId: string) => void;
   onViewActivity?: () => void;
 }
@@ -56,6 +61,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
       typewriterMode,
       activeSearchSpec,
       onSearchStatsUpdate,
+      onJumpHighlightChange,
       onPasteImageFile,
       onViewActivity,
     },
@@ -77,6 +83,8 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
     searchSpecRef.current = activeSearchSpec;
     const onSearchStatsRef = useRef(onSearchStatsUpdate);
     onSearchStatsRef.current = onSearchStatsUpdate;
+    const onJumpHighlightRef = useRef(onJumpHighlightChange);
+    onJumpHighlightRef.current = onJumpHighlightChange;
     const onViewActivityRef = useRef(onViewActivity);
     onViewActivityRef.current = onViewActivity;
 
@@ -181,6 +189,9 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
               onSearchStatsChange: (stats) => {
                 if (!cancelled) onSearchStatsRef.current(stats);
               },
+              onJumpHighlightChange: (active) => {
+                if (!cancelled) onJumpHighlightRef.current?.(active);
+              },
             });
             localRich = controller;
             try {
@@ -271,6 +282,9 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
                 onSearchStatsChange: (stats) => {
                   if (!cancelled) onSearchStatsRef.current(stats);
                 },
+                onJumpHighlightChange: (active) => {
+                  if (!cancelled) onJumpHighlightRef.current?.(active);
+                },
               });
               localSource = controller;
               sourceRef.current = controller;
@@ -307,6 +321,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
 
       return () => {
         cancelled = true;
+        onJumpHighlightRef.current?.(false);
         clearMountDraftTokens();
         if (mountedTabIdRef.current === ownerTabId) {
           mountedTabIdRef.current = null;
@@ -425,7 +440,7 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         },
 
         async waitForImeSettled() {
-          await imeGuardRef.current?.waitForSettled();
+          return (await imeGuardRef.current?.waitForSettled()) ?? true;
         },
 
         async waitUntilSettledAndSync(expectedTabId?: string) {
@@ -434,7 +449,8 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
         },
 
         async toggleSourceMode() {
-          await imeGuardRef.current?.waitForSettled(250);
+          const settled = (await imeGuardRef.current?.waitForSettled(250)) ?? true;
+          if (!settled) return;
           const effectiveMd = syncNowInternal();
           const snap = store.getState();
           if (snap.mode === 'rich') {
@@ -565,6 +581,21 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           if (richRef.current) return richRef.current.applySearch(spec, scrollToActive);
           if (sourceRef.current) return sourceRef.current.applySearch(spec, scrollToActive);
           return { total: 0, activeIndex: 0 };
+        },
+
+        jumpToSearchMatch(target) {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) {
+            return { found: false, total: 0, activeIndex: 0 };
+          }
+          if (richRef.current) return richRef.current.jumpToSearchMatch(target);
+          if (sourceRef.current) return sourceRef.current.jumpToSearchMatch(target);
+          return { found: false, total: 0, activeIndex: 0 };
+        },
+
+        clearJumpHighlight() {
+          if (mountedTabIdRef.current !== store.getState().activeTabId) return;
+          if (richRef.current) richRef.current.clearJumpHighlight();
+          else if (sourceRef.current) sourceRef.current.clearJumpHighlight();
         },
 
         replaceSearch(spec, replacement, replaceAll) {

@@ -95,22 +95,22 @@ export class ImeAndInputGuard {
     this.pendingAfterComposition.push(task);
   }
 
-  waitForSettled(timeoutMs = 250): Promise<void> {
+  waitForSettled(timeoutMs = 250): Promise<boolean> {
     if (!this.composing) {
-      return Promise.resolve();
+      return Promise.resolve(true);
     }
     return new Promise((resolve) => {
       let done = false;
-      const finish = () => {
+      const finish = (settled: boolean) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        resolve();
+        resolve(settled);
       };
       const timer = setTimeout(() => {
-        finish();
+        finish(!this.composing);
       }, timeoutMs);
-      this.pendingAfterComposition.push(finish);
+      this.pendingAfterComposition.push(() => finish(true));
     });
   }
 }

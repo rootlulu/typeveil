@@ -10,6 +10,7 @@ import './styles/themes/vue.css';
 import './styles/themes/lapis.css';
 import './styles/themes/night.css';
 import './styles/themes/nord.css';
+import './styles/document-typography.css';
 import './styles/base.css';
 import './styles/print.css';
 import { App } from './App';

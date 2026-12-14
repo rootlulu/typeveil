@@ -468,18 +468,24 @@ export class CodeBlockCm6NodeView implements NodeView {
     this.syncMermaidState(true);
     this.syncSearchDecorations(innerDecorations);
     void this.loadLanguageExtension(this.currentLang);
+  }
 
-    if (typeof MutationObserver !== 'undefined') {
-      this.themeObserver = new MutationObserver(() => {
-        if (this.isMermaid() && !this.destroyed) {
-          this.scheduleMermaidRender(this.cm.state.doc.toString(), 0);
-        }
-      });
-      this.themeObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['data-theme'],
-      });
+  private ensureThemeObserver(active: boolean): void {
+    if (!active) {
+      this.themeObserver?.disconnect();
+      this.themeObserver = null;
+      return;
     }
+    if (this.themeObserver || typeof MutationObserver === 'undefined') return;
+    this.themeObserver = new MutationObserver(() => {
+      if (this.isMermaid() && !this.destroyed) {
+        this.scheduleMermaidRender(this.cm.state.doc.toString(), 0);
+      }
+    });
+    this.themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
   }
 
   private isMermaid(): boolean {
@@ -488,11 +494,22 @@ export class CodeBlockCm6NodeView implements NodeView {
 
   private currentColorScheme(): 'light' | 'dark' {
     const theme = document.documentElement.getAttribute('data-theme');
-    return theme === 'night' || theme === 'nord' ? 'dark' : 'light';
+    if (theme === 'night' || theme === 'nord') return 'dark';
+    if (theme && ['github', 'newsprint', 'vue', 'lapis'].includes(theme)) return 'light';
+    if (typeof window !== 'undefined' && typeof getComputedStyle === 'function') {
+      const bg = getComputedStyle(document.body).backgroundColor;
+      const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+      if (m) {
+        const lum = Number(m[1]) * 0.299 + Number(m[2]) * 0.587 + Number(m[3]) * 0.114;
+        if (lum < 128) return 'dark';
+      }
+    }
+    return 'light';
   }
 
   private syncMermaidState(immediate: boolean): void {
     const mmd = this.isMermaid();
+    this.ensureThemeObserver(mmd);
     this.dom.setAttribute('data-code-lang', this.currentLang.trim().toLowerCase());
     this.dom.classList.toggle('typeveil-codeblock-mermaid', mmd);
     if (!mmd) {

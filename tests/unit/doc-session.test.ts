@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   desktopApi,
+  MAX_SESSION_TABS,
   MAX_SINGLE_DRAFT_BYTES,
   resolveMdAssetUrl,
 } from '../../src/bridge/tauri-api';
@@ -11,7 +12,9 @@ import {
   extractMarkdownToc,
   getDisplayFileName,
   getTabDisplayLabel,
+  isSessionDiskStateSynced,
   LARGE_DOC_LINE_LIMIT,
+  normalizeFsPath,
 } from '../../src/store/doc-session';
 
 describe('DocSessionStore & Markdown utilities', () => {
@@ -418,7 +421,7 @@ describe('DocSessionStore & Markdown utilities', () => {
     expect(storedDrafts['e-edit-r2']).toBe('# Draft V2\n');
     expect(storedDrafts['e-untitled-r1']).toBe('scratch v1');
 
-    // 3. Oversized (> 8 MiB) draft on e-edit must report allDirtyPersisted = false AND purge stale e-edit-r2!
+    // 3. Oversized (> 8 MiB) draft on e-edit must report allDirtyPersisted = false AND preserve prior backup e-edit-r2!
     const huge = 'a'.repeat(MAX_SINGLE_DRAFT_BYTES + 32);
     const overRes = await desktopApi.persistSession(
       [
@@ -439,10 +442,11 @@ describe('DocSessionStore & Markdown utilities', () => {
     );
     expect(overRes.allDirtyPersisted).toBe(false);
     expect(overRes.overQuotaEntryIds).toEqual(['e-edit']);
+    expect(overRes.persistedDrafts).toEqual([]);
     const afterOverDrafts = JSON.parse(
       localStorage.getItem('typeveil:sessionDraftsV1') || '{}',
     ) as Record<string, string>;
-    expect(afterOverDrafts['e-edit-r2']).toBeUndefined();
+    expect(afterOverDrafts['e-edit-r2']).toBe('# Draft V2\n');
 
     // 4. Write valid draft again, delete underlying mock file externally, release open tokens, and restore -> downgrades cleanly!
     await desktopApi.persistSession(
@@ -474,6 +478,56 @@ describe('DocSessionStore & Markdown utilities', () => {
     expect(restored.tabs[0].currentMarkdown).toBe('survives external delete');
     expect(restored.tabs[0].view.scrollTop).toBe(88);
     expect(restored.downgradedMissingFiles).toEqual(['edit.md']);
+
+    // 5. Overflow > MAX_SESSION_TABS (33 dirty tabs) preserves the 33rd tab's pre-committed draft from GC.
+    await desktopApi.persistSession(
+      [
+        {
+          entryId: 'e-tab33',
+          docToken: null,
+          untitledIndex: 33,
+          orphanFileName: null,
+          isDirty: true,
+          baseMtimeMs: null,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'source', cursorLine: 1, cursorCol: 0, pmPos: null, scrollTop: 0, scrollRatio: 0 },
+          draftAction: { op: 'upsert', revision: 1, content: 'tab33 committed backup' },
+        },
+      ],
+      'e-tab33',
+    );
+    const overCapEntries = Array.from({ length: MAX_SESSION_TABS }, (_, i) => ({
+      entryId: `e-cap-${i}`,
+      docToken: null,
+      untitledIndex: i + 1,
+      orphanFileName: null,
+      isDirty: true,
+      baseMtimeMs: null,
+      eol: 'LF' as const,
+      hasBom: false,
+      view: { mode: 'source' as const, cursorLine: 1, cursorCol: 0, pmPos: null, scrollTop: 0, scrollRatio: 0 },
+      draftAction: { op: 'upsert' as const, revision: 1, content: `cap ${i}` },
+    }));
+    overCapEntries.push({
+      entryId: 'e-tab33',
+      docToken: null,
+      untitledIndex: 33,
+      orphanFileName: null,
+      isDirty: true,
+      baseMtimeMs: null,
+      eol: 'LF',
+      hasBom: false,
+      view: { mode: 'source', cursorLine: 1, cursorCol: 0, pmPos: null, scrollTop: 0, scrollRatio: 0 },
+      draftAction: { op: 'upsert', revision: 2, content: 'tab33 newer over-cap edit' },
+    });
+    const overCapRes = await desktopApi.persistSession(overCapEntries, 'e-cap-0');
+    expect(overCapRes.allDirtyPersisted).toBe(false);
+    expect(overCapRes.overQuotaEntryIds).toEqual(['e-tab33']);
+    const overCapDrafts = JSON.parse(
+      localStorage.getItem('typeveil:sessionDraftsV1') || '{}',
+    ) as Record<string, string>;
+    expect(overCapDrafts['e-tab33-r1']).toBe('tab33 committed backup');
     } finally {
       vi.unstubAllGlobals();
     }
@@ -571,7 +625,7 @@ describe('DocSessionStore & Markdown utilities', () => {
     expect(store.getState().isDirty).toBe(false);
 
     // Stale save receipt from an older session must be ignored after opening another document:
-    store.resetNewDocument();
+    store.createNewTab();
     store.recordSaveSuccess({
       sessionId: activeSessionId,
       path: '/notes/stale.md',
@@ -813,6 +867,110 @@ describe('DocSessionStore & Markdown utilities', () => {
     expect(store.getState().currentMarkdown).toBe('# V2 from disk\n');
     expect(discarded.nextActiveDocToken).toBe('tok-c3');
   });
+
+  it('preserves literal backslashes in Unix filenames while normalizing Windows paths cleanly', () => {
+    expect(normalizeFsPath('/notes/a\\b.md')).toBe('/notes/a\\b.md');
+    expect(normalizeFsPath('/notes/a/b.md')).toBe('/notes/a/b.md');
+    expect(getDisplayFileName('/notes/a\\b.md')).toBe('a\\b.md');
+    expect(normalizeFsPath('\\\\?\\c:\\ws\\sub\\')).toBe('C:/ws/sub');
+    expect(normalizeFsPath('\\\\server\\share\\doc.md')).toBe('//server/share/doc.md');
+
+    const store = new DocSessionStore('');
+    store.loadOpenedDocument({
+      path: '/notes/a\\b.md',
+      dirPath: '/notes',
+      docToken: 'tok-backslash',
+      content: '# First\n',
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 100,
+      byteLen: 8,
+      lineCount: 2,
+    });
+    store.applyUserEdit('# First Edited\n', 'source');
+
+    store.loadOpenedDocument({
+      path: '/notes/a/b.md',
+      dirPath: '/notes/a',
+      docToken: 'tok-slash',
+      content: '# Second\n',
+      eol: 'LF',
+      hasBom: false,
+      mtimeMs: 200,
+      byteLen: 9,
+      lineCount: 2,
+    });
+
+    expect(store.getState().tabs).toHaveLength(2);
+    expect(store.findTabByPath('/notes/a\\b.md')?.docToken).toBe('tok-backslash');
+    expect(store.findTabByPath('/notes/a\\b.md')?.currentMarkdown).toBe('# First Edited\n');
+    expect(store.findTabByPath('/notes/a/b.md')?.docToken).toBe('tok-slash');
+    expect(store.findTabByPath('/notes/a/b.md')?.currentMarkdown).toBe('# Second\n');
+  });
+
+  it('requires every dirty tab revision to match persisted draft watermarks before approving Hot Exit', () => {
+    const store = new DocSessionStore('');
+    store.applyUserEdit('# Rev 1\n', 'source');
+    const tab = store.getState().tabs[0];
+
+    const acked = new Map<string, { revision: number }>([[tab.entryId, { revision: tab.revision }]]);
+    expect(isSessionDiskStateSynced(store.getState().tabs, acked)).toBe(true);
+
+    // Typing another edit while persistSession is in flight advances revision past the old ack.
+    store.applyUserEdit('# Rev 2\n', 'source');
+    expect(isSessionDiskStateSynced(store.getState().tabs, acked)).toBe(false);
+
+    // Updating ack to the new revision satisfies Hot Exit again unless an uncommitted draft is open.
+    acked.set(tab.entryId, { revision: store.getState().tabs[0].revision });
+    expect(isSessionDiskStateSynced(store.getState().tabs, acked)).toBe(true);
+
+    const draftTok = Symbol('html');
+    store.setTabUncommittedDraft(tab.tabId, draftTok, true);
+    expect(isSessionDiskStateSynced(store.getState().tabs, acked)).toBe(false);
+    store.setTabUncommittedDraft(tab.tabId, draftTok, false);
+    expect(isSessionDiskStateSynced(store.getState().tabs, acked)).toBe(true);
+
+    // Undoing back to clean while a stale disk draft ack still exists must force one more clean flush.
+    store.applyUserEdit('', 'source');
+    expect(store.getState().anyDirty).toBe(false);
+    expect(isSessionDiskStateSynced(store.getState().tabs, acked)).toBe(false);
+    acked.clear();
+    expect(isSessionDiskStateSynced(store.getState().tabs, acked)).toBe(true);
+  });
+
+  it('rejects in-place save on mtime mismatch until forceOverwrite is confirmed', async () => {
+    const doc = await desktopApi.readDocumentByPath('/workspace/Notes.md', 90);
+    await expect(
+      desktopApi.saveDocumentAtomic({
+        sessionId: 90,
+        expectedDocToken: doc.docToken,
+        saveAs: false,
+        fallbackPath: doc.path,
+        suggestedName: 'Notes.md',
+        content: '# Modified\n',
+        eol: 'LF',
+        hasBom: false,
+        revision: 1,
+        expectedMtimeMs: doc.mtimeMs - 1,
+      }),
+    ).rejects.toThrow(/^CONFLICT_MODIFIED:/);
+
+    const forced = await desktopApi.saveDocumentAtomic({
+      sessionId: 90,
+      expectedDocToken: doc.docToken,
+      saveAs: false,
+      fallbackPath: doc.path,
+      suggestedName: 'Notes.md',
+      content: '# Modified\n',
+      eol: 'LF',
+      hasBom: false,
+      revision: 1,
+      expectedMtimeMs: doc.mtimeMs - 1,
+      forceOverwrite: true,
+    });
+    expect(forced.saved).toBe(true);
+    await desktopApi.releaseClosedTab(doc.docToken);
+  });
 });
 
 describe('ImeAndInputGuard', () => {
@@ -853,5 +1011,36 @@ describe('ImeAndInputGuard', () => {
 
     detach();
     vi.useRealTimers();
+  });
+
+  it('returns false from waitForSettled when composition is still active after timeout', async () => {
+    vi.useFakeTimers();
+    const div = document.createElement('div');
+    const guard = new ImeAndInputGuard();
+    const detach = guard.attach(div);
+
+    expect(await guard.waitForSettled(100)).toBe(true);
+
+    div.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    const timedOutPromise = guard.waitForSettled(100);
+    vi.advanceTimersByTime(100);
+    expect(await timedOutPromise).toBe(false);
+
+    const settledPromise = guard.waitForSettled(100);
+    div.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    vi.runAllTimers();
+    expect(await settledPromise).toBe(true);
+
+    detach();
+    vi.useRealTimers();
+  });
+
+  it('preserves trailing # in ATX headings like # C# while stripping whitespace-separated closing hashes', () => {
+    const toc = extractMarkdownToc('# C#\n\n## F# ##\n\n### ###\n\n#### Normal Title ####  \n');
+    expect(toc.map((h) => [h.level, h.text])).toEqual([
+      [1, 'C#'],
+      [2, 'F#'],
+      [4, 'Normal Title'],
+    ]);
   });
 });

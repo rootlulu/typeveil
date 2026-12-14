@@ -120,27 +120,19 @@ impl LicenseManager {
         let (config_dir, _local_dir, _raw_secret, machine_code) = self.resolve_identity(app)?;
         let now = current_unix_secs();
         let cleaned = clean_code_input(code);
-        let verified =
+        let _verified =
             verify_activation_code_with_key(&LICENSE_PUBLIC_KEY, &cleaned, &machine_code, now)?;
 
         let license_path = config_dir.join("license.lic");
         write_private_bytes_atomic(&license_path, cleaned.as_bytes())?;
 
-        let payload = LicenseStatusPayload {
-            status: "activated".to_string(),
-            allowed: true,
-            machine_code,
-            trial_days_left: 0,
-            license_id: Some(verified.license_id),
-            expire_date: Some(verified.expire_date),
-            reason: None,
-        };
-        if let Ok(mut guard) = self.state.lock() {
-            guard.allowed_cache = Some(CachedAllowedStatus {
-                payload: payload.clone(),
-                checked_at: Instant::now(),
-                checked_unix: now,
-            });
+        // Always use the unified evaluator (including dual-mirror clock rollback checks for timed licenses)
+        // so activate() and evaluate() can never disagree or cache a disallowed state.
+        let payload = self.evaluate(app)?;
+        if !payload.allowed {
+            return Err(payload
+                .reason
+                .unwrap_or_else(|| "授权状态校验失败，请检查系统时间后重试".to_string()));
         }
         Ok(payload)
     }

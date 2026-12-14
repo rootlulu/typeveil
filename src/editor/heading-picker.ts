@@ -1,5 +1,6 @@
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView } from '@milkdown/kit/prose/view';
+import { isMacPlatform } from '../bridge/tauri-api';
 
 const LEVEL_ITEMS: ReadonlyArray<{ level: number; label: string; syntax: string }> = [
   { level: 1, label: 'H1', syntax: '#' },
@@ -58,13 +59,14 @@ export class HeadingLevelPicker {
     this.menuEl.setAttribute('data-testid', 'heading-level-menu');
     this.menuEl.hidden = true;
 
+    const mod = isMacPlatform() ? '⌘' : 'Ctrl';
     for (const item of LEVEL_ITEMS) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.role = 'menuitem';
       btn.className = 'typeveil-heading-level-opt';
       btn.dataset.level = String(item.level);
-      btn.title = item.level === 0 ? '转为普通段落 (Ctrl+0)' : `${item.syntax} ${item.label} (Ctrl+${item.level})`;
+      btn.title = item.level === 0 ? `转为普通段落 (${mod}+0)` : `${item.syntax} ${item.label} (${mod}+${item.level})`;
       btn.textContent = item.label;
       btn.addEventListener('mousedown', (e) => {
         e.preventDefault();

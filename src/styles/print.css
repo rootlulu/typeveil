@@ -76,8 +76,7 @@ body.exported-paper {
   .typeveil-html-truncated,
   .typeveil-codeblock-toptools,
   .typeveil-codeblock-footer,
-  .typeveil-codeblock:not(.typeveil-codeblock-mermaid) .typeveil-codeblock-cm,
-  .typeveil-codeblock-mermaid .typeveil-codeblock-cm,
+  .typeveil-codeblock .typeveil-codeblock-cm,
   .typeveil-codeblock-mermaid .typeveil-codeblock-print-only {
     display: none !important;
   }

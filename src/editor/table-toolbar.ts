@@ -10,10 +10,11 @@ import {
   selectedRect,
 } from '@milkdown/kit/prose/tables';
 import type { EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
+import { isMacPlatform } from '../bridge/tauri-api';
 
 /**
  * Typeveil-grade monochrome floating table toolbar positioned strictly with `position: absolute`
- * above the active `<table>` (zero layout shift): shows live `R × C` dimensions, active alignment,
+ * above the active `<table>` (zero layout shift): shows live `columns × rows` dimensions, active alignment,
  * insert row above/below, insert column left/right, delete row/col, and delete table.
  */
 export class TableFloatingToolbar {
@@ -47,8 +48,11 @@ export class TableFloatingToolbar {
       btn.setAttribute('aria-label', title);
       btn.setAttribute('data-testid', testId);
       btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">${svgInner}</svg>`;
-      // Preserve ProseMirror table cell selection & focus on click.
+      // Preserve ProseMirror table cell selection & focus on pointer down; trigger on click for keyboard/a11y parity.
       btn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+      });
+      btn.addEventListener('click', (e) => {
         e.preventDefault();
         if (!btn.disabled) {
           onClick();
@@ -66,7 +70,7 @@ export class TableFloatingToolbar {
     this.dimBadge = document.createElement('span');
     this.dimBadge.className = 'typeveil-table-dim-badge';
     this.dimBadge.setAttribute('data-testid', 'table-dim-badge');
-    this.dimBadge.title = '当前表格行列数（列 × 行）';
+    this.dimBadge.title = '当前表格尺寸（列 × 行）';
     this.dimBadge.textContent = '3 × 3';
 
     this.alignLeftBtn = mkBtn(
@@ -101,8 +105,9 @@ export class TableFloatingToolbar {
       },
     );
 
+    const modLabel = isMacPlatform() ? '⌘' : 'Ctrl';
     const addRowBtn = mkBtn(
-      '在下方插入行 (Ctrl+Enter)',
+      `在下方插入行 (${modLabel}+Enter)`,
       'table-add-row',
       '<rect x="2" y="2.5" width="9" height="8.5" rx="1" stroke="currentColor" stroke-width="1.2"/><path d="M2 6.8h9M13.5 9.5v4M11.5 11.5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
       () => {

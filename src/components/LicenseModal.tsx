@@ -27,15 +27,11 @@ export const LicenseModal = memo(function LicenseModal({
 
   const canClose = !locked && !submitting;
   const isVisible = Boolean(open && status);
-  const { onBackdropMouseDown, onBackdropClick } = useModalBehavior(
-    isVisible && !locked,
-    dialogRef,
-    {
-      priority: ESCAPE_PRIORITY.MODAL,
-      canClose,
-      onClose,
-    },
-  );
+  const { onBackdropMouseDown, onBackdropClick } = useModalBehavior(isVisible, dialogRef, {
+    priority: ESCAPE_PRIORITY.MODAL,
+    canClose,
+    onClose,
+  });
 
   useEffect(() => {
     if (!open) {

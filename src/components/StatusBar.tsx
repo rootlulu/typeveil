@@ -1,12 +1,13 @@
 import { memo, useEffect, useRef, useState } from 'react';
-import type { CustomThemeItem, LicenseStatusPayload } from '../bridge/tauri-api';
+import { isMacPlatform, type CustomThemeItem, type LicenseStatusPayload } from '../bridge/tauri-api';
 import { BUILTIN_THEMES, type EditorMode, type ThemeId, type WordStats } from '../store/doc-session';
-import { IconCode, IconHelpCircle, IconSidebarLeft, IconSidebarRight } from './Icons';
+import { IconCode, IconHelpCircle, IconSearch, IconSidebarLeft, IconSidebarRight } from './Icons';
 import { ESCAPE_PRIORITY, useEscapeLayer } from './modal-layer';
 
 interface StatusBarProps {
   sidebarOpen: boolean;
   folderPanelOpen: boolean;
+  globalSearchOpen: boolean;
   mode: EditorMode;
   theme: ThemeId;
   customThemes: CustomThemeItem[];
@@ -22,6 +23,7 @@ interface StatusBarProps {
   onOpenLicense?: () => void;
   onToggleSidebar: () => void;
   onToggleFolderPanel: () => void;
+  onToggleGlobalSearch: () => void;
   onToggleSourceMode: () => void;
   onToggleFocusMode: () => void;
   onToggleTypewriterMode: () => void;
@@ -35,6 +37,7 @@ interface StatusBarProps {
 export const StatusBar = memo(function StatusBar({
   sidebarOpen,
   folderPanelOpen,
+  globalSearchOpen,
   mode,
   theme,
   customThemes,
@@ -50,6 +53,7 @@ export const StatusBar = memo(function StatusBar({
   onOpenLicense,
   onToggleSidebar,
   onToggleFolderPanel,
+  onToggleGlobalSearch,
   onToggleSourceMode,
   onToggleFocusMode,
   onToggleTypewriterMode,
@@ -77,11 +81,13 @@ export const StatusBar = memo(function StatusBar({
         setStatsOpen(false);
       }
     };
-    window.addEventListener('mousedown', onDown);
+    window.addEventListener('mousedown', onDown, true);
     return () => {
-      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('mousedown', onDown, true);
     };
   }, [statsOpen]);
+
+  const isMac = isMacPlatform();
 
   return (
     <footer className="statusbar" data-testid="statusbar">
@@ -89,7 +95,7 @@ export const StatusBar = memo(function StatusBar({
         <button
           type="button"
           className={`status-ghost-btn ${sidebarOpen ? 'active' : ''}`}
-          title="显示 / 隐藏左侧大纲栏 (Cmd/Ctrl+Shift+L)"
+          title={`显示 / 隐藏左侧大纲栏 (${isMac ? '⌘⇧L' : 'Ctrl+Shift+L'})`}
           aria-label="切换左侧大纲栏"
           data-testid="toggle-sidebar-btn"
           onClick={onToggleSidebar}
@@ -100,7 +106,7 @@ export const StatusBar = memo(function StatusBar({
         <button
           type="button"
           className={`status-ghost-btn ${mode === 'source' ? 'active' : ''}`}
-          title="切换源代码模式 (Cmd/Ctrl+/)"
+          title={`切换源代码模式 (${isMac ? '⌘/' : 'Ctrl+/'})`}
           aria-label="切换源代码模式"
           data-testid="toggle-source-btn"
           onClick={onToggleSourceMode}
@@ -208,8 +214,19 @@ export const StatusBar = memo(function StatusBar({
         </button>
         <button
           type="button"
-          className={`status-ghost-btn ${folderPanelOpen ? 'active' : ''}`}
-          title="显示 / 隐藏右侧文件夹面板 (Cmd/Ctrl+Shift+2)"
+          className={`status-ghost-btn ${globalSearchOpen ? 'active' : ''}`}
+          title={`在文件夹中全局搜索 (${isMac ? '⌘⇧F' : 'Ctrl+Shift+F'})`}
+          aria-label="全局搜索"
+          data-testid="toggle-global-search-btn"
+          onClick={onToggleGlobalSearch}
+        >
+          <IconSearch size={13} />
+          <span>搜索</span>
+        </button>
+        <button
+          type="button"
+          className={`status-ghost-btn ${folderPanelOpen && !globalSearchOpen ? 'active' : ''}`}
+          title={`显示 / 隐藏右侧文件夹面板 (${isMac ? '⌘⇧2' : 'Ctrl+Shift+2'})`}
           aria-label="切换文件夹面板"
           data-testid="toggle-folder-panel-btn"
           onClick={onToggleFolderPanel}

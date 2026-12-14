@@ -247,6 +247,70 @@ fn print_usage() {
     println!("  typeveil-keygen verify --machine <CODE> --code <TV1-...> [--key <file>]");
 }
 
+struct GenerateArgs {
+    key_path: PathBuf,
+    machine: String,
+    days: u32,
+    note: String,
+    no_log: bool,
+}
+
+fn parse_generate_args(args: &[String], default_key: PathBuf) -> Result<GenerateArgs, String> {
+    let mut key_path = default_key;
+    let mut machine = String::new();
+    let mut days: u32 = 0;
+    let mut note = String::new();
+    let mut no_log = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                let val = args.get(i + 1).ok_or_else(|| "参数 --key 缺少值".to_string())?;
+                key_path = PathBuf::from(val);
+                i += 2;
+            }
+            "--machine" | "-m" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("参数 {} 缺少买家机器码", args[i]))?;
+                machine = val.clone();
+                i += 2;
+            }
+            "--days" | "-d" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("参数 {} 缺少有效期天数", args[i]))?;
+                days = val
+                    .parse::<u32>()
+                    .map_err(|_| "--days 必须是非负整数".to_string())?;
+                i += 2;
+            }
+            "--note" => {
+                let val = args.get(i + 1).ok_or_else(|| "参数 --note 缺少值".to_string())?;
+                note = val.clone();
+                i += 2;
+            }
+            "--no-log" => {
+                no_log = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!("未知参数: {other}"));
+            }
+        }
+    }
+    if machine.is_empty() {
+        return Err("请传入 --machine <买家机器码>".to_string());
+    }
+    Ok(GenerateArgs {
+        key_path,
+        machine,
+        days,
+        note,
+        no_log,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -261,11 +325,16 @@ fn main() {
             let mut out = PathBuf::from(".secrets/seller-private.key");
             let mut i = 1;
             while i < args.len() {
-                if args[i] == "--out" && i + 1 < args.len() {
-                    out = PathBuf::from(&args[i + 1]);
+                if args[i] == "--out" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("错误：参数 --out 缺少文件路径");
+                        std::process::exit(1);
+                    };
+                    out = PathBuf::from(val);
                     i += 2;
                 } else {
-                    i += 1;
+                    eprintln!("错误：未知参数 {}", args[i]);
+                    std::process::exit(1);
                 }
             }
             if let Err(e) = cmd_init(&out) {
@@ -274,55 +343,25 @@ fn main() {
             }
         }
         "generate" | "gen" => {
-            let mut key_path = resolve_default_key_path();
-            let mut machine = String::new();
-            let mut days: u32 = 0;
-            let mut note = String::new();
-            let mut no_log = false;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--key" if i + 1 < args.len() => {
-                        key_path = PathBuf::from(&args[i + 1]);
-                        i += 2;
-                    }
-                    "--machine" | "-m" if i + 1 < args.len() => {
-                        machine = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--days" | "-d" if i + 1 < args.len() => {
-                        days = args[i + 1].parse().unwrap_or_else(|_| {
-                            eprintln!("错误：--days 必须是非负整数");
-                            std::process::exit(1);
-                        });
-                        i += 2;
-                    }
-                    "--note" if i + 1 < args.len() => {
-                        note = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--no-log" => {
-                        no_log = true;
-                        i += 1;
-                    }
-                    _ => i += 1,
+            let parsed = match parse_generate_args(&args[1..], resolve_default_key_path()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("错误：{e}");
+                    std::process::exit(1);
                 }
-            }
-            if machine.is_empty() {
-                eprintln!("错误：请传入 --machine <买家机器码>");
-                std::process::exit(1);
-            }
-            let log_path = key_path
+            };
+            let log_path = parsed
+                .key_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."))
                 .join("issued-licenses.csv");
             match issue_one(
-                &key_path,
-                &machine,
-                days,
-                &note,
-                if no_log { None } else { Some(&log_path) },
+                &parsed.key_path,
+                &parsed.machine,
+                parsed.days,
+                &parsed.note,
+                if parsed.no_log { None } else { Some(&log_path) },
             ) {
                 Ok((mid, lic_id, exp, code)) => {
                     println!("machine_code={mid}");
@@ -343,19 +382,34 @@ fn main() {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--key" if i + 1 < args.len() => {
-                        key_path = PathBuf::from(&args[i + 1]);
+                    "--key" => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("错误：参数 --key 缺少值");
+                            std::process::exit(1);
+                        };
+                        key_path = PathBuf::from(val);
                         i += 2;
                     }
-                    "--machine" | "-m" if i + 1 < args.len() => {
-                        machine = args[i + 1].clone();
+                    "--machine" | "-m" => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("错误：参数 {} 缺少值", args[i]);
+                            std::process::exit(1);
+                        };
+                        machine = val.clone();
                         i += 2;
                     }
-                    "--code" | "-c" if i + 1 < args.len() => {
-                        code = args[i + 1].clone();
+                    "--code" | "-c" => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("错误：参数 {} 缺少值", args[i]);
+                            std::process::exit(1);
+                        };
+                        code = val.clone();
                         i += 2;
                     }
-                    _ => i += 1,
+                    other => {
+                        eprintln!("错误：未知参数 {other}");
+                        std::process::exit(1);
+                    }
                 }
             }
             let sk = match load_signing_key(&key_path) {
@@ -383,5 +437,37 @@ fn main() {
             print_usage();
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_generate_args_rejects_typos_and_missing_flag_values() {
+        let def = PathBuf::from("seller-private.key");
+        let ok = parse_generate_args(
+            &vec_s(&["--machine", "A7F2-9C1B-4D0E-83B1", "--days", "365", "--no-log"]),
+            def.clone(),
+        )
+        .unwrap();
+        assert_eq!(ok.days, 365);
+        assert!(ok.no_log);
+
+        assert!(parse_generate_args(
+            &vec_s(&["--machine", "A7F2-9C1B-4D0E-83B1", "--day", "365"]),
+            def.clone(),
+        )
+        .is_err());
+        assert!(parse_generate_args(
+            &vec_s(&["--machine", "A7F2-9C1B-4D0E-83B1", "--days"]),
+            def,
+        )
+        .is_err());
     }
 }

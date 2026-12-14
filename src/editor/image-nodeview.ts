@@ -94,6 +94,10 @@ export class SafeImageNodeView implements NodeView {
     applyBtn.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
+    });
+    applyBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       this.commitChanges();
     });
 
@@ -103,6 +107,10 @@ export class SafeImageNodeView implements NodeView {
     delBtn.setAttribute('data-testid', 'image-delete-btn');
     delBtn.textContent = '删除';
     delBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    delBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       this.deleteImage();

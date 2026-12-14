@@ -183,8 +183,8 @@ test.describe('Typeveil core desktop workflow', () => {
     const bodyCell = page.locator('.typeveil-prosemirror table td').nth(1);
     await bodyCell.click();
     await expect(page.getByTestId('table-del-row')).toBeEnabled();
-    await page.getByTestId('table-align-center').dispatchEvent('mousedown');
-    await page.getByTestId('table-add-row').dispatchEvent('mousedown');
+    await page.getByTestId('table-align-center').click();
+    await page.getByTestId('table-add-row').click();
 
     // Original 2 body rows + 1 inserted row = 3 body rows × 3 columns = 9 <td> cells
     await expect(page.locator('.typeveil-prosemirror table td')).toHaveCount(9);

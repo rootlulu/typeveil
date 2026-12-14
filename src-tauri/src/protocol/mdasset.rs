@@ -1,9 +1,8 @@
 use crate::commands::fs_atomic::path_eq_or_strip_prefix;
-use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tauri::http::{header, Method, Request, Response, StatusCode};
 
@@ -161,6 +160,7 @@ pub struct AuthorizedDocEntry {
     pub doc_token: String,
     pub canonical_doc_path: PathBuf,
     pub canonical_dir: PathBuf,
+    pub parent_dir_id: Option<VerifiedNodeId>,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +168,7 @@ pub struct ActiveDocScope {
     pub doc_token: Option<String>,
     pub canonical_doc_path: Option<PathBuf>,
     pub canonical_dir: PathBuf,
+    pub parent_dir_id: Option<VerifiedNodeId>,
     pub workspace_root: PathBuf,
     pub workspace_root_id: Option<VerifiedNodeId>,
 }
@@ -186,6 +187,8 @@ struct WindowScopeState {
     active_doc_token: Option<String>,
     workspace_root: Option<PathBuf>,
     workspace_root_id: Option<VerifiedNodeId>,
+    search_root: Option<PathBuf>,
+    search_root_id: Option<VerifiedNodeId>,
     open_docs: HashMap<String, AuthorizedDocEntry>,
 }
 
@@ -260,11 +263,7 @@ impl MdAssetRegistry {
                 .and_then(|entry| entry.workspace_root_id.as_ref())
                 .is_some();
             let next_ws = if inherit_workspace_root {
-                existing_ws
-                    .clone()
-                    .filter(|root| canonical_dir.starts_with(root))
-                    .or(existing_ws.clone())
-                    .unwrap_or_else(|| canonical_dir.clone())
+                existing_ws.clone().unwrap_or_else(|| canonical_dir.clone())
             } else {
                 existing_ws
                     .clone()
@@ -274,12 +273,13 @@ impl MdAssetRegistry {
             let need_id = existing_ws.as_ref() != Some(&next_ws) || !has_root_id;
             (next_ws, need_id)
         };
+        let doc_parent_dir_id = match verified_dir_id {
+            Some(id) if id.is_dir => id,
+            _ => VerifiedNodeId::from_dir_path_nofollow(&canonical_dir)?,
+        };
         let precomputed_root_id = if planned_root_id {
             if planned_ws == canonical_dir {
-                match verified_dir_id {
-                    Some(id) if id.is_dir => Some(id),
-                    _ => Some(VerifiedNodeId::from_dir_path_nofollow(&planned_ws)?),
-                }
+                Some(doc_parent_dir_id.clone())
             } else {
                 Some(VerifiedNodeId::from_dir_path_nofollow(&planned_ws)?)
             }
@@ -296,8 +296,6 @@ impl MdAssetRegistry {
             entry
                 .workspace_root
                 .clone()
-                .filter(|root| canonical_dir.starts_with(root))
-                .or_else(|| entry.workspace_root.clone())
                 .unwrap_or_else(|| canonical_dir.clone())
         } else {
             entry
@@ -329,6 +327,7 @@ impl MdAssetRegistry {
                 doc_token: doc_token.clone(),
                 canonical_doc_path,
                 canonical_dir,
+                parent_dir_id: Some(doc_parent_dir_id),
             },
         );
         Ok(doc_token)
@@ -402,34 +401,6 @@ impl MdAssetRegistry {
             .unwrap_or(false)
     }
 
-    pub fn resolve_open_doc_paths(
-        &self,
-        window_label: &str,
-        doc_tokens: &[String],
-        active_doc_token: Option<&str>,
-    ) -> (Vec<String>, Option<String>) {
-        let Ok(guard) = self.scopes.read() else {
-            return (Vec::new(), None);
-        };
-        let Some(entry) = guard.get(window_label) else {
-            return (Vec::new(), None);
-        };
-        let mut paths = Vec::with_capacity(doc_tokens.len());
-        let mut active_path = None;
-        for tok in doc_tokens {
-            if let Some(doc) = entry.open_docs.get(tok) {
-                let p = doc.canonical_doc_path.to_string_lossy().to_string();
-                if active_doc_token == Some(tok.as_str()) {
-                    active_path = Some(p.clone());
-                }
-                if !paths.contains(&p) {
-                    paths.push(p);
-                }
-            }
-        }
-        (paths, active_path)
-    }
-
     /// Authorizes a user-picked folder for the sidebar file tree without discarding any open tabs.
     pub fn authorize_workspace_folder(
         &self,
@@ -458,7 +429,66 @@ impl MdAssetRegistry {
         let entry = guard.entry(window_label.to_string()).or_default();
         entry.workspace_root = Some(canonical_folder.clone());
         entry.workspace_root_id = Some(root_id);
+        entry.search_root = None;
+        entry.search_root_id = None;
         Ok(canonical_folder.to_string_lossy().to_string())
+    }
+
+    /// Authorizes a user-picked folder specifically for global search & opening matched documents,
+    /// without replacing the active workspace folder tree or discarding open tabs.
+    pub fn authorize_search_folder(
+        &self,
+        window_label: &str,
+        folder_path: &Path,
+    ) -> Result<String, String> {
+        let canonical_folder = fs::canonicalize(folder_path)
+            .map_err(|e| format!("无法解析所选搜索文件夹路径: {e}"))?;
+        let root_id = VerifiedNodeId::from_dir_path_nofollow(&canonical_folder)?;
+        if !root_id.is_dir {
+            return Err("所选搜索路径不是有效文件夹".to_string());
+        }
+        let mut guard = self
+            .scopes
+            .write()
+            .map_err(|_| "Asset scope lock poisoned".to_string())?;
+        let entry = guard.entry(window_label.to_string()).or_default();
+        entry.search_root = Some(canonical_folder.clone());
+        entry.search_root_id = Some(root_id);
+        Ok(canonical_folder.to_string_lossy().to_string())
+    }
+
+    /// Revokes any previously picked external search folder for this window.
+    pub fn clear_search_folder(&self, window_label: &str) {
+        if let Ok(mut guard) = self.scopes.write() {
+            if let Some(entry) = guard.get_mut(window_label) {
+                entry.search_root = None;
+                entry.search_root_id = None;
+            }
+        }
+    }
+
+    /// Returns all explicitly authorized directory read roots (`workspace_root` and optional `search_root`)
+    /// along with their pinned `VerifiedNodeId`s.
+    pub fn get_authorized_read_roots(
+        &self,
+        window_label: &str,
+    ) -> Vec<(PathBuf, Option<VerifiedNodeId>)> {
+        let Ok(guard) = self.scopes.read() else {
+            return Vec::new();
+        };
+        let Some(entry) = guard.get(window_label) else {
+            return Vec::new();
+        };
+        let mut roots = Vec::with_capacity(2);
+        if let Some(ws) = entry.workspace_root.clone() {
+            roots.push((ws, entry.workspace_root_id.clone()));
+        }
+        if let Some(sr) = entry.search_root.clone() {
+            if !roots.iter().any(|(existing, _)| existing == &sr) {
+                roots.push((sr, entry.search_root_id.clone()));
+            }
+        }
+        roots
     }
 
     /// Activates an existing open tab's token (or `None` when switching to an unsaved Untitled tab).
@@ -494,15 +524,6 @@ impl MdAssetRegistry {
         }
     }
 
-    /// Clears active document identity on `File -> New` while preserving open background tabs & workspace folder.
-    pub fn clear_document_keep_workspace(&self, window_label: &str) {
-        if let Ok(mut guard) = self.scopes.write() {
-            if let Some(entry) = guard.get_mut(window_label) {
-                entry.active_doc_token = None;
-            }
-        }
-    }
-
     pub fn get_scope(&self, window_label: &str) -> Option<ActiveDocScope> {
         let guard = self.scopes.read().ok()?;
         let entry = guard.get(window_label)?;
@@ -521,6 +542,7 @@ impl MdAssetRegistry {
             doc_token: active_doc.map(|d| d.doc_token.clone()),
             canonical_doc_path: active_doc.map(|d| d.canonical_doc_path.clone()),
             canonical_dir,
+            parent_dir_id: active_doc.and_then(|d| d.parent_dir_id.clone()),
             workspace_root,
             workspace_root_id: entry.workspace_root_id.clone(),
         })
@@ -542,51 +564,63 @@ impl MdAssetRegistry {
             doc_token: Some(doc.doc_token.clone()),
             canonical_doc_path: Some(doc.canonical_doc_path.clone()),
             canonical_dir: doc.canonical_dir.clone(),
+            parent_dir_id: doc.parent_dir_id.clone(),
             workspace_root,
             workspace_root_id: entry.workspace_root_id.clone(),
         })
     }
 
-    pub fn remap_open_docs_on_rename(
+    pub fn collect_matching_rename_tokens(
         &self,
         window_label: &str,
         old_base: &Path,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
+        let guard = self
+            .scopes
+            .read()
+            .map_err(|_| "Asset scope lock poisoned".to_string())?;
+        let Some(entry) = guard.get(window_label) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (tok, doc) in &entry.open_docs {
+            if let Some(rel) = path_eq_or_strip_prefix(&doc.canonical_doc_path, old_base) {
+                out.push((tok.clone(), rel));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn apply_renamed_docs(
+        &self,
+        window_label: &str,
+        matched_rels: Vec<(String, PathBuf)>,
         new_base: &Path,
     ) -> Result<(Vec<RenamedTabPayload>, Option<PathBuf>), String> {
-        let matched_old: Vec<(String, PathBuf)> = {
-            let guard = self
-                .scopes
-                .read()
-                .map_err(|_| "Asset scope lock poisoned".to_string())?;
-            let Some(entry) = guard.get(window_label) else {
-                return Ok((Vec::new(), None));
-            };
-            let mut out = Vec::new();
-            for (tok, doc) in &entry.open_docs {
-                if let Some(rel) = path_eq_or_strip_prefix(&doc.canonical_doc_path, old_base) {
-                    let next_path = if rel.as_os_str().is_empty() {
-                        new_base.to_path_buf()
-                    } else {
-                        new_base.join(rel)
-                    };
-                    out.push((tok.clone(), next_path));
-                }
-            }
-            out
-        };
-
         // Canonicalize renamed paths & generate replacement tokens outside the write lock.
-        let mut prepared = Vec::with_capacity(matched_old.len());
-        for (old_tok, next_doc_path) in matched_old {
+        let mut prepared = Vec::with_capacity(matched_rels.len());
+        for (old_tok, rel) in matched_rels {
+            let next_doc_path = if rel.as_os_str().is_empty() {
+                new_base.to_path_buf()
+            } else {
+                new_base.join(rel)
+            };
             let parent = next_doc_path
                 .parent()
                 .ok_or_else(|| "重命名后缺少父目录".to_string())?;
             let canonical_dir =
-                fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                fs::canonicalize(parent).map_err(|e| format!("重命名后规范化父目录失败: {e}"))?;
             let canonical_doc_path =
                 fs::canonicalize(&next_doc_path).unwrap_or_else(|_| next_doc_path.clone());
+            let parent_dir_id = Some(VerifiedNodeId::from_dir_path_nofollow(&canonical_dir)?);
             let new_tok = generate_doc_token()?;
-            prepared.push((old_tok, new_tok, canonical_doc_path, canonical_dir));
+            prepared.push((
+                old_tok,
+                new_tok,
+                canonical_doc_path,
+                canonical_dir,
+                parent_dir_id,
+            ));
         }
 
         let mut guard = self
@@ -598,7 +632,7 @@ impl MdAssetRegistry {
         };
         let mut payloads = Vec::with_capacity(prepared.len());
         let mut promoted_active_path = None;
-        for (old_tok, new_tok, canonical_doc_path, canonical_dir) in prepared {
+        for (old_tok, new_tok, canonical_doc_path, canonical_dir, parent_dir_id) in prepared {
             if entry.open_docs.remove(&old_tok).is_none() {
                 continue;
             }
@@ -608,6 +642,7 @@ impl MdAssetRegistry {
                     doc_token: new_tok.clone(),
                     canonical_doc_path: canonical_doc_path.clone(),
                     canonical_dir: canonical_dir.clone(),
+                    parent_dir_id,
                 },
             );
             if entry.active_doc_token.as_deref() == Some(old_tok.as_str()) {
@@ -665,54 +700,6 @@ impl MdAssetRegistry {
     }
 }
 
-pub fn resolve_authorized_asset_path(
-    scope: &ActiveDocScope,
-    raw_uri_path: &str,
-) -> Result<PathBuf, StatusCode> {
-    let Some(expected_tok) = scope.doc_token.as_deref() else {
-        return Err(StatusCode::FORBIDDEN);
-    };
-    let trimmed = raw_uri_path.trim_start_matches('/');
-    let (token_part, encoded_rel) = trimmed.split_once('/').ok_or(StatusCode::FORBIDDEN)?;
-    if token_part != expected_tok || encoded_rel.is_empty() {
-        return Err(StatusCode::FORBIDDEN);
-    }
-
-    let decoded = percent_decode_str(encoded_rel)
-        .decode_utf8()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if decoded.contains('\0') || decoded.starts_with('/') || decoded.starts_with('\\') {
-        return Err(StatusCode::FORBIDDEN);
-    }
-
-    let rel_path = Path::new(decoded.as_ref());
-    let mut candidate = scope.canonical_dir.clone();
-    let mut has_normal = false;
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(seg) => {
-                // Push validated normal segments individually so Windows verbatim `\\?\` paths
-                // normalize `/` and strip `./` instead of failing CreateFileW with ERROR_INVALID_NAME.
-                candidate.push(seg);
-                has_normal = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(StatusCode::FORBIDDEN);
-            }
-        }
-    }
-    if !has_normal {
-        return Err(StatusCode::FORBIDDEN);
-    }
-
-    let canonical_target = fs::canonicalize(&candidate).map_err(|_| StatusCode::NOT_FOUND)?;
-    if !canonical_target.starts_with(&scope.canonical_dir) || !canonical_target.is_file() {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok(canonical_target)
-}
-
 pub fn infer_safe_image_mime(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
@@ -737,23 +724,36 @@ pub fn handle_mdasset_request(
         return empty_response(StatusCode::METHOD_NOT_ALLOWED);
     }
     let req_path = req.uri().path();
-    let Some((token_part, _)) = req_path.trim_start_matches('/').split_once('/') else {
+    let Some((token_part, encoded_rel)) = req_path.trim_start_matches('/').split_once('/') else {
         return empty_response(StatusCode::FORBIDDEN);
     };
+    if encoded_rel.is_empty() {
+        return empty_response(StatusCode::FORBIDDEN);
+    }
     let Some(scope) = registry.get_doc_scope_by_token(window_label, token_part) else {
         return empty_response(StatusCode::FORBIDDEN);
     };
-    let target = match resolve_authorized_asset_path(&scope, req_path) {
-        Ok(p) => p,
-        Err(code) => return empty_response(code),
-    };
-    let Some(mime) = infer_safe_image_mime(&target) else {
-        return empty_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    };
-
-    let (file, meta) = match crate::commands::fs_atomic::open_file_nofollow(&target) {
+    if scope.doc_token.as_deref() != Some(token_part) {
+        return empty_response(StatusCode::FORBIDDEN);
+    }
+    let (rel_path, file, meta) = match crate::commands::fs_atomic::open_authorized_relative_file(
+        &scope.canonical_dir,
+        scope.parent_dir_id.as_ref(),
+        encoded_rel,
+    ) {
         Ok(v) => v,
-        Err(_) => return empty_response(StatusCode::NOT_FOUND),
+        Err(crate::commands::fs_atomic::RelativeAssetOpenError::BadRequest) => {
+            return empty_response(StatusCode::BAD_REQUEST);
+        }
+        Err(crate::commands::fs_atomic::RelativeAssetOpenError::Forbidden) => {
+            return empty_response(StatusCode::FORBIDDEN);
+        }
+        Err(crate::commands::fs_atomic::RelativeAssetOpenError::NotFound) => {
+            return empty_response(StatusCode::NOT_FOUND);
+        }
+    };
+    let Some(mime) = infer_safe_image_mime(&rel_path) else {
+        return empty_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     };
     if meta.len() > crate::commands::fs_atomic::MAX_MDASSET_BYTES {
         return empty_response(StatusCode::PAYLOAD_TOO_LARGE);
@@ -808,8 +808,16 @@ fn empty_response(status: StatusCode) -> Response<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn make_req(method: Method, path: &str) -> Request<Vec<u8>> {
+        Request::builder()
+            .method(method)
+            .uri(format!("mdasset://localhost{path}"))
+            .body(Vec::new())
+            .unwrap()
+    }
+
     #[test]
-    fn resolves_valid_relative_image_and_blocks_traversal() {
+    fn serves_valid_relative_image_and_blocks_traversal_and_symlinks() {
         let base = std::env::temp_dir().join(format!("typeveil_asset_{}", std::process::id()));
         let assets = base.join("assets");
         let outside =
@@ -826,33 +834,75 @@ mod tests {
             .unwrap();
         assert!(token.starts_with("doc-") && token.len() == 36);
         let scope = reg.get_scope("main").unwrap();
+        assert!(scope.parent_dir_id.is_some());
 
-        let ok = resolve_authorized_asset_path(&scope, &format!("/{token}/assets/demo.png")).unwrap();
-        assert!(ok.ends_with("demo.png"));
-
-        assert_eq!(
-            resolve_authorized_asset_path(&scope, "/wrong-token/assets/demo.png"),
-            Err(StatusCode::FORBIDDEN)
+        let ok = handle_mdasset_request(
+            &reg,
+            "main",
+            make_req(Method::GET, &format!("/{token}/assets/demo.png")),
         );
-        assert_eq!(
-            resolve_authorized_asset_path(
-                &scope,
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.body().as_slice(), b"pngdata");
+
+        let head = handle_mdasset_request(
+            &reg,
+            "main",
+            make_req(Method::HEAD, &format!("/{token}/assets/demo.png")),
+        );
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.body().is_empty());
+
+        let post = handle_mdasset_request(
+            &reg,
+            "main",
+            make_req(Method::POST, &format!("/{token}/assets/demo.png")),
+        );
+        assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let wrong_tok = handle_mdasset_request(
+            &reg,
+            "main",
+            make_req(Method::GET, "/wrong-token/assets/demo.png"),
+        );
+        assert_eq!(wrong_tok.status(), StatusCode::FORBIDDEN);
+
+        let traversal = handle_mdasset_request(
+            &reg,
+            "main",
+            make_req(
+                Method::GET,
                 &format!(
                     "/{token}/../{}",
                     outside.file_name().unwrap().to_string_lossy()
-                )
+                ),
             ),
-            Err(StatusCode::FORBIDDEN)
         );
+        assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+
+        let non_image = handle_mdasset_request(
+            &reg,
+            "main",
+            make_req(Method::GET, &format!("/{token}/note.md")),
+        );
+        assert_eq!(non_image.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let missing = handle_mdasset_request(
+            &reg,
+            "main",
+            make_req(Method::GET, &format!("/{token}/assets/missing.png")),
+        );
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         #[cfg(unix)]
         {
             let link_path = assets.join("escape.png");
             std::os::unix::fs::symlink(&outside, &link_path).unwrap();
-            assert_eq!(
-                resolve_authorized_asset_path(&scope, &format!("/{token}/assets/escape.png")),
-                Err(StatusCode::FORBIDDEN)
+            let symlink_resp = handle_mdasset_request(
+                &reg,
+                "main",
+                make_req(Method::GET, &format!("/{token}/assets/escape.png")),
             );
+            assert_eq!(symlink_resp.status(), StatusCode::FORBIDDEN);
         }
 
         let _ = fs::remove_dir_all(&base);

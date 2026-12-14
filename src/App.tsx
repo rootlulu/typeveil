@@ -9,9 +9,6 @@ import {
   MAX_TOTAL_DRAFT_BYTES,
   type NativeFileDropPayload,
   type PersistSessionTabInput,
-  sanitizeExportStylesheetText,
-  type UpdateCheckResult,
-  type UpdateProgressPayload,
   type UserPreferences,
 } from './bridge/tauri-api';
 import { AppDialogModal, type AppDialogRequest } from './components/AppDialogModal';
@@ -19,22 +16,30 @@ import { CloseConfirmModal } from './components/CloseConfirmModal';
 import { ContextMenu } from './components/ContextMenu';
 import { FindReplaceBar } from './components/FindReplaceBar';
 import { FolderDrawer } from './components/FolderDrawer';
+import type { GlobalSearchMatchSelection } from './components/GlobalSearchPane';
 import { LicenseModal } from './components/LicenseModal';
+import { ESCAPE_PRIORITY, useEscapeLayer } from './components/modal-layer';
 import { OpenTabsBar } from './components/OpenTabsBar';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { Sidebar } from './components/Sidebar';
 import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
-import { type DirtyUpdateChoice, UpdateModal } from './components/UpdateModal';
+import { UpdateModal } from './components/UpdateModal';
 import { EditorWorkspace, type EditorWorkspaceHandle } from './editor/EditorWorkspace';
+import { getRelativePathUnderDir } from './editor/global-search-utils';
 import type { SearchQuerySpec } from './editor/search-highlight';
+import { useAppUpdater } from './hooks/useAppUpdater';
 import {
   BUILTIN_THEMES,
+  type BuiltinThemeName,
   DocSessionStore,
   getDisplayFileName,
   getTabDisplayLabel,
+  isSessionDiskStateSynced,
+  normalizeFsPathForMatch,
   type ThemeId,
 } from './store/doc-session';
+import { buildExportStylesheetText } from './styles/export-styles';
 
 const INITIAL_WELCOME_MD = `# Typeveil
 
@@ -42,7 +47,7 @@ const INITIAL_WELCOME_MD = `# Typeveil
 
 ## 快速上手
 
-- **顶部标签栏**实时展示所有已打开文档（支持 \`Ctrl+W\` 关闭、\`Ctrl+Tab\` 秒切），**左侧边栏**常驻展示文档大纲与文件夹树。
+- **顶部标签栏**实时展示所有已打开文档（支持 \`Ctrl+W\` 关闭、\`Ctrl+Tab\` 秒切），**左侧边栏**常驻展示文档大纲，**右侧文件夹面板**管理本地目录树。
 - 按 \`Ctrl + /\`（macOS 为 \`Cmd + /\`）在**所见即所得**与**源代码**间无缝切换。
 - 支持标准 GFM 语法、点击切换任务复选框、代码块一键复制、KaTeX 公式 $E = mc^2$ 与可视化表格。
 
@@ -63,27 +68,6 @@ export function createNote(title: string): string {
 }
 \`\`\`
 `;
-
-function collectActiveStylesheetText(): string {
-  const chunks: string[] = [];
-  for (const sheet of Array.from(document.styleSheets)) {
-    try {
-      const rules = Array.from(sheet.cssRules)
-        .map((r) => r.cssText)
-        .join('\n');
-      if (!rules) continue;
-      const mediaText = sheet.media?.mediaText?.trim() || '';
-      if (mediaText && mediaText !== 'all') {
-        chunks.push(`@media ${mediaText} {\n${rules}\n}`);
-      } else {
-        chunks.push(rules);
-      }
-    } catch {
-      // Ignore inaccessible stylesheets if any.
-    }
-  }
-  return sanitizeExportStylesheetText(chunks.join('\n'));
-}
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -152,6 +136,15 @@ export function App() {
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const [totalMatches, setTotalMatches] = useState(0);
+  const [drawerTab, setDrawerTab] = useState<'files' | 'search'>('files');
+  const [customSearchDir, setCustomSearchDir] = useState<string | null>(null);
+  const customSearchDirRef = useRef<string | null>(null);
+  customSearchDirRef.current = customSearchDir;
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
+  const [globalSearchFocusSeq, setGlobalSearchFocusSeq] = useState(0);
+  const [hasGlobalJumpHighlight, setHasGlobalJumpHighlight] = useState(false);
+  const globalJumpSeqRef = useRef(0);
+  const pickingSearchFolderRef = useRef(false);
 
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsOpenRef = useRef(false);
@@ -160,19 +153,6 @@ export function App() {
   const [licenseModalOpen, setLicenseModalOpen] = useState(false);
   const licenseModalOpenRef = useRef(false);
   licenseModalOpenRef.current = licenseModalOpen;
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
-  const updateInfoRef = useRef<UpdateCheckResult | null>(null);
-  updateInfoRef.current = updateInfo;
-  const autoUpdateCheckedRef = useRef(false);
-  const [updateModalOpen, setUpdateModalOpen] = useState(false);
-  const updateModalOpenRef = useRef(false);
-  updateModalOpenRef.current = updateModalOpen;
-  const [updateInstalling, setUpdateInstalling] = useState(false);
-  const updateInstallingRef = useRef(false);
-  updateInstallingRef.current = updateInstalling;
-  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
-  const [updateError, setUpdateError] = useState<string | null>(null);
-  const updateCheckInFlightRef = useRef<Promise<UpdateCheckResult | null> | null>(null);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [externalListenerReady, setExternalListenerReady] = useState(false);
   const startupRestoredRef = useRef(false);
@@ -257,6 +237,8 @@ export function App() {
   );
   const [dragHovering, setDragHovering] = useState(false);
   const closingTabIdsRef = useRef<Set<string>>(new Set());
+  const closeHandshakeActiveRef = useRef(false);
+  const pendingExternalOpenRef = useRef(false);
   const externalCheckInFlightRef = useRef(false);
   const dismissedExternalMtimeRef = useRef<Map<string, number>>(new Map());
   const licenseLocked = Boolean(licenseStatus && !licenseStatus.allowed);
@@ -328,6 +310,7 @@ export function App() {
       forClose?: boolean;
       discardAllDirty?: boolean;
       strict?: boolean;
+      allowDuringLock?: boolean;
     }): Promise<{ ok: boolean; allDirtyPersisted: boolean }> => {
       if (opts?.forClose || opts?.discardAllDirty) {
         clearScheduledSessionTimers();
@@ -341,13 +324,20 @@ export function App() {
         missingEntryIds: string[];
       }> => {
         const preSnap = store.getState();
-        if (!licenseAllowedRef.current) {
+        if (!licenseAllowedRef.current && !opts?.allowDuringLock) {
           return { ok: false, allDirtyPersisted: !preSnap.anyDirty, missingEntryIds: [] };
         }
-        // Protect persisted disk session until startup restore completes.
+        // Protect persisted disk session until startup restore completes cleanly.
         if (!startupRestoredRef.current) {
           return {
             ok: !preSnap.anyDirty,
+            allDirtyPersisted: !preSnap.anyDirty,
+            missingEntryIds: [],
+          };
+        }
+        if (!sessionOwnedRef.current) {
+          return {
+            ok: false,
             allDirtyPersisted: !preSnap.anyDirty,
             missingEntryIds: [],
           };
@@ -754,7 +744,8 @@ export function App() {
     const send = () => {
       const snap = store.getState();
       const curPrefix = snap.isDirty ? '● ' : '';
-      const curFileName = getDisplayFileName(snap.path, snap.tabs.find((t) => t.tabId === snap.activeTabId)?.untitledIndex ?? 1, snap.tabs.find((t) => t.tabId === snap.activeTabId)?.orphanFileName ?? null);
+      const curTab = snap.tabs.find((t) => t.tabId === snap.activeTabId) ?? snap.tabs[0];
+      const curFileName = curTab ? getTabDisplayLabel(curTab, snap.tabs) : 'Untitled.md';
       void desktopApi.syncDirtyState({
         sessionId: snap.sessionId,
         revision: snap.revision,
@@ -829,6 +820,55 @@ export function App() {
     setFindOpen(true);
     setFindFocusSeq((n) => n + 1);
   }, []);
+
+  const handleClearGlobalJumpHighlight = useCallback(() => {
+    editorRef.current?.clearJumpHighlight();
+    setHasGlobalJumpHighlight(false);
+  }, []);
+
+  useEscapeLayer(
+    hasGlobalJumpHighlight,
+    ESCAPE_PRIORITY.GLOBAL_JUMP_HIGHLIGHT,
+    handleClearGlobalJumpHighlight,
+  );
+
+  const openGlobalSearch = useCallback(
+    (targetDir?: string | null) => {
+      const wsDir = store.getState().workspaceDir;
+      if (targetDir === null) {
+        setCustomSearchDir(null);
+        void desktopApi.clearSearchFolder().catch(() => {});
+      } else if (typeof targetDir === 'string') {
+        const isWorkspaceRoot =
+          Boolean(wsDir) &&
+          normalizeFsPathForMatch(targetDir) === normalizeFsPathForMatch(wsDir!);
+        if (isWorkspaceRoot) {
+          setCustomSearchDir(null);
+          void desktopApi.clearSearchFolder().catch(() => {});
+        } else {
+          setCustomSearchDir(targetDir);
+          if (wsDir && getRelativePathUnderDir(wsDir, targetDir) !== null) {
+            void desktopApi.clearSearchFolder().catch(() => {});
+          }
+        }
+      }
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const inEditorViewport = Boolean(activeEl?.closest('.editor-scroll-viewport'));
+      if (inEditorViewport) {
+        const selected = editorRef.current?.getSelectedSingleLineText() || '';
+        if (selected) {
+          setGlobalSearchQuery(selected);
+        }
+      }
+      setDrawerTab('search');
+      if (!store.getState().folderPanelOpen) {
+        store.setFolderPanelOpen(true);
+        persistUiPrefsNow();
+      }
+      setGlobalSearchFocusSeq((n) => n + 1);
+    },
+    [persistUiPrefsNow, store],
+  );
 
   const stepSearchMatch = useCallback(
     (delta: 1 | -1) => {
@@ -1051,14 +1091,15 @@ export function App() {
               return false;
             }
           }
-          const sessionIdAtSave = sessionAtEnqueue ?? store.getState().sessionId;
+          const sessionIdAtSave = sessionAtEnqueue ?? 0;
 
           if (existingPath && !tabSnap.isDirty && contentSnapshot === tabSnap.rawBaseline) {
             if (!silent) showTransientNotice('已保存');
             return true;
           }
 
-          if (existingPath && currentDocToken && currentMtime !== null) {
+          let forceOverwrite = false;
+          if (!forceSaveAs && existingPath && currentDocToken && currentMtime !== null) {
             const ext = await desktopApi.checkExternalChange(
               currentDocToken,
               currentMtime,
@@ -1067,7 +1108,25 @@ export function App() {
             if (!store.getTabById(targetTabId)) {
               return false;
             }
-            if (ext.changed) {
+            if (ext.checkFailed) {
+              if (silent) {
+                showTransientNotice('自动保存暂停：无法读取磁盘文件状态，请手动保存');
+                return false;
+              }
+              if (
+                !(await showConfirm(
+                  `无法读取磁盘文件 “${displayLabelAtSave}” 的最新修改状态（权限受限或存储暂不可达），是否仍强制覆盖保存？`,
+                  {
+                    title: '保存确认',
+                    confirmLabel: '强制保存',
+                    danger: true,
+                  },
+                ))
+              ) {
+                return false;
+              }
+              forceOverwrite = true;
+            } else if (ext.changed) {
               if (silent) {
                 showTransientNotice(
                   ext.exists
@@ -1088,20 +1147,70 @@ export function App() {
               ) {
                 return false;
               }
+              forceOverwrite = true;
             }
           }
 
-          const res = await desktopApi.saveDocumentAtomic({
-            sessionId: sessionIdAtSave,
-            expectedDocToken: currentDocToken,
-            saveAs: forceSaveAs,
-            fallbackPath: existingPath,
-            suggestedName: suggestedNameAtSave,
-            content: contentSnapshot,
-            eol: eolAtSave,
-            hasBom: bomAtSave,
-            revision: revisionAtSave,
-          });
+          let res;
+          try {
+            res = await desktopApi.saveDocumentAtomic({
+              sessionId: sessionIdAtSave,
+              expectedDocToken: currentDocToken,
+              saveAs: forceSaveAs,
+              fallbackPath: existingPath,
+              suggestedName: suggestedNameAtSave,
+              content: contentSnapshot,
+              eol: eolAtSave,
+              hasBom: bomAtSave,
+              revision: revisionAtSave,
+              expectedMtimeMs: forceSaveAs ? null : currentMtime,
+              forceOverwrite,
+            });
+          } catch (saveErr) {
+            const rawMsg = saveErr instanceof Error ? saveErr.message : String(saveErr);
+            const isModifiedConflict = rawMsg.startsWith('CONFLICT_MODIFIED:');
+            const isDeletedConflict = rawMsg.startsWith('CONFLICT_DELETED:');
+            if ((isModifiedConflict || isDeletedConflict) && !forceOverwrite) {
+              if (silent) {
+                showTransientNotice(
+                  isDeletedConflict
+                    ? '自动保存暂停：原文件已移动或删除，请按 Ctrl+S 保存'
+                    : '自动保存暂停：文件存在外部修改，请按 Ctrl+S 确认',
+                );
+                return false;
+              }
+              const conflictMsg = isDeletedConflict
+                ? `磁盘上的原文件 “${displayLabelAtSave}” 已被删除，是否重新创建并保存？`
+                : `文件 “${displayLabelAtSave}” 在保存前被外部程序修改，是否仍用当前编辑内容覆盖保存？`;
+              if (
+                !(await showConfirm(conflictMsg, {
+                  title: '保存确认',
+                  confirmLabel: isDeletedConflict ? '重新保存' : '覆盖保存',
+                  danger: isModifiedConflict,
+                }))
+              ) {
+                return false;
+              }
+              if (!store.getTabById(targetTabId)) {
+                return false;
+              }
+              res = await desktopApi.saveDocumentAtomic({
+                sessionId: sessionIdAtSave,
+                expectedDocToken: currentDocToken,
+                saveAs: forceSaveAs,
+                fallbackPath: existingPath,
+                suggestedName: suggestedNameAtSave,
+                content: contentSnapshot,
+                eol: eolAtSave,
+                hasBom: bomAtSave,
+                revision: revisionAtSave,
+                expectedMtimeMs: null,
+                forceOverwrite: true,
+              });
+            } else {
+              throw saveErr;
+            }
+          }
           if (!store.getTabById(targetTabId)) {
             if (res.docToken && res.docToken !== currentDocToken) {
               await desktopApi.releaseClosedTab(res.docToken).catch(() => {});
@@ -1174,105 +1283,30 @@ export function App() {
     return !store.getState().anyDirty;
   }, [handleSelectTab, performSave, store]);
 
-  const runUpdateCheck = useCallback(
-    async (manual: boolean): Promise<UpdateCheckResult | null> => {
-      if (updateInstallingRef.current) {
-        if (manual) setUpdateModalOpen(true);
-        return updateInfoRef.current;
-      }
-      if (manual && !licenseLockedRef.current) {
-        showTransientNotice('正在检查更新…');
-      }
-      let inFlight = updateCheckInFlightRef.current;
-      if (!inFlight) {
-        const p = desktopApi.checkAppUpdate();
-        const wrapped = p.then(
-          (res) => res,
-          (err) => {
-            throw err;
-          },
-        );
-        updateCheckInFlightRef.current = wrapped;
-        inFlight = wrapped;
-      }
-      try {
-        const res = await inFlight;
-        if (!res) return null;
-        if (res.available && res.version) {
-          setUpdateInfo(res);
-          if (manual) {
-            setUpdateError(null);
-            setUpdateModalOpen(true);
-          }
-        } else {
-          setUpdateInfo(null);
-          if (manual) {
-            await showAlert(`当前已是最新版本（v${res.currentVersion}）。`, '检查更新');
-          }
-        }
-        return res;
-      } catch (err) {
-        if (manual) {
-          await showAlert(err instanceof Error ? err.message : String(err), '检查更新失败');
-        }
-        return null;
-      } finally {
-        if (updateCheckInFlightRef.current === inFlight) {
-          updateCheckInFlightRef.current = null;
-        }
-      }
-    },
-    [showAlert, showTransientNotice],
-  );
-
-  const handleInstallUpdate = useCallback(
-    async (choice: DirtyUpdateChoice): Promise<void> => {
-      const info = updateInfoRef.current;
-      if (!info?.available || !info.version || updateInstallingRef.current) {
-        return;
-      }
-      const targetVersion = info.version;
-      updateInstallingRef.current = true;
-      setUpdateInstalling(true);
-      setUpdateError(null);
-      setUpdateProgress(null);
-      try {
-        await editorRef.current?.waitUntilSettledAndSync();
-
-        if (choice === 'save' || (choice === 'clean' && store.getState().anyDirty)) {
-          const allSaved = await saveAllDirtyTabs();
-          if (!allSaved) {
-            return;
-          }
-        }
-
-        if (!licenseLockedRef.current) {
-          try {
-            await flushSessionNow({
-              forClose: true,
-              discardAllDirty: choice === 'discard',
-              strict: true,
-            });
-          } catch (err) {
-            setUpdateError(
-              `保存打开标签会话失败，已中止更新：${err instanceof Error ? err.message : String(err)}`,
-            );
-            return;
-          }
-        }
-
-        setUpdateProgress({ phase: 'downloading', downloadedBytes: 0, totalBytes: null });
-        await desktopApi.installAppUpdate(targetVersion);
-      } catch (err) {
-        setUpdateError(err instanceof Error ? err.message : String(err));
-      } finally {
-        updateInstallingRef.current = false;
-        setUpdateInstalling(false);
-        setUpdateProgress(null);
-      }
-    },
-    [flushSessionNow, saveAllDirtyTabs, store],
-  );
+  const {
+    updateInfo,
+    updateModalOpen,
+    setUpdateModalOpen,
+    updateModalOpenRef,
+    updateInstalling,
+    updateInstallingRef,
+    updateProgress,
+    updateError,
+    runUpdateCheck,
+    handleInstallUpdate,
+    openUpdateModal,
+    closeUpdateModal,
+  } = useAppUpdater({
+    store,
+    editorRef,
+    licenseLocked,
+    licenseLockedRef,
+    sessionRestored,
+    saveAllDirtyTabs,
+    flushSessionNow,
+    showAlert,
+    showTransientNotice,
+  });
 
   // Auto-Save: when enabled and editing an already-saved active tab, save quietly after 2s idle.
   // Wait while an inline/HTML source draft is actively uncommitted so AutoSave never cancels Esc rollback.
@@ -1423,14 +1457,16 @@ export function App() {
         try {
           const nextSessionId = store.getState().sessionId + 1;
           const doc = await desktopApi.createDocumentInWorkspace(parentDir, rawName, nextSessionId);
-          const { supersededToken } = store.loadOpenedDocument(doc, {
+          const { supersededToken, remountRequired } = store.loadOpenedDocument(doc, {
             explicitSessionId: nextSessionId,
             outgoingAnchorLine: outgoingLine,
           });
           if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
             await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
           }
-          setDocSessionKey((k) => k + 1);
+          if (remountRequired) {
+            setDocSessionKey((k) => k + 1);
+          }
           showTransientNotice(`已创建 ${getDisplayFileName(doc.path)}`);
           return true;
         } catch (err) {
@@ -1469,6 +1505,19 @@ export function App() {
           }
           if (res.recentFiles !== null) {
             store.setRecentFiles(res.recentFiles);
+          }
+          const curSearch = customSearchDirRef.current;
+          if (curSearch) {
+            const normTarget = normalizeFsPathForMatch(targetPath);
+            const normSearch = normalizeFsPathForMatch(curSearch);
+            if (normSearch === normTarget) {
+              setCustomSearchDir(res.newPath);
+            } else {
+              const rel = getRelativePathUnderDir(targetPath, curSearch);
+              if (rel) {
+                setCustomSearchDir(`${res.newPath.replace(/[\\/]+$/, '')}/${rel}`);
+              }
+            }
           }
           showTransientNotice(res.warning ?? '已重命名');
           return true;
@@ -1533,6 +1582,15 @@ export function App() {
           if (res.error) {
             await showAlert(res.error);
             return false;
+          }
+          const curSearch = customSearchDirRef.current;
+          if (
+            curSearch &&
+            (normalizeFsPathForMatch(curSearch) === normalizeFsPathForMatch(targetPath) ||
+              getRelativePathUnderDir(targetPath, curSearch) !== null)
+          ) {
+            setCustomSearchDir(null);
+            void desktopApi.clearSearchFolder().catch(() => {});
           }
           showTransientNotice('已删除');
           return true;
@@ -1776,14 +1834,16 @@ export function App() {
                   await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
                   return;
                 }
-                const { supersededToken } = store.loadOpenedDocument(doc, {
+                const { supersededToken, remountRequired } = store.loadOpenedDocument(doc, {
                   explicitSessionId: nextSessionId,
                   outgoingAnchorLine: outgoingLine,
                 });
                 if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
                   await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
                 }
-                setDocSessionKey((k) => k + 1);
+                if (remountRequired) {
+                  setDocSessionKey((k) => k + 1);
+                }
               }
             } catch (err) {
               await showAlert(err instanceof Error ? err.message : String(err));
@@ -1798,6 +1858,8 @@ export function App() {
               const folder = await desktopApi.pickAndOpenFolder(expectedSessionId);
               if (folder && store.getState().sessionId === expectedSessionId) {
                 store.openWorkspaceFolder(folder);
+                setCustomSearchDir(null);
+                setDrawerTab('files');
                 persistUiPrefsNow();
               }
             } catch (err) {
@@ -1820,6 +1882,15 @@ export function App() {
         case 'file.export_pdf':
           await handlePrintPdf();
           break;
+        case 'file.clear_recent': {
+          try {
+            const empty = await desktopApi.clearRecentFiles();
+            store.setRecentFiles(empty);
+          } catch (err) {
+            await showAlert(err instanceof Error ? err.message : String(err));
+          }
+          break;
+        }
         case 'file.export_html': {
           try {
             await editorRef.current?.waitUntilSettledAndSync();
@@ -1832,13 +1903,35 @@ export function App() {
               exportTab?.untitledIndex ?? 1,
               exportTab?.orphanFileName ?? null,
             );
+            const missingImages: string[] = [];
             const htmlBody =
-              (await editorRef.current?.getExportHtml((relPaths) => {
-                if (store.getState().activeTabId !== exportTabId) return Promise.resolve({});
-                return desktopApi.resolveExportImagesBase64(relPaths, exportDocToken);
+              (await editorRef.current?.getExportHtml(async (relPaths) => {
+                if (store.getState().activeTabId !== exportTabId) return {};
+                const resolved = await desktopApi.resolveExportImagesBase64(relPaths, exportDocToken);
+                for (const rel of relPaths) {
+                  if (!Object.prototype.hasOwnProperty.call(resolved, rel)) {
+                    missingImages.push(rel);
+                  }
+                }
+                return resolved;
               })) ?? '';
-            const themeCss = collectActiveStylesheetText();
-            const builtinTheme = curSnap.theme.startsWith('custom:') ? 'github' : curSnap.theme;
+            if (missingImages.length > 0) {
+              const previewList = missingImages.slice(0, 5).join('\n• ');
+              const suffix =
+                missingImages.length > 5 ? `\n…等共 ${missingImages.length} 张图片` : '';
+              const proceed = await showConfirm(
+                `以下本地图片未能内联到导出的 HTML（可能文档尚未保存、文件缺失或超过体积上限）：\n• ${previewList}${suffix}\n\n是否仍继续导出？`,
+                {
+                  title: '导出 HTML 提示',
+                  confirmLabel: '继续导出',
+                },
+              );
+              if (!proceed) break;
+            }
+            const builtinTheme: BuiltinThemeName = curSnap.theme.startsWith('custom:')
+              ? 'github'
+              : (curSnap.theme as BuiltinThemeName);
+            const themeCss = buildExportStylesheetText(builtinTheme);
             const out = await desktopApi.exportStandaloneHtml({
               suggestedName: cleanBaseName,
               htmlBody,
@@ -1878,6 +1971,14 @@ export function App() {
         case 'edit.replace':
           openFindBar(true);
           break;
+        case 'edit.global_search': {
+          const activeEl =
+            document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          const focusedFolderPath =
+            activeEl?.closest<HTMLElement>('[data-folder-path]')?.dataset.folderPath;
+          openGlobalSearch(focusedFolderPath !== undefined ? focusedFolderPath : undefined);
+          break;
+        }
         case 'para.h1':
         case 'para.h2':
         case 'para.h3':
@@ -1952,14 +2053,10 @@ export function App() {
           store.ensureOutlineVisible();
           persistUiPrefsNow();
           break;
-        case 'view.show_files':
-          store.ensureFilesVisible();
-          persistUiPrefsNow();
-          if (!store.getState().workspaceDir) {
-            await handleMenuAction('file.open_folder');
-          }
-          break;
         case 'view.toggle_folder_panel':
+          if (!store.getState().folderPanelOpen) {
+            setDrawerTab('files');
+          }
           store.toggleFolderPanel();
           persistUiPrefsNow();
           break;
@@ -2027,19 +2124,20 @@ export function App() {
     [
       applyAndPersistUserTheme,
       enqueueTabOp,
-      fileName,
       handleCloseTab,
       handleCopyAsRichHtml,
       handlePickAndInsertImage,
       handlePrintPdf,
       openFindBar,
+      openGlobalSearch,
       performSave,
       persistUiPrefsNow,
-       showAlert,
-       showTransientNotice,
-       store,
-       runUpdateCheck,
-     ],
+      showAlert,
+      showConfirm,
+      showTransientNotice,
+      store,
+      runUpdateCheck,
+    ],
    );
 
   const handleRevealInFileManager = useCallback(
@@ -2067,6 +2165,8 @@ export function App() {
               );
               if (folder) {
                 store.openWorkspaceFolder(folder);
+                setCustomSearchDir(null);
+                setDrawerTab('files');
                 persistUiPrefsNow();
                 showTransientNotice(`已打开文件夹 ${getDisplayFileName(folder)}`);
               }
@@ -2089,7 +2189,7 @@ export function App() {
               const outLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
               const nextSid = store.getState().sessionId + 1;
               const doc = await desktopApi.openDroppedDocument(payload.batchId, docPath, nextSid);
-              const { supersededToken } = store.loadOpenedDocument(doc, {
+              const { supersededToken, remountRequired } = store.loadOpenedDocument(doc, {
                 explicitSessionId: nextSid,
                 outgoingAnchorLine: outLine,
               });
@@ -2097,7 +2197,9 @@ export function App() {
                 await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
               }
               lastOpenedDocTabId = store.getState().activeTabId;
-              setDocSessionKey((k) => k + 1);
+              if (remountRequired) {
+                setDocSessionKey((k) => k + 1);
+              }
             } catch (err) {
               await showAlert(err instanceof Error ? err.message : String(err));
             }
@@ -2193,14 +2295,16 @@ export function App() {
           await desktopApi.releaseClosedTab(step.document.docToken).catch(() => {});
           break;
         }
-        const { supersededToken } = store.loadOpenedDocument(step.document, {
+        const { supersededToken, remountRequired } = store.loadOpenedDocument(step.document, {
           explicitSessionId: nextSid,
           outgoingAnchorLine: outgoingLine,
         });
         if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
           await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
         }
-        setDocSessionKey((k) => k + 1);
+        if (remountRequired) {
+          setDocSessionKey((k) => k + 1);
+        }
       }
       if (!step.hasMore) break;
     }
@@ -2230,8 +2334,21 @@ export function App() {
             const sessionBefore = store.getState().sessionId;
             const nextSessionId = sessionBefore + 1;
             const restoredSession = await desktopApi.restoreSession(nextSessionId);
-            sessionOwnedRef.current = restoredSession.sessionOwned;
-            if (restoredSession.tabs.length > 0) {
+            const restoreStatus =
+              restoredSession.restoreStatus ??
+              (restoredSession.sessionOwned
+                ? restoredSession.tabs.length > 0
+                  ? 'restored'
+                  : 'empty'
+                : 'unowned');
+            const restoreOwnedClean =
+              restoredSession.sessionOwned &&
+              (restoreStatus === 'restored' || restoreStatus === 'empty');
+            sessionOwnedRef.current = restoreOwnedClean;
+            if (restoreStatus === 'corrupt') {
+              store.setStatusNotice('上次会话文件已损坏，已只读保留磁盘现场；请手动保存当前文档');
+            }
+            if (restoreOwnedClean && restoredSession.tabs.length > 0) {
               if (store.getState().sessionId === sessionBefore) {
                 const applied = store.restoreSessionTabs(
                   restoredSession.tabs,
@@ -2272,6 +2389,7 @@ export function App() {
               }
             }
           } catch (err) {
+            sessionOwnedRef.current = false;
             console.error('[App] restore last session failed:', err);
           }
         } finally {
@@ -2307,16 +2425,6 @@ export function App() {
   ]);
 
   useEffect(() => {
-    if ((!sessionRestored && !licenseLocked) || autoUpdateCheckedRef.current) return;
-    const timer = window.setTimeout(() => {
-      if (autoUpdateCheckedRef.current) return;
-      autoUpdateCheckedRef.current = true;
-      void runUpdateCheck(false);
-    }, 4000);
-    return () => window.clearTimeout(timer);
-  }, [licenseLocked, runUpdateCheck, sessionRestored]);
-
-  useEffect(() => {
     if (!sessionRestored) return;
     if (sessionStructureSig === lastPersistedSessionSigRef.current) return;
     void flushSessionNow();
@@ -2324,10 +2432,10 @@ export function App() {
 
   const handleMenuActionRef = useRef(handleMenuAction);
   handleMenuActionRef.current = handleMenuAction;
-  const saveAllDirtyTabsRef = useRef(saveAllDirtyTabs);
-  saveAllDirtyTabsRef.current = saveAllDirtyTabs;
   const performSaveRef = useRef(performSave);
   performSaveRef.current = performSave;
+  const handleOpenRecentPathRef = useRef(handleOpenRecentPath);
+  handleOpenRecentPathRef.current = handleOpenRecentPath;
   const handleSelectTabRef = useRef(handleSelectTab);
   handleSelectTabRef.current = handleSelectTab;
   const handleNativeFileDropRef = useRef(handleNativeFileDrop);
@@ -2342,11 +2450,10 @@ export function App() {
     let unlistenMenu: (() => void) | undefined;
     let unlistenCloseCheck: (() => void) | undefined;
     let unlistenShowCloseConfirm: (() => void) | undefined;
-    let unlistenSaveClose: (() => void) | undefined;
+    let unlistenOpenRecent: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
     let unlistenDragHover: (() => void) | undefined;
     let unlistenExternalOpen: (() => void) | undefined;
-    let unlistenUpdateProgress: (() => void) | undefined;
 
     void desktopApi
       .onMenuAction((id) => {
@@ -2380,6 +2487,7 @@ export function App() {
           return;
         }
         if (
+          closeHandshakeActiveRef.current ||
           activeDialogRef.current !== null ||
           closeConfirmOpenRef.current ||
           shortcutsOpenRef.current ||
@@ -2398,6 +2506,7 @@ export function App() {
 
     void desktopApi
       .onCloseCheckRequest(async ({ handshakeId, quitWholeApp }) => {
+        closeHandshakeActiveRef.current = true;
         try {
           if (licenseLockedRef.current) {
             const snap = store.getState();
@@ -2412,13 +2521,29 @@ export function App() {
             });
             return;
           }
-          await editorRef.current?.waitUntilSettledAndSync();
-          editorRef.current?.captureViewState();
-          const flushRes = await flushSessionNowRef.current({ forClose: true });
-          const snap = store.getState();
+          let flushRes = { ok: false, allDirtyPersisted: false };
+          let snap = store.getState();
+          for (let attempt = 0; attempt < 2; attempt++) {
+            await editorRef.current?.waitUntilSettledAndSync();
+            editorRef.current?.captureViewState();
+            flushRes = await flushSessionNowRef.current({ forClose: true });
+            snap = store.getState();
+            if (
+              !flushRes.ok ||
+              licenseLockedRef.current ||
+              (flushRes.allDirtyPersisted &&
+                isSessionDiskStateSynced(snap.tabs, persistedDraftsRef.current))
+            ) {
+              break;
+            }
+          }
+          const diskSynced = isSessionDiskStateSynced(snap.tabs, persistedDraftsRef.current);
           const needsConfirm =
             snap.anyDirty &&
-            (!flushRes.ok || !flushRes.allDirtyPersisted || licenseLockedRef.current);
+            (!flushRes.ok ||
+              !flushRes.allDirtyPersisted ||
+              !diskSynced ||
+              licenseLockedRef.current);
           await desktopApi.finishClosePrecheck({
             handshakeId,
             sessionId: snap.sessionId,
@@ -2430,6 +2555,8 @@ export function App() {
           });
         } catch {
           await desktopApi.cancelClosePrompt();
+        } finally {
+          closeHandshakeActiveRef.current = false;
         }
       })
       .then((fn) => {
@@ -2451,26 +2578,25 @@ export function App() {
       });
 
     void desktopApi
-      .onSaveAndCloseRequest(async (quitWholeApp) => {
-        if (closeSavingRef.current) return;
-        closeSavingRef.current = true;
-        try {
-          const allSaved = await saveAllDirtyTabsRef.current();
-          if (allSaved && !store.getState().anyDirty) {
-            await flushSessionNowRef.current({ forClose: true });
-            await desktopApi.confirmForceClose(quitWholeApp);
-          } else {
-            await desktopApi.cancelClosePrompt();
-          }
-        } catch {
-          await desktopApi.cancelClosePrompt();
-        } finally {
-          closeSavingRef.current = false;
+      .onOpenRecentPath((recentPath) => {
+        if (
+          disposed ||
+          closeHandshakeActiveRef.current ||
+          licenseLockedRef.current ||
+          activeDialogRef.current !== null ||
+          closeConfirmOpenRef.current ||
+          shortcutsOpenRef.current ||
+          licenseModalOpenRef.current ||
+          updateModalOpenRef.current ||
+          updateInstallingRef.current
+        ) {
+          return;
         }
+        void handleOpenRecentPathRef.current(recentPath);
       })
       .then((fn) => {
         if (disposed) fn();
-        else unlistenSaveClose = fn;
+        else unlistenOpenRecent = fn;
       });
 
     void desktopApi
@@ -2502,15 +2628,18 @@ export function App() {
 
     void desktopApi
       .onExternalFilesOpened(() => {
+        if (disposed) return;
         if (
-          !disposed &&
           licenseAllowedRef.current &&
           startupRestoredRef.current &&
           activeDialogRef.current === null &&
           !closeConfirmOpenRef.current &&
           !updateInstallingRef.current
         ) {
+          pendingExternalOpenRef.current = false;
           void drainExternalOpenedFilesRef.current();
+        } else {
+          pendingExternalOpenRef.current = true;
         }
       })
       .then((fn) => {
@@ -2522,29 +2651,39 @@ export function App() {
         setExternalListenerReady(true);
       });
 
-    void desktopApi
-      .onUpdateProgress((payload) => {
-        if (!disposed) {
-          setUpdateProgress(payload);
-        }
-      })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlistenUpdateProgress = fn;
-      });
-
     return () => {
       disposed = true;
       unlistenMenu?.();
       unlistenCloseCheck?.();
       unlistenShowCloseConfirm?.();
-      unlistenSaveClose?.();
+      unlistenOpenRecent?.();
       unlistenDrop?.();
       unlistenDragHover?.();
       unlistenExternalOpen?.();
-      unlistenUpdateProgress?.();
     };
-  }, [store]);
+  }, [setUpdateModalOpen, store, updateInstallingRef, updateModalOpenRef]);
+
+  // Auto-drain deferred OS external-open requests as soon as blocking modals / startup gates clear.
+  useEffect(() => {
+    if (
+      pendingExternalOpenRef.current &&
+      sessionRestored &&
+      licenseStatus?.allowed &&
+      activeDialog === null &&
+      !closeConfirm.open &&
+      !updateInstalling
+    ) {
+      pendingExternalOpenRef.current = false;
+      void drainExternalOpenedFiles();
+    }
+  }, [
+    activeDialog,
+    closeConfirm.open,
+    drainExternalOpenedFiles,
+    licenseStatus?.allowed,
+    sessionRestored,
+    updateInstalling,
+  ]);
 
   const clampPanelWidth = useCallback(
     (requested: number, which: 'left' | 'right') => {
@@ -2604,6 +2743,17 @@ export function App() {
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
+        if (
+          licenseLockedRef.current ||
+          activeDialogRef.current !== null ||
+          closeConfirmOpenRef.current ||
+          shortcutsOpenRef.current ||
+          licenseModalOpenRef.current ||
+          updateModalOpenRef.current ||
+          updateInstallingRef.current
+        ) {
+          return;
+        }
         e.preventDefault();
         if (e.deltaY === 0) return;
         const prevZoom = store.getState().zoomPercent;
@@ -2623,10 +2773,26 @@ export function App() {
   }, [persistUiPrefsNow, store]);
 
   useEffect(() => {
+    const freezeDuringCloseHandshake = (e: Event) => {
+      if (!closeHandshakeActiveRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    const frozenEvents = ['keydown', 'beforeinput', 'paste', 'drop', 'mousedown', 'click'] as const;
+    for (const ev of frozenEvents) {
+      window.addEventListener(ev, freezeDuringCloseHandshake, true);
+    }
+    return () => {
+      for (const ev of frozenEvents) {
+        window.removeEventListener(ev, freezeDuringCloseHandshake, true);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
         activeDialog !== null ||
-        shortcutsOpen ||
         licenseModalOpen ||
         updateModalOpen ||
         updateInstalling
@@ -2647,12 +2813,18 @@ export function App() {
         }
         return;
       }
-      if (e.defaultPrevented) return;
       if (e.key === 'F1') {
+        if (isTauriRuntime() && isMacPlatform()) {
+          return;
+        }
         e.preventDefault();
         setShortcutsOpen((v) => !v);
         return;
       }
+      if (shortcutsOpen) {
+        return;
+      }
+      if (e.defaultPrevented) return;
 
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const inAuxiliaryField = Boolean(
@@ -2728,6 +2900,9 @@ export function App() {
       } else if (e.key === '/' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         void handleMenuAction('view.toggle_source');
+      } else if ((e.key === 'f' || e.key === 'F') && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void handleMenuAction('edit.global_search');
       } else if ((e.key === 'f' || e.key === 'F') && !e.shiftKey) {
         e.preventDefault();
         void handleMenuAction(e.altKey ? 'edit.replace' : 'edit.find');
@@ -2842,16 +3017,34 @@ export function App() {
         void desktopApi
           .getLicenseStatus()
           .then(async (status) => {
+            let nextStatus = status;
             if (!status.allowed && !licenseLockedRef.current) {
+              let backupFailed = false;
               try {
                 await editorRef.current?.waitUntilSettledAndSync();
                 editorRef.current?.captureViewState();
-                await flushSessionNowRef.current({ forClose: true });
+                const backupRes = await flushSessionNowRef.current({
+                  forClose: true,
+                  allowDuringLock: true,
+                });
+                if (store.getState().anyDirty && (!backupRes.ok || !backupRes.allDirtyPersisted)) {
+                  backupFailed = true;
+                }
               } catch {
-                // Best-effort draft sync before locking stage.
+                if (store.getState().anyDirty) {
+                  backupFailed = true;
+                }
+              }
+              if (backupFailed) {
+                const warn =
+                  '警告：部分未保存修改未能写入本地草稿备份，激活恢复前请勿强制退出。';
+                nextStatus = {
+                  ...status,
+                  reason: status.reason ? `${status.reason}\n${warn}` : warn,
+                };
               }
             }
-            setLicenseStatus(status);
+            setLicenseStatus(nextStatus);
           })
           .catch(() => {});
 
@@ -2875,7 +3068,7 @@ export function App() {
           startMtimeMs,
           targetPath,
         );
-        if (!check.changed || !check.exists) return;
+        if (check.checkFailed || !check.changed || !check.exists) return;
 
         const diskMtime = check.currentMtimeMs ?? -1;
         if (
@@ -2959,6 +3152,250 @@ export function App() {
     return () => window.removeEventListener('focus', onFocus);
   }, [showConfirm, showTransientNotice, store]);
 
+  const dirtyTabCount = useMemo(
+    () => state.tabs.reduce((acc, t) => (t.isDirty ? acc + 1 : acc), 0),
+    [state.tabs],
+  );
+  const handleTitleOpenRecent = useCallback(
+    (p: string) => {
+      void handleOpenRecentPath(p);
+    },
+    [handleOpenRecentPath],
+  );
+  const handleClearRecentFilesClick = useCallback(() => {
+    void handleMenuAction('file.clear_recent');
+  }, [handleMenuAction]);
+  const handleMenuActionSync = useCallback(
+    (id: string) => {
+      void handleMenuAction(id);
+    },
+    [handleMenuAction],
+  );
+  const handleFindQueryChange = useCallback((q: string) => {
+    setFindQuery(q);
+    setActiveMatchIndex(0);
+  }, []);
+  const handleToggleCaseSensitive = useCallback(() => {
+    setCaseSensitive((v) => !v);
+    setActiveMatchIndex(0);
+  }, []);
+  const handleToggleShowReplace = useCallback(() => setShowReplace((v) => !v), []);
+  const handleReplaceCurrent = useCallback(() => executeReplace(false), [executeReplace]);
+  const handleReplaceAll = useCallback(() => executeReplace(true), [executeReplace]);
+  const handleCloseCtxMenu = useCallback(
+    () => setCtxMenu((prev) => ({ ...prev, open: false })),
+    [],
+  );
+  const handleCloseShortcuts = useCallback(() => setShortcutsOpen(false), []);
+  const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
+  const handleOpenLicenseModal = useCallback(() => setLicenseModalOpen(true), []);
+  const handleCloseLicenseModal = useCallback(() => setLicenseModalOpen(false), []);
+  const handleLicenseActivated = useCallback(
+    (next: LicenseStatusPayload) => {
+      licenseLockedRef.current = !next.allowed;
+      licenseAllowedRef.current = Boolean(next.allowed);
+      setLicenseStatus(next);
+      setLicenseModalOpen(false);
+      showTransientNotice(`激活成功（编号 ${next.licenseId ?? ''}，${next.expireDate ?? '永久授权'}）`);
+    },
+    [showTransientNotice],
+  );
+  const handleOpenReleasePage = useCallback((url: string) => {
+    void desktopApi.openExternalUrl(url);
+  }, []);
+  const handleResizeSidebar = useCallback(
+    (w: number) => store.setSidebarWidth(clampPanelWidth(w, 'left')),
+    [clampPanelWidth, store],
+  );
+  const handleJumpHeading = useCallback(
+    (idx: number, line: number) => {
+      store.setActiveHeadingIndex(idx);
+      editorRef.current?.jumpToTocItem(idx, line);
+    },
+    [store],
+  );
+  const handleSelectTabSync = useCallback(
+    (tid: string) => {
+      void handleSelectTab(tid);
+    },
+    [handleSelectTab],
+  );
+  const handleCloseTabSync = useCallback(
+    (tid: string) => {
+      void handleCloseTab(tid);
+    },
+    [handleCloseTab],
+  );
+  const handleNewTabClick = useCallback(() => {
+    void handleMenuAction('file.new');
+  }, [handleMenuAction]);
+  const handleSearchStatsUpdate = useCallback((s: { total: number; activeIndex: number }) => {
+    setTotalMatches(s.total);
+    setActiveMatchIndex(s.activeIndex);
+  }, []);
+  const handlePasteImageSync = useCallback(
+    (file: File, ownerTabId: string) => {
+      void handlePasteImageFile(file, ownerTabId);
+    },
+    [handlePasteImageFile],
+  );
+  const handleCloseFolderDrawer = useCallback(() => {
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusInDrawer = Boolean(activeEl?.closest('.folder-drawer'));
+    store.setFolderPanelOpen(false);
+    persistUiPrefsNow();
+    if (focusInDrawer) {
+      editorRef.current?.focusActiveEditor();
+    }
+  }, [persistUiPrefsNow, store]);
+  const handleResizeFolderDrawer = useCallback(
+    (w: number) => store.setFolderPanelWidth(clampPanelWidth(w, 'right')),
+    [clampPanelWidth, store],
+  );
+  const handleOpenFilePathSync = useCallback(
+    (p: string) => {
+      void handleOpenByPath(p);
+    },
+    [handleOpenByPath],
+  );
+  const handleRequestOpenFolderDialog = useCallback(() => {
+    void handleMenuAction('file.open_folder');
+  }, [handleMenuAction]);
+  const handleToggleSidebarBtn = useCallback(() => {
+    void handleMenuAction('view.toggle_sidebar');
+  }, [handleMenuAction]);
+  const effectiveSearchDir = customSearchDir ?? state.workspaceDir;
+
+  const handleChangeDrawerTab = useCallback((tab: 'files' | 'search') => {
+    setDrawerTab(tab);
+    if (tab === 'search') {
+      setGlobalSearchFocusSeq((n) => n + 1);
+    }
+  }, []);
+
+  const handleSearchInDir = useCallback(
+    (dirPath: string | null) => {
+      openGlobalSearch(dirPath);
+    },
+    [openGlobalSearch],
+  );
+
+  const handlePickSearchFolder = useCallback(() => {
+    if (pickingSearchFolderRef.current) return;
+    pickingSearchFolderRef.current = true;
+    void (async () => {
+      try {
+        const picked = await desktopApi.pickSearchFolder(
+          customSearchDirRef.current ?? store.getState().workspaceDir,
+        );
+        if (picked) {
+          const wsDir = store.getState().workspaceDir;
+          if (wsDir && normalizeFsPathForMatch(picked) === normalizeFsPathForMatch(wsDir)) {
+            setCustomSearchDir(null);
+            void desktopApi.clearSearchFolder().catch(() => {});
+          } else {
+            setCustomSearchDir(picked);
+          }
+          setDrawerTab('search');
+          if (!store.getState().folderPanelOpen) {
+            store.setFolderPanelOpen(true);
+            persistUiPrefsNow();
+          }
+          setGlobalSearchFocusSeq((n) => n + 1);
+        }
+      } catch (err) {
+        await showAlert(err instanceof Error ? err.message : String(err));
+      } finally {
+        pickingSearchFolderRef.current = false;
+      }
+    })();
+  }, [persistUiPrefsNow, showAlert, store]);
+
+  const handleResetSearchToWorkspace = useCallback(() => {
+    setCustomSearchDir(null);
+    void desktopApi.clearSearchFolder().catch(() => {});
+    setGlobalSearchFocusSeq((n) => n + 1);
+  }, []);
+
+  const handleSyncBeforeSearch = useCallback(() => {
+    editorRef.current?.syncNow();
+    return store.getState().tabs;
+  }, [store]);
+
+  const handleSelectGlobalSearchMatch = useCallback(
+    (selection: GlobalSearchMatchSelection) => {
+      const seq = ++globalJumpSeqRef.current;
+      void (async () => {
+        await handleOpenByPath(selection.path);
+        if (seq !== globalJumpSeqRef.current) return;
+        const snap = store.getState();
+        const activeTab = store.getTabById(snap.activeTabId);
+        if (
+          !activeTab ||
+          !activeTab.path ||
+          normalizeFsPathForMatch(activeTab.path) !== normalizeFsPathForMatch(selection.path)
+        ) {
+          return;
+        }
+        await editorRef.current?.waitUntilMounted(snap.activeTabId, docSessionKeyRef.current);
+        if (seq !== globalJumpSeqRef.current) return;
+        const afterSnap = store.getState();
+        if (afterSnap.activeTabId !== snap.activeTabId) return;
+        const res = editorRef.current?.jumpToSearchMatch({
+          query: selection.query,
+          caseSensitive: selection.caseSensitive,
+          wholeWord: selection.wholeWord,
+          line: selection.line,
+          col: selection.col,
+          matchLen: selection.matchLen,
+          lineText: selection.lineText,
+          occurrenceInFile: selection.occurrenceInFile,
+          totalLines: afterSnap.stats.lines,
+        });
+        setHasGlobalJumpHighlight(Boolean(res?.found));
+        if (res && !res.found && afterSnap.mode === 'rich') {
+          showTransientNotice(
+            `匹配位于 Markdown 源码语法中，按 ${isMacPlatform() ? '⌘/' : 'Ctrl+/'} 切换源码模式查看`,
+          );
+        }
+      })();
+    },
+    [handleOpenByPath, showTransientNotice, store],
+  );
+
+  const handleToggleFolderPanelBtn = useCallback(() => {
+    if (store.getState().folderPanelOpen && drawerTab === 'search') {
+      setDrawerTab('files');
+      return;
+    }
+    void handleMenuAction('view.toggle_folder_panel');
+  }, [drawerTab, handleMenuAction, store]);
+
+  const handleToggleGlobalSearchBtn = useCallback(() => {
+    if (store.getState().folderPanelOpen && drawerTab === 'search') {
+      handleCloseFolderDrawer();
+      return;
+    }
+    openGlobalSearch(undefined);
+  }, [drawerTab, handleCloseFolderDrawer, openGlobalSearch, store]);
+  const handleToggleSourceBtn = useCallback(() => {
+    void handleMenuAction('view.toggle_source');
+  }, [handleMenuAction]);
+  const handleToggleFocusBtn = useCallback(() => store.toggleFocusMode(), [store]);
+  const handleToggleTypewriterBtn = useCallback(() => store.toggleTypewriterMode(), [store]);
+  const handleToggleAutoSaveBtn = useCallback(() => {
+    void handleMenuAction('file.toggle_autosave');
+  }, [handleMenuAction]);
+  const handleResetZoomBtn = useCallback(() => {
+    void handleMenuAction('view.zoom_reset');
+  }, [handleMenuAction]);
+  const handleOpenThemePopover = useCallback(() => {
+    void desktopApi
+      .listCustomThemes()
+      .then((list) => store.setCustomThemes(list))
+      .catch(() => {});
+  }, [store]);
+
   return (
     <div
       className={`app-shell ${printStagingHtml ? 'has-print-staging' : ''} ${dragHovering ? 'drag-hover-active' : ''}`}
@@ -2998,17 +3435,10 @@ export function App() {
         theme={state.theme}
         customThemes={state.customThemes}
         recentFiles={state.recentFiles}
-        onOpenRecentPath={(p) => void handleOpenRecentPath(p)}
-        onClearRecentFiles={() => {
-          void desktopApi
-            .clearRecentFiles()
-            .then((empty) => store.setRecentFiles(empty))
-            .catch((err) => {
-              void showAlert(err instanceof Error ? err.message : String(err));
-            });
-        }}
+        onOpenRecentPath={handleTitleOpenRecent}
+        onClearRecentFiles={handleClearRecentFilesClick}
         onSelectTheme={applyAndPersistUserTheme}
-        onMenuAction={(id) => void handleMenuAction(id)}
+        onMenuAction={handleMenuActionSync}
       />
 
       <FindReplaceBar
@@ -3020,19 +3450,13 @@ export function App() {
         activeIndex={activeMatchIndex}
         totalMatches={totalMatches}
         focusTrigger={findFocusSeq}
-        onChangeQuery={(q) => {
-          setFindQuery(q);
-          setActiveMatchIndex(0);
-        }}
+        onChangeQuery={handleFindQueryChange}
         onChangeReplacement={setReplaceText}
-        onToggleCaseSensitive={() => {
-          setCaseSensitive((v) => !v);
-          setActiveMatchIndex(0);
-        }}
-        onToggleShowReplace={() => setShowReplace((v) => !v)}
+        onToggleCaseSensitive={handleToggleCaseSensitive}
+        onToggleShowReplace={handleToggleShowReplace}
         onStepMatch={stepSearchMatch}
-        onReplaceCurrent={() => executeReplace(false)}
-        onReplaceAll={() => executeReplace(true)}
+        onReplaceCurrent={handleReplaceCurrent}
+        onReplaceAll={handleReplaceAll}
         onClose={closeFindBar}
       />
 
@@ -3041,15 +3465,15 @@ export function App() {
         x={ctxMenu.x}
         y={ctxMenu.y}
         inTable={ctxMenu.inTable}
-        onAction={(id) => void handleMenuAction(id)}
-        onClose={() => setCtxMenu((prev) => ({ ...prev, open: false }))}
+        onAction={handleMenuActionSync}
+        onClose={handleCloseCtxMenu}
       />
 
-      <ShortcutsModal open={!licenseLocked && shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <ShortcutsModal open={!licenseLocked && shortcutsOpen} onClose={handleCloseShortcuts} />
 
       <CloseConfirmModal
         open={closeConfirm.open}
-        dirtyCount={state.tabs.filter((t) => t.isDirty).length}
+        dirtyCount={dirtyTabCount}
         saving={closeConfirm.saving}
         onCancel={() => {
           setCloseConfirm({ open: false, quitWholeApp: false, saving: false });
@@ -3110,31 +3534,21 @@ export function App() {
       <UpdateModal
         open={updateModalOpen}
         result={updateInfo}
-        dirtyCount={state.tabs.filter((t) => t.isDirty).length}
+        dirtyCount={dirtyTabCount}
         updating={updateInstalling}
         progress={updateProgress}
         errorMsg={updateError}
-        onInstall={(choice) => void handleInstallUpdate(choice)}
-        onOpenReleasePage={(url) => void desktopApi.openExternalUrl(url)}
-        onClose={() => {
-          if (!updateInstalling) {
-            setUpdateModalOpen(false);
-          }
-        }}
+        onInstall={handleInstallUpdate}
+        onOpenReleasePage={handleOpenReleasePage}
+        onClose={closeUpdateModal}
       />
 
       <LicenseModal
         open={licenseLocked || licenseModalOpen}
         locked={licenseLocked}
         status={licenseStatus}
-        onActivated={(next) => {
-          licenseLockedRef.current = !next.allowed;
-          licenseAllowedRef.current = Boolean(next.allowed);
-          setLicenseStatus(next);
-          setLicenseModalOpen(false);
-          showTransientNotice(`激活成功（编号 ${next.licenseId ?? ''}，${next.expireDate ?? '永久授权'}）`);
-        }}
-        onClose={() => setLicenseModalOpen(false)}
+        onActivated={handleLicenseActivated}
+        onClose={handleCloseLicenseModal}
       />
 
       <AppDialogModal request={activeDialog} onResolve={resolveActiveDialog} />
@@ -3163,21 +3577,18 @@ export function App() {
           activeTabId={state.activeTabId}
           toc={state.toc}
           activeHeadingIndex={state.activeHeadingIndex}
-          onResizeWidth={(w) => store.setSidebarWidth(clampPanelWidth(w, 'left'))}
+          onResizeWidth={handleResizeSidebar}
           onResizeCommit={persistUiPrefsNow}
-          onJumpHeading={(idx, line) => {
-            store.setActiveHeadingIndex(idx);
-            editorRef.current?.jumpToTocItem(idx, line);
-          }}
+          onJumpHeading={handleJumpHeading}
         />
 
         <div className="center-editor-pane">
           <OpenTabsBar
             tabs={state.tabs}
             activeTabId={state.activeTabId}
-            onSelectTab={(tid) => void handleSelectTab(tid)}
-            onCloseTab={(tid) => void handleCloseTab(tid)}
-            onNewTab={() => void handleMenuAction('file.new')}
+            onSelectTab={handleSelectTabSync}
+            onCloseTab={handleCloseTabSync}
+            onNewTab={handleNewTabClick}
           />
 
           <EditorWorkspace
@@ -3189,35 +3600,41 @@ export function App() {
             focusMode={state.focusMode}
             typewriterMode={state.typewriterMode}
             activeSearchSpec={activeSearchSpec}
-            onSearchStatsUpdate={(s) => {
-              setTotalMatches(s.total);
-              setActiveMatchIndex(s.activeIndex);
-            }}
-            onPasteImageFile={(file, ownerTabId) => void handlePasteImageFile(file, ownerTabId)}
+            onSearchStatsUpdate={handleSearchStatsUpdate}
+            onJumpHighlightChange={setHasGlobalJumpHighlight}
+            onPasteImageFile={handlePasteImageSync}
             onViewActivity={scheduleViewStateSync}
           />
         </div>
 
         <FolderDrawer
           open={state.folderPanelOpen}
+          drawerTab={drawerTab}
           width={state.folderPanelWidth}
           workspaceDir={state.workspaceDir}
+          searchDir={effectiveSearchDir}
+          globalSearchQuery={globalSearchQuery}
+          globalSearchFocusSeq={globalSearchFocusSeq}
           activePath={state.path}
           openTabs={state.tabs}
           refreshSeq={folderRefreshSeq}
-          onClose={() => {
-            store.setFolderPanelOpen(false);
-            persistUiPrefsNow();
-          }}
-          onResizeWidth={(w) => store.setFolderPanelWidth(clampPanelWidth(w, 'right'))}
+          onClose={handleCloseFolderDrawer}
+          onChangeDrawerTab={handleChangeDrawerTab}
+          onResizeWidth={handleResizeFolderDrawer}
           onResizeCommit={persistUiPrefsNow}
-          onOpenFilePath={(p) => void handleOpenByPath(p)}
+          onOpenFilePath={handleOpenFilePathSync}
           onCreateNoteInDir={handleCreateNoteInDir}
           onCreateFolderInDir={handleCreateFolderInDir}
           onRenameEntry={handleRenameEntry}
           onDeleteEntry={handleDeleteEntry}
           onRevealInFileManager={handleRevealInFileManager}
-          onRequestOpenFolderDialog={() => void handleMenuAction('file.open_folder')}
+          onRequestOpenFolderDialog={handleRequestOpenFolderDialog}
+          onSearchInDir={handleSearchInDir}
+          onChangeGlobalSearchQuery={setGlobalSearchQuery}
+          onPickSearchFolder={handlePickSearchFolder}
+          onResetSearchToWorkspace={handleResetSearchToWorkspace}
+          onSyncBeforeSearch={handleSyncBeforeSearch}
+          onSelectGlobalSearchMatch={handleSelectGlobalSearchMatch}
         />
       </div>
 
@@ -3233,6 +3650,7 @@ export function App() {
       <StatusBar
         sidebarOpen={state.sidebarOpen}
         folderPanelOpen={state.folderPanelOpen}
+        globalSearchOpen={state.folderPanelOpen && drawerTab === 'search'}
         mode={state.mode}
         theme={state.theme}
         customThemes={state.customThemes}
@@ -3243,27 +3661,20 @@ export function App() {
         stats={state.stats}
         notice={state.statusNotice}
         availableUpdateVersion={updateInfo?.available ? updateInfo.version : null}
-        onOpenUpdate={() => {
-          setUpdateError(null);
-          setUpdateModalOpen(true);
-        }}
+        onOpenUpdate={openUpdateModal}
         licenseStatus={licenseStatus}
-        onOpenLicense={() => setLicenseModalOpen(true)}
-        onToggleSidebar={() => void handleMenuAction('view.toggle_sidebar')}
-        onToggleFolderPanel={() => void handleMenuAction('view.toggle_folder_panel')}
-        onToggleSourceMode={() => void handleMenuAction('view.toggle_source')}
-        onToggleFocusMode={() => store.toggleFocusMode()}
-        onToggleTypewriterMode={() => store.toggleTypewriterMode()}
-        onToggleAutoSave={() => void handleMenuAction('file.toggle_autosave')}
-        onResetZoom={() => void handleMenuAction('view.zoom_reset')}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenLicense={handleOpenLicenseModal}
+        onToggleSidebar={handleToggleSidebarBtn}
+        onToggleFolderPanel={handleToggleFolderPanelBtn}
+        onToggleGlobalSearch={handleToggleGlobalSearchBtn}
+        onToggleSourceMode={handleToggleSourceBtn}
+        onToggleFocusMode={handleToggleFocusBtn}
+        onToggleTypewriterMode={handleToggleTypewriterBtn}
+        onToggleAutoSave={handleToggleAutoSaveBtn}
+        onResetZoom={handleResetZoomBtn}
+        onOpenShortcuts={handleOpenShortcuts}
         onSelectTheme={applyAndPersistUserTheme}
-        onOpenThemePopover={() => {
-          void desktopApi
-            .listCustomThemes()
-            .then((list) => store.setCustomThemes(list))
-            .catch(() => {});
-        }}
+        onOpenThemePopover={handleOpenThemePopover}
       />
       </>
       )}

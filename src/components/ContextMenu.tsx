@@ -1,4 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { isMacPlatform } from '../bridge/tauri-api';
 import { ESCAPE_PRIORITY, useEscapeLayer } from './modal-layer';
 
 interface ContextMenuProps {
@@ -57,6 +58,10 @@ export const ContextMenu = memo(function ContextMenu({
 
   if (!open) return null;
 
+  const isMac = isMacPlatform();
+  const m = (k: string) => (isMac ? `⌘${k}` : `Ctrl+${k}`);
+  const ms = (k: string) => (isMac ? `⌘⇧${k}` : `Ctrl+Shift+${k}`);
+
   const trigger = (id: string) => {
     onClose();
     onAction(id);
@@ -73,20 +78,20 @@ export const ContextMenu = memo(function ContextMenu({
     >
       <button type="button" onClick={() => trigger('ctx.copy')}>
         <span>复制</span>
-        <kbd>Ctrl+C</kbd>
+        <kbd>{m('C')}</kbd>
       </button>
       <button type="button" onClick={() => trigger('edit.copy_html')}>
         <span>复制为富文本 HTML</span>
-        <kbd>Ctrl+Shift+C</kbd>
+        <kbd>{ms('C')}</kbd>
       </button>
       <hr />
       <button type="button" onClick={() => trigger('fmt.bold')}>
         <span>加粗</span>
-        <kbd>Ctrl+B</kbd>
+        <kbd>{m('B')}</kbd>
       </button>
       <button type="button" onClick={() => trigger('fmt.italic')}>
         <span>斜体</span>
-        <kbd>Ctrl+I</kbd>
+        <kbd>{m('I')}</kbd>
       </button>
       <button type="button" onClick={() => trigger('fmt.code')}>
         <span>行内代码</span>
@@ -94,28 +99,28 @@ export const ContextMenu = memo(function ContextMenu({
       </button>
       <button type="button" onClick={() => trigger('fmt.link')}>
         <span>超链接…</span>
-        <kbd>Ctrl+K</kbd>
+        <kbd>{m('K')}</kbd>
       </button>
       <button type="button" onClick={() => trigger('fmt.clear')}>
         <span>清除样式</span>
-        <kbd>Ctrl+\</kbd>
+        <kbd>{m('\\')}</kbd>
       </button>
       <hr />
       <button type="button" onClick={() => trigger('para.table')}>
         <span>插入表格</span>
-        <kbd>Ctrl+T</kbd>
+        <kbd>{m('T')}</kbd>
       </button>
       <button type="button" onClick={() => trigger('para.codeblock')}>
         <span>围栏代码块</span>
-        <kbd>Ctrl+Shift+K</kbd>
+        <kbd>{ms('K')}</kbd>
       </button>
       <button type="button" onClick={() => trigger('para.mathblock')}>
         <span>公式块</span>
-        <kbd>Ctrl+Shift+M</kbd>
+        <kbd>{ms('M')}</kbd>
       </button>
       <button type="button" onClick={() => trigger('fmt.image')}>
         <span>插入本地图片…</span>
-        <kbd>Ctrl+Shift+I</kbd>
+        <kbd>{ms('I')}</kbd>
       </button>
       {inTable && (
         <>

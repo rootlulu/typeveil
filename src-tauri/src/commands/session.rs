@@ -23,18 +23,30 @@ pub const MAX_TOTAL_DRAFT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_RESTORE_BASELINE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_RESTORE_TOTAL_PAYLOAD_BYTES: usize = 48 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreserveReason {
+    CorruptManifest,
+    RestoreSkipped,
+}
+
 #[derive(Default)]
 enum LockOwnership {
     #[default]
     Uninitialized,
     Owned(fs::File),
+    /// Holds the exclusive OS lock while refusing overwrites/GC to protect unread or corrupt disk state.
+    ReadOnlyPreserved {
+        _file: fs::File,
+        reason: PreserveReason,
+    },
     Unowned,
 }
 
 pub struct SessionManager {
     lock: Mutex<LockOwnership>,
     clean_boot_marked: AtomicBool,
-    deferred_clean_entries: Mutex<Vec<StoredSessionEntry>>,
+    preserved_entries: Mutex<Vec<StoredSessionEntry>>,
+    committed_drafts: Mutex<HashMap<String, (String, u64)>>,
 }
 
 impl Default for SessionManager {
@@ -42,7 +54,8 @@ impl Default for SessionManager {
         Self {
             lock: Mutex::new(LockOwnership::default()),
             clean_boot_marked: AtomicBool::new(true),
-            deferred_clean_entries: Mutex::new(Vec::new()),
+            preserved_entries: Mutex::new(Vec::new()),
+            committed_drafts: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -111,6 +124,8 @@ pub struct StoredSessionManifest {
     pub unclean_run: bool,
     pub active_entry_id: Option<String>,
     pub entries: Vec<StoredSessionEntry>,
+    #[serde(default)]
+    pub preserved_entries: Vec<StoredSessionEntry>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -191,6 +206,7 @@ pub struct RestoredTabPayload {
 #[serde(rename_all = "camelCase")]
 pub struct RestoreSessionPayload {
     pub session_owned: bool,
+    pub restore_status: &'static str,
     pub forced_safe_source_mode: bool,
     pub tabs: Vec<RestoredTabPayload>,
     pub active_entry_id: Option<String>,
@@ -198,9 +214,10 @@ pub struct RestoreSessionPayload {
 }
 
 impl RestoreSessionPayload {
-    fn empty(session_owned: bool) -> Self {
+    fn empty(session_owned: bool, restore_status: &'static str) -> Self {
         Self {
             session_owned,
+            restore_status,
             forced_safe_source_mode: false,
             tabs: Vec::new(),
             active_entry_id: None,
@@ -328,7 +345,7 @@ fn ensure_lock_ownership(
 ) -> Result<bool, String> {
     match ownership {
         LockOwnership::Owned(_) => Ok(true),
-        LockOwnership::Unowned => Ok(false),
+        LockOwnership::ReadOnlyPreserved { .. } | LockOwnership::Unowned => Ok(false),
         LockOwnership::Uninitialized => {
             let lock_path = session_dir.join("session.lock");
             match try_open_exclusive_lock_file(&lock_path)? {
@@ -342,6 +359,33 @@ fn ensure_lock_ownership(
                 }
             }
         }
+    }
+}
+
+fn mark_read_only_preserved(ownership: &mut LockOwnership, next_reason: PreserveReason) {
+    let prev = std::mem::replace(ownership, LockOwnership::Unowned);
+    *ownership = match prev {
+        LockOwnership::Owned(file) | LockOwnership::ReadOnlyPreserved { _file: file, .. } => {
+            LockOwnership::ReadOnlyPreserved {
+                _file: file,
+                reason: next_reason,
+            }
+        }
+        other => other,
+    };
+}
+
+fn non_owned_restore_status(ownership: &LockOwnership) -> &'static str {
+    match ownership {
+        LockOwnership::ReadOnlyPreserved {
+            reason: PreserveReason::CorruptManifest,
+            ..
+        } => "corrupt",
+        LockOwnership::ReadOnlyPreserved {
+            reason: PreserveReason::RestoreSkipped,
+            ..
+        } => "skipped",
+        _ => "unowned",
     }
 }
 
@@ -581,7 +625,25 @@ impl SessionManager {
             is_valid_session_id(aid) && candidates.iter().any(|c| &c.entry_id == aid)
         });
 
+        let prev_committed: HashMap<String, (String, u64)> = self
+            .committed_drafts
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let fallback_prev_draft = |entry_id: &str| -> Option<(String, u64)> {
+            let (prev_did, prev_rev) = prev_committed.get(entry_id)?;
+            if !is_valid_session_id(prev_did) {
+                return None;
+            }
+            let prev_path = drafts_dir.join(format!("{prev_did}.md"));
+            open_file_nofollow(&prev_path)
+                .ok()
+                .map(|_| (prev_did.clone(), *prev_rev))
+        };
+
         // Apply 32-tab ceiling with priority: Active > All Dirty (in order) > Most Recent Clean.
+        // Any overflow dirty tab beyond 32 that already has a committed draft on disk preserves that backup.
+        let mut overflow_preserved: Vec<StoredSessionEntry> = Vec::new();
         let selected: Vec<ResolvedPersistCandidate> = if candidates.len() <= MAX_SESSION_TABS {
             candidates
         } else {
@@ -611,11 +673,28 @@ impl SessionManager {
                     }
                 }
             }
-            candidates
-                .into_iter()
-                .enumerate()
-                .filter_map(|(pos, cand)| chosen_indices.contains(&pos).then_some(cand))
-                .collect()
+            let mut kept = Vec::with_capacity(MAX_SESSION_TABS);
+            for (pos, cand) in candidates.into_iter().enumerate() {
+                if chosen_indices.contains(&pos) {
+                    kept.push(cand);
+                } else if cand.is_dirty {
+                    if let Some((prev_did, prev_rev)) = fallback_prev_draft(&cand.entry_id) {
+                        overflow_preserved.push(StoredSessionEntry {
+                            entry_id: cand.entry_id,
+                            path: cand.resolved_path,
+                            untitled_index: cand.untitled_index,
+                            orphan_file_name: cand.orphan_file_name,
+                            draft_id: Some(prev_did),
+                            draft_revision: Some(prev_rev),
+                            base_mtime_ms: cand.base_mtime_ms,
+                            eol: cand.eol,
+                            has_bom: cand.has_bom,
+                            view: cand.view,
+                        });
+                    }
+                }
+            }
+            kept
         };
 
         // Allocate 32 MiB total draft budget with Active tab prioritized first, then tab order.
@@ -647,7 +726,9 @@ impl SessionManager {
                     if !over_quota_entry_ids.contains(&cand.entry_id) {
                         over_quota_entry_ids.push(cand.entry_id.clone());
                     }
-                    draft_assignments.insert(idx, None);
+                    // Preserve the last successfully committed draft on disk so a later crash
+                    // does not wipe pre-over-quota edits; do NOT emit an ack for the new revision.
+                    draft_assignments.insert(idx, fallback_prev_draft(&cand.entry_id));
                 }
                 DraftSyncAction::Keep {
                     expected_draft_id,
@@ -659,7 +740,7 @@ impl SessionManager {
                     if !valid_owner {
                         all_dirty_persisted = false;
                         missing_entry_ids.push(cand.entry_id.clone());
-                        draft_assignments.insert(idx, None);
+                        draft_assignments.insert(idx, fallback_prev_draft(&cand.entry_id));
                         continue;
                     }
                     let draft_path = drafts_dir.join(format!("{expected_draft_id}.md"));
@@ -674,7 +755,7 @@ impl SessionManager {
                                 if !over_quota_entry_ids.contains(&cand.entry_id) {
                                     over_quota_entry_ids.push(cand.entry_id.clone());
                                 }
-                                draft_assignments.insert(idx, None);
+                                draft_assignments.insert(idx, fallback_prev_draft(&cand.entry_id));
                             } else {
                                 total_draft_bytes += len as usize;
                                 persisted_drafts.push(PersistedDraftAck {
@@ -689,7 +770,7 @@ impl SessionManager {
                         Err(_) => {
                             all_dirty_persisted = false;
                             missing_entry_ids.push(cand.entry_id.clone());
-                            draft_assignments.insert(idx, None);
+                            draft_assignments.insert(idx, fallback_prev_draft(&cand.entry_id));
                         }
                     }
                 }
@@ -702,13 +783,13 @@ impl SessionManager {
                         if !over_quota_entry_ids.contains(&cand.entry_id) {
                             over_quota_entry_ids.push(cand.entry_id.clone());
                         }
-                        draft_assignments.insert(idx, None);
+                        draft_assignments.insert(idx, fallback_prev_draft(&cand.entry_id));
                         continue;
                     }
                     let next_draft_id = format!("{}-r{}", cand.entry_id, revision);
                     if !is_valid_session_id(&next_draft_id) {
                         all_dirty_persisted = false;
-                        draft_assignments.insert(idx, None);
+                        draft_assignments.insert(idx, fallback_prev_draft(&cand.entry_id));
                         continue;
                     }
                     let target_path = drafts_dir.join(format!("{next_draft_id}.md"));
@@ -716,7 +797,7 @@ impl SessionManager {
                     if let Err(err) = write_private_bytes_atomic(&target_path, content.as_bytes()) {
                         eprintln!("[typeveil] write session draft failed ({next_draft_id}): {err}");
                         all_dirty_persisted = false;
-                        draft_assignments.insert(idx, None);
+                        draft_assignments.insert(idx, fallback_prev_draft(&cand.entry_id));
                         continue;
                     }
                     if !existed_before {
@@ -766,32 +847,48 @@ impl SessionManager {
             });
         }
 
-        if let Ok(deferred) = self.deferred_clean_entries.lock() {
-            for extra in deferred.iter() {
-                if stored_entries.len() >= MAX_SESSION_TABS {
-                    break;
+        let mut manifest_preserved = Vec::new();
+        if let Ok(preserved) = self.preserved_entries.lock() {
+            for extra in preserved.iter() {
+                if stored_entries.iter().any(|e| e.entry_id == extra.entry_id) {
+                    continue;
                 }
-                let dup_id = stored_entries.iter().any(|e| e.entry_id == extra.entry_id);
-                let dup_path = extra.path.as_ref().is_some_and(|ep| {
-                    stored_entries
-                        .iter()
-                        .any(|e| e.path.as_deref() == Some(ep.as_str()))
-                });
-                if !dup_id && !dup_path {
-                    stored_entries.push(extra.clone());
+                if let Some(ref did) = extra.draft_id {
+                    referenced_draft_ids.insert(did.clone());
                 }
+                manifest_preserved.push(extra.clone());
             }
+        }
+        for extra in overflow_preserved {
+            if stored_entries.iter().any(|e| e.entry_id == extra.entry_id)
+                || manifest_preserved.iter().any(|e| e.entry_id == extra.entry_id)
+            {
+                continue;
+            }
+            if let Some(ref did) = extra.draft_id {
+                referenced_draft_ids.insert(did.clone());
+            }
+            manifest_preserved.push(extra);
         }
 
         let final_active = valid_active_id
             .filter(|aid| stored_entries.iter().any(|e| &e.entry_id == aid))
             .or_else(|| stored_entries.last().map(|e| e.entry_id.clone()));
 
+        let mut next_committed =
+            HashMap::with_capacity(stored_entries.len() + manifest_preserved.len());
+        for entry in stored_entries.iter().chain(manifest_preserved.iter()) {
+            if let (Some(ref did), Some(rev)) = (&entry.draft_id, entry.draft_revision) {
+                next_committed.insert(entry.entry_id.clone(), (did.clone(), rev));
+            }
+        }
+
         let manifest = StoredSessionManifest {
             version: SESSION_SCHEMA_VERSION,
             unclean_run: !self.clean_boot_marked.load(Ordering::SeqCst),
             active_entry_id: final_active,
             entries: stored_entries,
+            preserved_entries: manifest_preserved,
         };
 
         let manifest_path = session_dir.join("session.json");
@@ -802,6 +899,9 @@ impl SessionManager {
             return Err(err);
         }
 
+        if let Ok(mut committed) = self.committed_drafts.lock() {
+            *committed = next_committed;
+        }
         gc_session_files(&session_dir, &drafts_dir, &referenced_draft_ids);
 
         Ok(PersistSessionResult {
@@ -825,7 +925,10 @@ impl SessionManager {
             .map_err(|_| "会话存储互斥锁异常".to_string())?;
         let (session_dir, drafts_dir) = resolve_session_dirs(canonical_config)?;
         if !ensure_lock_ownership(&mut guard, &session_dir)? {
-            return Ok(RestoreSessionPayload::empty(false));
+            return Ok(RestoreSessionPayload::empty(
+                false,
+                non_owned_restore_status(&guard),
+            ));
         }
 
         let manifest_path = session_dir.join("session.json");
@@ -833,19 +936,20 @@ impl SessionManager {
             Ok(Some(m)) => m,
             Ok(None) => {
                 cleanup_tmp_files_only(&session_dir, &drafts_dir);
-                return Ok(RestoreSessionPayload::empty(true));
+                return Ok(RestoreSessionPayload::empty(true, "empty"));
             }
             Err(err) => {
-                // Never run empty-set draft GC when session.json is corrupt or oversized.
+                // Never run empty-set draft GC or allow later overwrites when session.json is corrupt or oversized.
                 eprintln!("[typeveil] skip corrupt session.json without draft GC: {err}");
+                mark_read_only_preserved(&mut guard, PreserveReason::CorruptManifest);
                 cleanup_tmp_files_only(&session_dir, &drafts_dir);
-                return Ok(RestoreSessionPayload::empty(true));
+                return Ok(RestoreSessionPayload::empty(false, "corrupt"));
             }
         };
 
-        if manifest.entries.is_empty() {
+        if manifest.entries.is_empty() && manifest.preserved_entries.is_empty() {
             gc_session_files(&session_dir, &drafts_dir, &HashSet::new());
-            return Ok(RestoreSessionPayload::empty(true));
+            return Ok(RestoreSessionPayload::empty(true, "empty"));
         }
 
         let forced_safe_source_mode = manifest.unclean_run;
@@ -854,6 +958,7 @@ impl SessionManager {
             order_idx: usize,
             entry: StoredSessionEntry,
             loaded_draft: Option<(String, u64, String)>,
+            preserved_unloaded_draft: bool,
             is_stored_active: bool,
         }
 
@@ -866,6 +971,7 @@ impl SessionManager {
             .entries
             .into_iter()
             .take(MAX_SESSION_TABS)
+            .chain(manifest.preserved_entries.into_iter().take(MAX_SESSION_TABS))
             .enumerate()
             .filter(|(_, entry)| {
                 is_valid_session_id(&entry.entry_id) && seen_ids.insert(entry.entry_id.clone())
@@ -881,21 +987,36 @@ impl SessionManager {
             (if is_act { 0usize } else { 1usize }, raw_entries[i].0)
         });
         let mut loaded_drafts_by_idx: HashMap<usize, (String, u64, String)> = HashMap::new();
+        let mut preserved_unloaded_indices: HashSet<usize> = HashSet::new();
         for idx in draft_preload_order {
             let (_, ref entry) = raw_entries[idx];
             if let Some(ref did) = entry.draft_id {
                 let expected_prefix = format!("{}-r", entry.entry_id);
                 if did.starts_with(&expected_prefix) {
-                    if let Ok(txt) = read_verified_draft_file(&drafts_dir, did) {
-                        if preloaded_draft_bytes.saturating_add(txt.len()) <= MAX_TOTAL_DRAFT_BYTES
-                        {
-                            preloaded_draft_bytes = preloaded_draft_bytes.saturating_add(txt.len());
-                            loaded_drafts_by_idx.insert(
-                                idx,
-                                (did.clone(), entry.draft_revision.unwrap_or(1).max(1), txt),
-                            );
-                        } else {
-                            kept_draft_ids.insert(did.clone());
+                    match read_verified_draft_file(&drafts_dir, did) {
+                        Ok(txt) => {
+                            if preloaded_draft_bytes.saturating_add(txt.len())
+                                <= MAX_TOTAL_DRAFT_BYTES
+                            {
+                                preloaded_draft_bytes =
+                                    preloaded_draft_bytes.saturating_add(txt.len());
+                                loaded_drafts_by_idx.insert(
+                                    idx,
+                                    (did.clone(), entry.draft_revision.unwrap_or(1).max(1), txt),
+                                );
+                            } else {
+                                kept_draft_ids.insert(did.clone());
+                                preserved_unloaded_indices.insert(idx);
+                            }
+                        }
+                        Err(_) => {
+                            if is_valid_session_id(did)
+                                && fs::symlink_metadata(drafts_dir.join(format!("{did}.md")))
+                                    .is_ok()
+                            {
+                                kept_draft_ids.insert(did.clone());
+                                preserved_unloaded_indices.insert(idx);
+                            }
                         }
                     }
                 }
@@ -909,6 +1030,7 @@ impl SessionManager {
                 order_idx,
                 entry,
                 loaded_draft: loaded_drafts_by_idx.remove(&idx),
+                preserved_unloaded_draft: preserved_unloaded_indices.contains(&idx),
                 is_stored_active,
             });
         }
@@ -1004,6 +1126,12 @@ impl SessionManager {
             let entry = &item.entry;
             let view = entry.view.sanitized(forced_safe_source_mode);
             let eol = normalize_eol(&entry.eol);
+
+            if item.preserved_unloaded_draft {
+                // Keep unreadable or over-budget draft entry untouched in manifest & GC set.
+                deferred_clean.push(entry.clone());
+                continue;
+            }
 
             if let Some((ref did, draft_rev, ref draft_text)) = item.loaded_draft {
                 if let Some(ref raw_path) = entry.path {
@@ -1275,19 +1403,24 @@ impl SessionManager {
         restored_by_order.sort_by_key(|(ord, _, _)| *ord);
 
         let mut tabs = Vec::with_capacity(restored_by_order.len());
-        let mut next_stored_entries =
-            Vec::with_capacity(restored_by_order.len() + deferred_clean.len());
+        let mut next_stored_entries = Vec::with_capacity(restored_by_order.len());
+        let mut next_committed = HashMap::with_capacity(restored_by_order.len());
         for (_, tab, stored) in restored_by_order {
+            if let (Some(ref did), Some(rev)) = (&stored.draft_id, stored.draft_revision) {
+                next_committed.insert(stored.entry_id.clone(), (did.clone(), rev));
+            }
             tabs.push(tab);
             next_stored_entries.push(stored);
         }
-        for extra in &deferred_clean {
-            if next_stored_entries.len() < MAX_SESSION_TABS {
-                next_stored_entries.push(extra.clone());
-            }
+        let next_preserved_entries: Vec<StoredSessionEntry> = deferred_clean
+            .into_iter()
+            .take(MAX_SESSION_TABS)
+            .collect();
+        if let Ok(mut slot) = self.preserved_entries.lock() {
+            *slot = next_preserved_entries.clone();
         }
-        if let Ok(mut slot) = self.deferred_clean_entries.lock() {
-            *slot = deferred_clean;
+        if let Ok(mut committed) = self.committed_drafts.lock() {
+            *committed = next_committed;
         }
 
         let desired_active = manifest.active_entry_id.as_deref();
@@ -1317,12 +1450,18 @@ impl SessionManager {
             unclean_run: armed_unclean,
             active_entry_id: resolved_active_entry_id.clone(),
             entries: next_stored_entries,
+            preserved_entries: next_preserved_entries,
         };
-        let _ = write_manifest_atomic(&manifest_path, &updated_manifest);
-        gc_session_files(&session_dir, &drafts_dir, &kept_draft_ids);
+        if let Err(err) = write_manifest_atomic(&manifest_path, &updated_manifest) {
+            eprintln!("[typeveil] write restored session.json failed, skipping draft GC: {err}");
+        } else {
+            gc_session_files(&session_dir, &drafts_dir, &kept_draft_ids);
+        }
 
+        let restore_status = if tabs.is_empty() { "empty" } else { "restored" };
         Ok(RestoreSessionPayload {
             session_owned: true,
+            restore_status,
             forced_safe_source_mode,
             tabs,
             active_entry_id: resolved_active_entry_id,
@@ -1330,13 +1469,16 @@ impl SessionManager {
         })
     }
 
-    pub(crate) fn check_lock_ownership_in_dir(&self, canonical_config: &Path) -> Result<bool, String> {
+    pub(crate) fn mark_restore_skipped_in_dir(&self, canonical_config: &Path) -> Result<(), String> {
         let mut guard = self
             .lock
             .lock()
             .map_err(|_| "会话存储互斥锁异常".to_string())?;
         let (session_dir, _) = resolve_session_dirs(canonical_config)?;
-        ensure_lock_ownership(&mut guard, &session_dir)
+        if ensure_lock_ownership(&mut guard, &session_dir)? {
+            mark_read_only_preserved(&mut guard, PreserveReason::RestoreSkipped);
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_clean_boot_in_dir(&self, canonical_config: &Path) -> Result<(), String> {
@@ -1369,7 +1511,8 @@ pub async fn persist_session(
 ) -> Result<PersistSessionResult, String> {
     let window_label = window.label().to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<LicenseManager>().ensure_allowed(&app)?;
+        // Allow persisting private recovery drafts even right as a license expires so in-flight
+        // user edits are never dropped before the lock screen unmounts the editor.
         let config_dir = resolve_canonical_config_dir(&app)?;
         let asset_registry = app.state::<MdAssetRegistry>();
         app.state::<SessionManager>().persist_session_in_dir(
@@ -1405,8 +1548,8 @@ pub async fn restore_session(
         if !lifecycle.is_newer_session(&window_label, next_session_id)
             || asset_registry.has_any_open_docs(&window_label)
         {
-            let owned = session_mgr.check_lock_ownership_in_dir(&config_dir)?;
-            return Ok(RestoreSessionPayload::empty(owned));
+            session_mgr.mark_restore_skipped_in_dir(&config_dir)?;
+            return Ok(RestoreSessionPayload::empty(false, "skipped"));
         }
         let outcome =
             session_mgr.restore_session_in_dir(&config_dir, &window_label, &asset_registry)?;
@@ -1719,7 +1862,7 @@ mod tests {
         assert_eq!(restored.tabs[0].current_markdown, "unsaved precious work");
         assert_eq!(restored.downgraded_missing_files, vec!["doomed.md"]);
 
-        // Oversized (> 8 MiB) upsert must report all_dirty_persisted = false and clean up old stale draft!
+        // Oversized (> 8 MiB) upsert must report all_dirty_persisted = false while PRESERVING the last valid backup d1-r1!
         let oversized = "x".repeat(MAX_SINGLE_DRAFT_BYTES + 16);
         let over_res = mgr
             .persist_session_in_dir(
@@ -1746,18 +1889,38 @@ mod tests {
             .unwrap();
         assert!(!over_res.all_dirty_persisted);
         assert_eq!(over_res.over_quota_entry_ids, vec!["d1"]);
+        assert!(over_res.persisted_drafts.is_empty());
         let (session_dir, drafts_dir) = resolve_session_dirs(&canonical_cfg).unwrap();
-        assert!(!drafts_dir.join("d1-r1.md").exists());
+        assert!(drafts_dir.join("d1-r1.md").exists());
 
-        // Corrupt session.json must NEVER delete existing draft files in drafts/!
+        // Re-restoring in a fresh session still recovers the last good backup d1-r1!
+        let recovered_prev = mgr
+            .restore_session_in_dir(&canonical_cfg, "main", &MdAssetRegistry::default())
+            .unwrap();
+        assert_eq!(recovered_prev.tabs.len(), 1);
+        assert_eq!(recovered_prev.tabs[0].current_markdown, "unsaved precious work");
+
+        // Corrupt session.json must NEVER delete existing draft files in drafts/, even after subsequent persists!
         let rescue_draft = drafts_dir.join("rescue-r1.md");
         fs::write(&rescue_draft, "keep me").unwrap();
         fs::write(session_dir.join("session.json"), "{corrupt json").unwrap();
         let corrupt_restore = mgr
             .restore_session_in_dir(&canonical_cfg, "main", &MdAssetRegistry::default())
             .unwrap();
+        assert!(!corrupt_restore.session_owned);
+        assert_eq!(corrupt_restore.restore_status, "corrupt");
         assert!(corrupt_restore.tabs.is_empty());
         assert!(rescue_draft.exists());
+
+        let post_corrupt_persist = mgr
+            .persist_session_in_dir(&canonical_cfg, "main", vec![], None, &MdAssetRegistry::default())
+            .unwrap();
+        assert!(!post_corrupt_persist.session_owned);
+        assert!(rescue_draft.exists());
+        assert_eq!(
+            fs::read_to_string(session_dir.join("session.json")).unwrap(),
+            "{corrupt json"
+        );
 
         // Second SessionManager instance fails exclusive lock and refuses to overwrite or GC!
         let second_mgr = SessionManager::default();
@@ -1765,6 +1928,164 @@ mod tests {
             .restore_session_in_dir(&canonical_cfg, "main", &MdAssetRegistry::default())
             .unwrap();
         assert!(!second_restore.session_owned);
+        assert_eq!(second_restore.restore_status, "unowned");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preserves_unreadable_draft_file_across_full_quota_persist_and_process_restart() {
+        let base = std::env::temp_dir().join(format!("typeveil_unread_draft_{}", std::process::id()));
+        let cfg = base.join("config");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&cfg).unwrap();
+        let canonical_cfg = fs::canonicalize(&cfg).unwrap();
+
+        let (session_dir, drafts_dir) = resolve_session_dirs(&canonical_cfg).unwrap();
+        // Invalid UTF-8 triggers read_verified_draft_file Err while file still exists on disk.
+        let bad_utf8_draft = drafts_dir.join("u1-r1.md");
+        fs::write(&bad_utf8_draft, [0xFF, 0xFE, 0xFD]).unwrap();
+        let manifest = StoredSessionManifest {
+            version: SESSION_SCHEMA_VERSION,
+            unclean_run: false,
+            active_entry_id: Some("u1".to_string()),
+            entries: vec![StoredSessionEntry {
+                entry_id: "u1".to_string(),
+                path: None,
+                untitled_index: 1,
+                orphan_file_name: None,
+                draft_id: Some("u1-r1".to_string()),
+                draft_revision: Some(1),
+                base_mtime_ms: None,
+                eol: "LF".to_string(),
+                has_bom: false,
+                view: sample_view("source", 1, 0.0, 0.0),
+            }],
+            preserved_entries: Vec::new(),
+        };
+        write_manifest_atomic(&session_dir.join("session.json"), &manifest).unwrap();
+
+        {
+            let mgr = SessionManager::default();
+            let restored = mgr
+                .restore_session_in_dir(&canonical_cfg, "main", &MdAssetRegistry::default())
+                .unwrap();
+            assert!(restored.session_owned);
+            assert!(bad_utf8_draft.exists());
+
+            // Fill all 32 active slots so preserved_entries must survive independently of MAX_SESSION_TABS.
+            let full_tabs: Vec<PersistSessionTabInput> = (0..MAX_SESSION_TABS)
+                .map(|i| PersistSessionTabInput {
+                    entry_id: format!("t{i}"),
+                    doc_token: None,
+                    untitled_index: (i + 1) as u32,
+                    orphan_file_name: None,
+                    is_dirty: true,
+                    base_mtime_ms: None,
+                    eol: "LF".to_string(),
+                    has_bom: false,
+                    view: sample_view("source", 1, 0.0, 0.0),
+                    draft_action: DraftSyncAction::Upsert {
+                        revision: 1,
+                        content: format!("tab {i}"),
+                    },
+                })
+                .collect();
+            let persist_res = mgr
+                .persist_session_in_dir(
+                    &canonical_cfg,
+                    "main",
+                    full_tabs,
+                    Some("t0".to_string()),
+                    &MdAssetRegistry::default(),
+                )
+                .unwrap();
+            assert!(persist_res.session_owned);
+            assert!(bad_utf8_draft.exists());
+        }
+
+        // Simulate full process restart with a brand-new SessionManager: preserved_entries still protects u1-r1.md!
+        let fresh_mgr = SessionManager::default();
+        let restarted = fresh_mgr
+            .restore_session_in_dir(&canonical_cfg, "main", &MdAssetRegistry::default())
+            .unwrap();
+        assert!(restarted.session_owned);
+        assert!(bad_utf8_draft.exists());
+        drop(fresh_mgr);
+
+        // Verify > MAX_SESSION_TABS (33 dirty tabs) preserves the 33rd tab's pre-existing committed draft from GC!
+        let overflow_mgr = SessionManager::default();
+        let seed_33 = overflow_mgr
+            .persist_session_in_dir(
+                &canonical_cfg,
+                "main",
+                vec![PersistSessionTabInput {
+                    entry_id: "tab33".to_string(),
+                    doc_token: None,
+                    untitled_index: 33,
+                    orphan_file_name: None,
+                    is_dirty: true,
+                    base_mtime_ms: None,
+                    eol: "LF".to_string(),
+                    has_bom: false,
+                    view: sample_view("source", 1, 0.0, 0.0),
+                    draft_action: DraftSyncAction::Upsert {
+                        revision: 1,
+                        content: "tab33 committed backup".to_string(),
+                    },
+                }],
+                Some("tab33".to_string()),
+                &MdAssetRegistry::default(),
+            )
+            .unwrap();
+        assert!(seed_33.session_owned);
+        assert!(seed_33.all_dirty_persisted);
+        assert!(drafts_dir.join("tab33-r1.md").exists());
+
+        let mut thirty_three: Vec<PersistSessionTabInput> = (0..MAX_SESSION_TABS)
+            .map(|i| PersistSessionTabInput {
+                entry_id: format!("cap{i}"),
+                doc_token: None,
+                untitled_index: (i + 1) as u32,
+                orphan_file_name: None,
+                is_dirty: true,
+                base_mtime_ms: None,
+                eol: "LF".to_string(),
+                has_bom: false,
+                view: sample_view("source", 1, 0.0, 0.0),
+                draft_action: DraftSyncAction::Upsert {
+                    revision: 1,
+                    content: format!("cap {i}"),
+                },
+            })
+            .collect();
+        thirty_three.push(PersistSessionTabInput {
+            entry_id: "tab33".to_string(),
+            doc_token: None,
+            untitled_index: 33,
+            orphan_file_name: None,
+            is_dirty: true,
+            base_mtime_ms: None,
+            eol: "LF".to_string(),
+            has_bom: false,
+            view: sample_view("source", 1, 0.0, 0.0),
+            draft_action: DraftSyncAction::Upsert {
+                revision: 2,
+                content: "tab33 newer over-cap edit".to_string(),
+            },
+        });
+        let over_cap_res = overflow_mgr
+            .persist_session_in_dir(
+                &canonical_cfg,
+                "main",
+                thirty_three,
+                Some("cap0".to_string()),
+                &MdAssetRegistry::default(),
+            )
+            .unwrap();
+        assert!(!over_cap_res.all_dirty_persisted);
+        assert_eq!(over_cap_res.over_quota_entry_ids, vec!["tab33"]);
+        assert!(drafts_dir.join("tab33-r1.md").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

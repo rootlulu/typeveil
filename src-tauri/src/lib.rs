@@ -1,6 +1,7 @@
 pub mod commands {
     pub mod fs_atomic;
     pub mod prefs;
+    pub mod search;
     pub mod session;
 }
 pub mod license;
@@ -16,7 +17,7 @@ use commands::fs_atomic::{
     create_folder_in_workspace, delete_workspace_entry, export_standalone_html, list_workspace_dir,
     open_dropped_document, open_dropped_folder, open_external_url, peek_current_document,
     pick_and_copy_local_image, pick_and_open_folder, pick_and_read_document, read_document_by_path,
-    release_closed_tab, release_dropped_batch, rename_workspace_entry, reset_document_scope,
+    release_closed_tab, release_dropped_batch, rename_workspace_entry,
     resolve_export_images_base64, restore_last_workspace_folder, reveal_in_file_manager,
     save_document_atomic, save_pasted_image, take_pending_opened_document, DroppedPathAllowlist,
     PendingOpenedFiles, SingleWindowSaveLock,
@@ -26,15 +27,24 @@ use commands::prefs::{
     open_recent_document, persist_theme_preference, persist_ui_preferences, read_custom_theme_css,
     PrefsManager,
 };
+use commands::search::{
+    cancel_global_search, clear_search_folder, pick_search_folder, search_in_folder,
+    GlobalSearchState,
+};
 use commands::session::{mark_session_clean_boot, persist_session, restore_session, SessionManager};
 use license::{activate_license, get_license_status, LicenseManager};
-use menu::{bind_menu_events, build_unified_menu, popup_app_menu, AppMenuState};
+#[cfg(target_os = "macos")]
+use menu::{bind_menu_events, build_macos_menu, MacRecentMenuState};
 use protocol::mdasset::{handle_mdasset_request, MdAssetRegistry};
-use tauri::{Emitter, Manager, RunEvent};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use tauri::Emitter;
+use tauri::{Manager, RunEvent};
 use updater::{check_app_update, install_app_update, AppUpdaterState};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use window_setup::reveal_main_window;
 use window_setup::{
     cancel_close_prompt, confirm_force_close, create_main_window, finish_close_precheck,
-    handle_close_request_step, reveal_main_window, sync_dirty_state, WindowLifecycleRegistry,
+    handle_close_request_step, sync_dirty_state, WindowLifecycleRegistry,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -57,6 +67,7 @@ pub fn run() {
         .manage(lifecycle)
         .manage(dropped_allowlist)
         .manage(PendingOpenedFiles::default())
+        .manage(GlobalSearchState::default())
         .register_asynchronous_uri_scheme_protocol("mdasset", move |ctx, request, responder| {
             let registry = asset_for_scheme.clone();
             let label = ctx.webview_label().to_string();
@@ -66,13 +77,14 @@ pub fn run() {
             });
         })
         .setup(move |app| {
-            let menu = build_unified_menu(app.handle())?;
             #[cfg(target_os = "macos")]
             {
-                app.set_menu(menu.clone())?;
+                let initial_recent = app.state::<PrefsManager>().load(app.handle()).recent_files;
+                let menu = build_macos_menu(app.handle(), &initial_recent)?;
+                app.manage(MacRecentMenuState::new(initial_recent));
+                app.set_menu(menu)?;
+                bind_menu_events(app.handle());
             }
-            app.manage(AppMenuState(menu));
-            bind_menu_events(app.handle());
             let app_for_prewarm = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
                 app_for_prewarm
@@ -83,7 +95,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            reset_document_scope,
             activate_open_tab,
             release_closed_tab,
             take_pending_opened_document,
@@ -111,6 +122,10 @@ pub fn run() {
             save_document_atomic,
             save_pasted_image,
             list_workspace_dir,
+            pick_search_folder,
+            clear_search_folder,
+            search_in_folder,
+            cancel_global_search,
             resolve_export_images_base64,
             export_standalone_html,
             load_user_preferences,
@@ -120,7 +135,6 @@ pub fn run() {
             list_custom_themes,
             read_custom_theme_css,
             get_themes_folder_path,
-            popup_app_menu,
             sync_dirty_state,
             finish_close_precheck,
             cancel_close_prompt,

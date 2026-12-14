@@ -263,4 +263,21 @@ describe('sanitizeRawHtml & URL allowlists', () => {
     const directTags = Array.from(root.children).map((el) => el.tagName.toLowerCase());
     expect(directTags).toEqual(['h1', 'table', 'h1', 'p', 'details', 'p', 'table', 'p', 'ul']);
   });
+
+  it('reports accurate truncationReason for size, depth, and node-count limits', () => {
+    const huge = `<div>${'x'.repeat(260 * 1024)}</div>`;
+    const sizeRes = sanitizeRawHtml(huge, document, null);
+    expect(sizeRes.kind).toBe('truncated');
+    expect(sizeRes.truncationReason).toBe('size');
+
+    const deep = '<div>'.repeat(8) + 'ok' + '</div>'.repeat(8);
+    const depthRes = sanitizeRawHtml(deep, document, null, { maxDepth: 4 });
+    expect(depthRes.kind).toBe('truncated');
+    expect(depthRes.truncationReason).toBe('depth');
+
+    const many = '<span>a</span>'.repeat(12);
+    const nodesRes = sanitizeRawHtml(many, document, null, { maxNodes: 5 });
+    expect(nodesRes.kind).toBe('truncated');
+    expect(nodesRes.truncationReason).toBe('nodes');
+  });
 });

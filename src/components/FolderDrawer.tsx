@@ -1,6 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { desktopApi, type DirEntryItem } from '../bridge/tauri-api';
-import { normalizeFsPath, normalizeFsPathForMatch, type OpenDocTab } from '../store/doc-session';
+import { desktopApi, isMacPlatform, type DirEntryItem } from '../bridge/tauri-api';
+import {
+  getDisplayFileName,
+  normalizeFsPath,
+  normalizeFsPathForMatch,
+  type OpenDocTab,
+} from '../store/doc-session';
+import { GlobalSearchPane, type GlobalSearchMatchSelection } from './GlobalSearchPane';
 import {
   IconChevronRight,
   IconClose,
@@ -18,12 +24,17 @@ import { ESCAPE_PRIORITY, useEscapeLayer } from './modal-layer';
 
 interface FolderDrawerProps {
   open: boolean;
+  drawerTab: 'files' | 'search';
   width: number;
   workspaceDir: string | null;
+  searchDir: string | null;
+  globalSearchQuery: string;
+  globalSearchFocusSeq: number;
   activePath: string | null;
   openTabs: OpenDocTab[];
   refreshSeq?: number;
   onClose: () => void;
+  onChangeDrawerTab: (tab: 'files' | 'search') => void;
   onResizeWidth: (width: number) => void;
   onResizeCommit?: () => void;
   onOpenFilePath: (path: string) => void;
@@ -33,6 +44,12 @@ interface FolderDrawerProps {
   onDeleteEntry: (targetPath: string, isDir: boolean) => Promise<boolean>;
   onRevealInFileManager: (targetPath: string) => void;
   onRequestOpenFolderDialog: () => void;
+  onSearchInDir: (dirPath: string | null) => void;
+  onChangeGlobalSearchQuery: (q: string) => void;
+  onPickSearchFolder: () => void;
+  onResetSearchToWorkspace: () => void;
+  onSyncBeforeSearch: () => OpenDocTab[];
+  onSelectGlobalSearchMatch: (selection: GlobalSearchMatchSelection) => void;
 }
 
 interface TreeContextMenuState {
@@ -46,12 +63,17 @@ interface TreeContextMenuState {
 
 export const FolderDrawer = memo(function FolderDrawer({
   open,
+  drawerTab,
   width,
   workspaceDir,
+  searchDir,
+  globalSearchQuery,
+  globalSearchFocusSeq,
   activePath,
   openTabs,
   refreshSeq = 0,
   onClose,
+  onChangeDrawerTab,
   onResizeWidth,
   onResizeCommit,
   onOpenFilePath,
@@ -61,6 +83,12 @@ export const FolderDrawer = memo(function FolderDrawer({
   onDeleteEntry,
   onRevealInFileManager,
   onRequestOpenFolderDialog,
+  onSearchInDir,
+  onChangeGlobalSearchQuery,
+  onPickSearchFolder,
+  onResetSearchToWorkspace,
+  onSyncBeforeSearch,
+  onSelectGlobalSearchMatch,
 }: FolderDrawerProps) {
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
   const [childrenByDir, setChildrenByDir] = useState<Record<string, DirEntryItem[]>>({});
@@ -79,6 +107,7 @@ export const FolderDrawer = memo(function FolderDrawer({
   const renameSubmittingRef = useRef(false);
   const treeMenuRef = useRef<HTMLDivElement | null>(null);
   const workspaceGenRef = useRef(0);
+  const dirReqSeqRef = useRef<Map<string, number>>(new Map());
   const refreshInFlightGenRef = useRef<number | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const expandedDirsRef = useRef(expandedDirs);
@@ -99,9 +128,11 @@ export const FolderDrawer = memo(function FolderDrawer({
 
   const loadDirEntries = useCallback(async (dirPath: string) => {
     const gen = workspaceGenRef.current;
+    const reqSeq = (dirReqSeqRef.current.get(dirPath) ?? 0) + 1;
+    dirReqSeqRef.current.set(dirPath, reqSeq);
     try {
       const list = await desktopApi.listWorkspaceDir(dirPath);
-      if (gen !== workspaceGenRef.current) return;
+      if (gen !== workspaceGenRef.current || dirReqSeqRef.current.get(dirPath) !== reqSeq) return;
       setChildrenByDir((prev) => {
         const existing = prev[dirPath];
         if (
@@ -119,7 +150,7 @@ export const FolderDrawer = memo(function FolderDrawer({
         return { ...prev, [dirPath]: list };
       });
     } catch {
-      if (gen !== workspaceGenRef.current) return;
+      if (gen !== workspaceGenRef.current || dirReqSeqRef.current.get(dirPath) !== reqSeq) return;
       setChildrenByDir((prev) => {
         if (!(dirPath in prev)) return prev;
         const next = { ...prev };
@@ -154,6 +185,7 @@ export const FolderDrawer = memo(function FolderDrawer({
 
   useEffect(() => {
     workspaceGenRef.current += 1;
+    dirReqSeqRef.current.clear();
     expandedDirsRef.current = new Set();
     setExpandedDirs(new Set());
     setChildrenByDir({});
@@ -177,7 +209,7 @@ export const FolderDrawer = memo(function FolderDrawer({
 
   // Auto-sync external folder/file creations, renames, and deletions on focus, visibility change, and quiet 2.5s poll.
   useEffect(() => {
-    if (!open || !workspaceDir) return;
+    if (!open || drawerTab !== 'files' || !workspaceDir) return;
     const syncIfIdle = () => {
       if (document.hidden || creatingTargetRef.current || renamingPathRef.current) return;
       void refreshExpandedTree();
@@ -190,7 +222,7 @@ export const FolderDrawer = memo(function FolderDrawer({
       document.removeEventListener('visibilitychange', syncIfIdle);
       window.clearInterval(interval);
     };
-  }, [open, refreshExpandedTree, workspaceDir]);
+  }, [drawerTab, open, refreshExpandedTree, workspaceDir]);
 
   useEffect(() => {
     if (creatingTarget) {
@@ -208,10 +240,10 @@ export const FolderDrawer = memo(function FolderDrawer({
       }
     };
     const onBlur = () => setTreeMenu(null);
-    window.addEventListener('mousedown', onDown);
+    window.addEventListener('mousedown', onDown, true);
     window.addEventListener('blur', onBlur);
     return () => {
-      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('mousedown', onDown, true);
       window.removeEventListener('blur', onBlur);
     };
   }, [treeMenu]);
@@ -467,14 +499,20 @@ export const FolderDrawer = memo(function FolderDrawer({
               ) : (
                 <div
                   className="file-entry-row"
-                  onContextMenu={(e) => openEntryContextMenu(e, entry.path, entry.isDir, false)}
+                  onContextMenu={(e) => {
+                    const btn = e.currentTarget.querySelector<HTMLButtonElement>('.file-item-btn');
+                    btn?.focus();
+                    openEntryContextMenu(e, entry.path, entry.isDir, false);
+                  }}
                 >
                   <button
                     type="button"
                     className={`file-item-btn ${entry.isDir ? 'is-dir' : ''} ${isEntryActive ? 'active' : ''}`}
                     title={normalizeFsPath(entry.path)}
-                    onClick={() => {
+                    data-folder-path={entry.isDir ? entry.path : dirPath}
+                    onClick={(e) => {
                       if (entry.isDir) {
+                        e.currentTarget.focus();
                         toggleDirExpand(entry.path);
                       } else {
                         onOpenFilePath(entry.path);
@@ -504,6 +542,20 @@ export const FolderDrawer = memo(function FolderDrawer({
                     )}
                   </button>
                   <div className="file-entry-hover-ops">
+                    {entry.isDir && (
+                      <button
+                        type="button"
+                        className="file-mini-op"
+                        title={`在此文件夹中搜索 (${isMacPlatform() ? '⌘⇧F' : 'Ctrl+Shift+F'})`}
+                        aria-label="在此文件夹中搜索"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSearchInDir(entry.path);
+                        }}
+                      >
+                        <IconSearch size={12} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="file-mini-op"
@@ -547,9 +599,7 @@ export const FolderDrawer = memo(function FolderDrawer({
     );
   };
 
-  const rootFolderName = workspaceDir
-    ? workspaceDir.replace(/\\/g, '/').split('/').filter(Boolean).pop() || workspaceDir
-    : '';
+  const rootFolderName = workspaceDir ? getDisplayFileName(workspaceDir) : '';
 
   return (
     <aside
@@ -566,15 +616,33 @@ export const FolderDrawer = memo(function FolderDrawer({
       />
 
       <div className="sidebar-section-header">
-        <span
-          className="sidebar-section-title folder-root-title"
-          title={workspaceDir ? normalizeFsPath(workspaceDir) : '文件夹'}
-        >
-          <IconFolderOpen size={13} className="folder-root-icon" />
-          <span className="folder-root-name">{workspaceDir ? rootFolderName : '文件夹'}</span>
-        </span>
+        <div className="drawer-tabs" role="tablist" aria-label="右侧面板视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === 'files'}
+            className={`drawer-tab-btn ${drawerTab === 'files' ? 'active' : ''}`}
+            data-testid="drawer-tab-files"
+            onClick={() => onChangeDrawerTab('files')}
+          >
+            <IconFolderOpen size={13} />
+            <span>文件</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === 'search'}
+            className={`drawer-tab-btn ${drawerTab === 'search' ? 'active' : ''}`}
+            title={`全局搜索 (${isMacPlatform() ? '⌘⇧F' : 'Ctrl+Shift+F'})`}
+            data-testid="drawer-tab-search"
+            onClick={() => onChangeDrawerTab('search')}
+          >
+            <IconSearch size={13} />
+            <span>搜索</span>
+          </button>
+        </div>
         <div className="sidebar-section-actions">
-          {workspaceDir && (
+          {drawerTab === 'files' && workspaceDir && (
             <>
               <button
                 type="button"
@@ -620,7 +688,7 @@ export const FolderDrawer = memo(function FolderDrawer({
           <button
             type="button"
             className="pane-icon-btn"
-            title="收起文件夹面板 (Ctrl+Shift+2)"
+            title="收起右侧面板 (Ctrl+Shift+2)"
             aria-label="收起文件夹面板"
             onClick={onClose}
           >
@@ -629,8 +697,25 @@ export const FolderDrawer = memo(function FolderDrawer({
         </div>
       </div>
 
+      <GlobalSearchPane
+        active={open && drawerTab === 'search'}
+        workspaceDir={workspaceDir}
+        searchDir={searchDir}
+        query={globalSearchQuery}
+        focusTrigger={globalSearchFocusSeq}
+        onChangeQuery={onChangeGlobalSearchQuery}
+        onPickSearchFolder={onPickSearchFolder}
+        onResetSearchToWorkspace={onResetSearchToWorkspace}
+        onSyncBeforeSearch={onSyncBeforeSearch}
+        onSelectMatch={onSelectGlobalSearchMatch}
+      />
+
       {!workspaceDir ? (
-        <div className="sidebar-empty">
+        <div
+          className="sidebar-empty"
+          hidden={drawerTab !== 'files'}
+          style={drawerTab === 'files' ? undefined : { display: 'none' }}
+        >
           <p>未打开本地文件夹</p>
           <button
             type="button"
@@ -645,8 +730,29 @@ export const FolderDrawer = memo(function FolderDrawer({
       ) : (
         <div
           className="folder-drawer-body"
+          data-folder-path={workspaceDir}
+          hidden={drawerTab !== 'files'}
+          style={drawerTab === 'files' ? undefined : { display: 'none' }}
           onContextMenu={(e) => openEntryContextMenu(e, workspaceDir, true, true)}
         >
+          <div
+            className="folder-root-banner"
+            title={normalizeFsPath(workspaceDir)}
+            data-folder-path={workspaceDir}
+            tabIndex={0}
+          >
+            <span className="folder-root-name">{rootFolderName}</span>
+            <button
+              type="button"
+              className="file-mini-op"
+              title={`在当前工作区中搜索 (${isMacPlatform() ? '⌘⇧F' : 'Ctrl+Shift+F'})`}
+              aria-label="在当前工作区中搜索"
+              data-testid="folder-root-search-btn"
+              onClick={() => onSearchInDir(null)}
+            >
+              <IconSearch size={12} />
+            </button>
+          </div>
           <div className="file-filter-box">
             <IconSearch size={13} className="file-filter-icon" />
             <input
@@ -699,6 +805,20 @@ export const FolderDrawer = memo(function FolderDrawer({
               <button
                 type="button"
                 role="menuitem"
+                data-testid="folder-ctx-search-here"
+                onClick={() => {
+                  const dir = treeMenu.isRoot ? null : treeMenu.targetPath;
+                  setTreeMenu(null);
+                  onSearchInDir(dir);
+                }}
+              >
+                <span>在此文件夹中搜索</span>
+                <kbd>{isMacPlatform() ? '⌘⇧F' : 'Ctrl+Shift+F'}</kbd>
+              </button>
+              <hr />
+              <button
+                type="button"
+                role="menuitem"
                 onClick={() => {
                   const dir = treeMenu.targetPath;
                   setTreeMenu(null);
@@ -728,7 +848,7 @@ export const FolderDrawer = memo(function FolderDrawer({
                 role="menuitem"
                 onClick={() => {
                   const p = treeMenu.targetPath;
-                  const name = p.replace(/\\/g, '/').split('/').pop() || p;
+                  const name = getDisplayFileName(p);
                   setTreeMenu(null);
                   setRenamingPath(p);
                   setRenameDraft(name);

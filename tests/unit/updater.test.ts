@@ -7,7 +7,9 @@ import {
   assembleLatestManifest,
   compareSemver,
   extractChangelogSection,
+  isPrereleaseVersion,
   normalizeReleaseAssetUrl,
+  normalizeVersion,
   verifyVersionConsistency,
 } from '../../.github/scripts/build-update-manifest.mjs';
 import { desktopApi, type UpdateCheckResult, type UpdateProgressPayload } from '../../src/bridge/tauri-api';
@@ -16,6 +18,8 @@ import {
   parseSafeReleaseNotes,
   UpdateModal,
 } from '../../src/components/UpdateModal';
+import { useAppUpdater } from '../../src/hooks/useAppUpdater';
+import { DocSessionStore } from '../../src/store/doc-session';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -277,6 +281,85 @@ describe('desktopApi updater mock bridge', () => {
       installError: null,
     });
   });
+
+  it('aborts installAppUpdate when flushSessionNow reports unowned or unpersisted session and succeeds when synced', async () => {
+    const hooks = window.__TYPEVEIL_TEST_HOOKS__!;
+    hooks.setMockUpdateState({
+      available: true,
+      currentVersion: '0.2.0',
+      version: '0.3.0',
+      notes: 'Release v0.3.0',
+      canInPlaceUpdate: true,
+      unsupportedReason: null,
+      checkError: null,
+      installError: null,
+    });
+
+    const store = new DocSessionStore('# Doc\n');
+    let flushResult = { ok: false, allDirtyPersisted: false };
+    const flushSessionNow = vi.fn(async () => flushResult);
+    let latestUpdater: ReturnType<typeof useAppUpdater> | null = null;
+
+    function Harness() {
+      const editorRef = React.useRef(null);
+      const licenseLockedRef = React.useRef(false);
+      latestUpdater = useAppUpdater({
+        store,
+        editorRef,
+        licenseLocked: false,
+        licenseLockedRef,
+        sessionRestored: true,
+        saveAllDirtyTabs: async () => true,
+        flushSessionNow,
+        showAlert: async () => {},
+        showTransientNotice: () => {},
+      });
+      return null;
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(React.createElement(Harness));
+      });
+      await act(async () => {
+        await latestUpdater!.runUpdateCheck(false);
+      });
+
+      const beforeInstallCount = hooks.getMockUpdateInstallCount();
+
+      // 1. Non-throwing unowned/read-only session (`ok: false`) on discard blocks restart and reports error.
+      await act(async () => {
+        await latestUpdater!.handleInstallUpdate('discard');
+      });
+      expect(hooks.getMockUpdateInstallCount()).toBe(beforeInstallCount);
+      expect(latestUpdater!.updateError).toContain('未能清理本地会话草稿');
+
+      // 2. Legitimate synced session (`ok: true, allDirtyPersisted: true`) proceeds to installAppUpdate cleanly.
+      flushResult = { ok: true, allDirtyPersisted: true };
+      await act(async () => {
+        await latestUpdater!.handleInstallUpdate('clean');
+      });
+      expect(latestUpdater!.updateError).toBeNull();
+      expect(hooks.getMockUpdateInstallCount()).toBe(beforeInstallCount + 1);
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      host.remove();
+      hooks.setMockUpdateState({
+        available: false,
+        version: null,
+        notes: null,
+        canInPlaceUpdate: true,
+        unsupportedReason: null,
+        checkError: null,
+        installError: null,
+      });
+    }
+  });
 });
 
 describe('build-update-manifest CI script', () => {
@@ -287,16 +370,30 @@ describe('build-update-manifest CI script', () => {
       fs.readFileSync(path.join(rootDir, 'src-tauri/tauri.conf.json'), 'utf8'),
     );
     const cargoToml = fs.readFileSync(path.join(rootDir, 'src-tauri/Cargo.toml'), 'utf8');
+    const licenseCoreCargoToml = fs.readFileSync(
+      path.join(rootDir, 'crates/license-core/Cargo.toml'),
+      'utf8',
+    );
     const changelog = fs.readFileSync(path.join(rootDir, 'CHANGELOG.md'), 'utf8');
 
     expect(
       verifyVersionConsistency({
         packageVersion: pkg.version,
         cargoTomlText: cargoToml,
+        licenseCoreCargoTomlText: licenseCoreCargoToml,
         tauriConfVersion: tauriConf.version,
         expectedTag: `v${pkg.version}`,
       }),
     ).toBe(pkg.version);
+
+    expect(() =>
+      verifyVersionConsistency({
+        packageVersion: pkg.version,
+        cargoTomlText: cargoToml,
+        licenseCoreCargoTomlText: '[package]\nname = "typeveil-license-core"\nversion = "0.0.1"\n',
+        tauriConfVersion: pkg.version,
+      }),
+    ).toThrow(/license-core/);
 
     expect(() =>
       verifyVersionConsistency({
@@ -399,6 +496,13 @@ describe('build-update-manifest CI script', () => {
     expect(compareSemver('1.0.0-1', '1.0.0-alpha')).toBe(-1);
     expect(compareSemver('1.0.0-alpha', '1.0.0-alpha.1')).toBe(-1);
     expect(compareSemver('1.0.0-beta.2', '1.0.0-beta.2')).toBe(0);
+    expect(compareSemver('9007199254740992.0.0', '9007199254740993.0.0')).toBe(-1);
+    expect(normalizeVersion('1.0.0-01a+build.7')).toBe('1.0.0-01a+build.7');
+    expect(isPrereleaseVersion('0.4.0-rc.1')).toBe(true);
+    expect(isPrereleaseVersion('0.4.0+build.1')).toBe(false);
+    expect(() => normalizeVersion('1.02.0')).toThrow(/Invalid semantic version/);
+    expect(() => normalizeVersion('1.0.0-01')).toThrow(/Invalid semantic version/);
+    expect(() => normalizeVersion('1.0.0-rc..1')).toThrow(/Invalid semantic version/);
   });
 
   it('rewrites GitHub draft untagged-* download URLs to the published release tag URL', () => {

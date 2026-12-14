@@ -1,7 +1,7 @@
 import type { Node as ProseNode } from '@milkdown/kit/prose/model';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
-import { desktopApi } from '../bridge/tauri-api';
+import { desktopApi, isMacPlatform } from '../bridge/tauri-api';
 import { sanitizeRawHtml, type SanitizedHtmlKind } from './html-sanitizer';
 import type { ImeAndInputGuard } from './ime-guard';
 import type { MathDraftRegistry } from './math-plugin';
@@ -214,7 +214,11 @@ export class SafeHtmlNodeView implements NodeView {
     this.previewEl.title = '点击编辑 HTML 源码';
     this.previewEl.textContent =
       result.kind === 'truncated'
-        ? `HTML 内容节点过多（>${result.nodeCount}），点击编辑源码查看`
+        ? result.truncationReason === 'size'
+          ? 'HTML 内容体积过大（>256KB），点击编辑源码查看'
+          : result.truncationReason === 'depth'
+            ? 'HTML 嵌套层级过深，点击编辑源码查看'
+            : `HTML 内容节点过多（>${result.nodeCount}），点击编辑源码查看`
         : result.badgeLabel;
     this.toolbarEl.hidden = true;
   }
@@ -234,7 +238,7 @@ export class SafeHtmlNodeView implements NodeView {
 
     const title = document.createElement('span');
     title.className = 'typeveil-html-editor-title';
-    title.textContent = 'HTML 源码（Ctrl/Cmd+Enter 完成，Esc 取消）';
+    title.textContent = `HTML 源码（${isMacPlatform() ? '⌘' : 'Ctrl'}+Enter 完成，Esc 取消）`;
 
     const actions = document.createElement('span');
     actions.className = 'typeveil-html-editor-actions';
@@ -247,6 +251,10 @@ export class SafeHtmlNodeView implements NodeView {
     doneBtn.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
+    });
+    doneBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       this.commitDraft();
       this.exitEditMode(true);
     });
@@ -257,6 +265,10 @@ export class SafeHtmlNodeView implements NodeView {
     cancelBtn.textContent = '取消';
     cancelBtn.setAttribute('data-testid', 'html-cancel-btn');
     cancelBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    cancelBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       this.discardDraftAndExit(true);
@@ -308,10 +320,13 @@ export class SafeHtmlNodeView implements NodeView {
       }
     });
 
-    textarea.addEventListener('blur', () => {
+    wrap.addEventListener('focusout', (ev) => {
       if (this.destroyed || !this.editing) return;
+      const nextTarget = ev.relatedTarget instanceof Node ? ev.relatedTarget : null;
+      if (nextTarget && wrap.contains(nextTarget)) return;
       this.imeGuard.runWhenSettled(() => {
         if (this.destroyed || !this.editing) return;
+        if (document.activeElement && wrap.contains(document.activeElement)) return;
         this.commitDraft();
         this.exitEditMode(false);
       });

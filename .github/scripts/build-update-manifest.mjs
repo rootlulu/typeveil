@@ -3,7 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const SEMVER_RE =
-  /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
 const REQUIRED_PLATFORMS = [
   'darwin-aarch64',
@@ -20,12 +20,17 @@ export function normalizeVersion(rawVersion) {
   return cleaned;
 }
 
+export function isPrereleaseVersion(rawVersion) {
+  const match = SEMVER_RE.exec(normalizeVersion(rawVersion));
+  return Boolean(match?.[4]);
+}
+
 export function compareSemver(rawA, rawB) {
   const a = SEMVER_RE.exec(normalizeVersion(rawA));
   const b = SEMVER_RE.exec(normalizeVersion(rawB));
   for (let i = 1; i <= 3; i++) {
-    const diff = Number(a[i]) - Number(b[i]);
-    if (diff !== 0) return diff > 0 ? 1 : -1;
+    const diff = BigInt(a[i]) - BigInt(b[i]);
+    if (diff !== 0n) return diff > 0n ? 1 : -1;
   }
   const preA = a[4] ?? null;
   const preB = b[4] ?? null;
@@ -57,6 +62,7 @@ export function compareSemver(rawA, rawB) {
 export function verifyVersionConsistency({
   packageVersion,
   cargoTomlText,
+  licenseCoreCargoTomlText,
   tauriConfVersion,
   expectedTag,
 }) {
@@ -74,6 +80,21 @@ export function verifyVersionConsistency({
     throw new Error(
       `Version mismatch across configs: package.json=${pkgVer}, Cargo.toml=${cargoVer}, tauri.conf.json=${tauriVer}`,
     );
+  }
+
+  if (licenseCoreCargoTomlText !== undefined) {
+    const licenseMatch = /\[package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m.exec(
+      String(licenseCoreCargoTomlText ?? ''),
+    );
+    if (!licenseMatch) {
+      throw new Error('Could not locate [package] version in crates/license-core/Cargo.toml');
+    }
+    const licenseVer = normalizeVersion(licenseMatch[1]);
+    if (licenseVer !== pkgVer) {
+      throw new Error(
+        `Version mismatch across configs: package.json=${pkgVer}, crates/license-core/Cargo.toml=${licenseVer}`,
+      );
+    }
   }
 
   if (expectedTag) {
@@ -235,15 +256,21 @@ async function runPrepareCli(rootDir) {
     fs.readFileSync(path.join(rootDir, 'src-tauri/tauri.conf.json'), 'utf8'),
   );
   const cargoToml = fs.readFileSync(path.join(rootDir, 'src-tauri/Cargo.toml'), 'utf8');
+  const licenseCoreCargoToml = fs.readFileSync(
+    path.join(rootDir, 'crates/license-core/Cargo.toml'),
+    'utf8',
+  );
   const refName = process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : null;
 
   const version = verifyVersionConsistency({
     packageVersion: pkg.version,
     cargoTomlText: cargoToml,
+    licenseCoreCargoTomlText: licenseCoreCargoToml,
     tauriConfVersion: tauriConf.version,
     expectedTag: refName,
   });
   const tagName = `v${version}`;
+  const isPrerelease = isPrereleaseVersion(version);
 
   let notes = null;
   const changelogPath = path.join(rootDir, 'CHANGELOG.md');
@@ -310,6 +337,7 @@ async function runPrepareCli(rootDir) {
           name: `Typeveil ${tagName}`,
           body: preservedBody,
           draft: true,
+          prerelease: isPrerelease,
         }),
       },
     );
@@ -327,7 +355,7 @@ async function runPrepareCli(rootDir) {
         name: `Typeveil ${tagName}`,
         body: notes,
         draft: true,
-        prerelease: false,
+        prerelease: isPrerelease,
       }),
     });
     if (!createRes.ok) {
@@ -358,6 +386,11 @@ async function runPublishCli(rootDir) {
     throw new Error(`Failed to fetch release ${releaseId}: HTTP ${relRes.status}`);
   }
   const release = await relRes.json();
+  if (!release?.draft) {
+    throw new Error(
+      `Refusing to mutate already-published release "${release?.tag_name ?? releaseId}".`,
+    );
+  }
   const version = normalizeVersion(release.tag_name);
 
   const hydratedAssets = [];
@@ -427,15 +460,22 @@ async function runPublishCli(rootDir) {
     return;
   }
 
-  const latestRes = await ghRequest(apiBase, token, `/repos/${repo}/releases/latest`);
-  if (latestRes.ok) {
-    const currentLatest = await latestRes.json();
-    if (
-      currentLatest?.tag_name &&
-      compareSemver(version, currentLatest.tag_name) < 0
-    ) {
+  const isPrerelease = isPrereleaseVersion(version);
+  if (!isPrerelease) {
+    const latestRes = await ghRequest(apiBase, token, `/repos/${repo}/releases/latest`);
+    if (latestRes.ok) {
+      const currentLatest = await latestRes.json();
+      if (
+        currentLatest?.tag_name &&
+        compareSemver(version, currentLatest.tag_name) < 0
+      ) {
+        throw new Error(
+          `Refusing to promote older version v${version} over newer published latest ${currentLatest.tag_name}`,
+        );
+      }
+    } else if (latestRes.status !== 404) {
       throw new Error(
-        `Refusing to promote older version v${version} over newer published latest ${currentLatest.tag_name}`,
+        `Failed to query current latest release before publishing: HTTP ${latestRes.status}`,
       );
     }
   }
@@ -443,12 +483,20 @@ async function runPublishCli(rootDir) {
   const pubRes = await ghRequest(apiBase, token, `/repos/${repo}/releases/${releaseId}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ draft: false, make_latest: 'true' }),
+    body: JSON.stringify({
+      draft: false,
+      prerelease: isPrerelease,
+      make_latest: isPrerelease ? 'false' : 'true',
+    }),
   });
   if (!pubRes.ok) {
     throw new Error(`Failed to publish release v${version}: HTTP ${pubRes.status}`);
   }
-  console.log(`Published Typeveil v${version} as Latest Release.`);
+  console.log(
+    isPrerelease
+      ? `Published Typeveil v${version} as Prerelease (stable Latest unchanged).`
+      : `Published Typeveil v${version} as Latest Release.`,
+  );
 }
 
 const isDirectEntry =

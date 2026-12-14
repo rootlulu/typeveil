@@ -57,9 +57,14 @@ import {
   renderLatexSafe,
 } from './math-plugin';
 import { renderMermaidDiagram } from './mermaid-renderer';
+import { stripMarkdownSyntaxForSearchMatch } from './global-search-utils';
 import {
+  clearProseMirrorJumpHighlight,
+  createProseMirrorJumpHighlightPlugin,
   createProseMirrorSearchPlugin,
+  jumpToProseMirrorSearchMatch,
   replaceInProseMirror,
+  type SearchJumpTarget,
   type SearchQuerySpec,
   updateProseMirrorSearch,
 } from './search-highlight';
@@ -114,6 +119,7 @@ export interface MilkdownHeadlessCallbacks {
   onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
   onViewActivity?: () => void;
   onSearchStatsChange?: (stats: { total: number; activeIndex: number }) => void;
+  onJumpHighlightChange?: (active: boolean) => void;
 }
 
 export class MilkdownHeadlessController {
@@ -559,10 +565,11 @@ export class MilkdownHeadlessController {
             lastTopIndex = state.selection.$head.index(0);
             return computeTopDeco(state.doc, lastTopIndex);
           },
-          apply: (tr, _prev, _oldState, newState) => {
-            if (tr.selectionSet || tr.docChanged) {
-              lastTopIndex = newState.selection.$head.index(0);
+          apply: (tr, prev, _oldState, newState) => {
+            if (!tr.selectionSet && !tr.docChanged) {
+              return prev;
             }
+            lastTopIndex = newState.selection.$head.index(0);
             return computeTopDeco(newState.doc, lastTopIndex);
           },
         },
@@ -576,6 +583,9 @@ export class MilkdownHeadlessController {
 
     const searchPlugin = $prose(() =>
       createProseMirrorSearchPlugin(this.callbacks.onSearchStatsChange),
+    );
+    const jumpHighlightPlugin = $prose(() =>
+      createProseMirrorJumpHighlightPlugin(this.callbacks.onJumpHighlightChange),
     );
 
     // GitHub-style Callout / Alert decorations (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`)
@@ -833,7 +843,8 @@ export class MilkdownHeadlessController {
       .use(liveSyntaxRevealPlugin)
       .use(focusModePlugin)
       .use(calloutPlugin)
-      .use(searchPlugin);
+      .use(searchPlugin)
+      .use(jumpHighlightPlugin);
 
     this.editor = editor;
     await editor.create();
@@ -1149,6 +1160,34 @@ export class MilkdownHeadlessController {
     );
   }
 
+  jumpToSearchMatch(target: SearchJumpTarget): { found: boolean; total: number; activeIndex: number } {
+    if (!this.editor || this.destroyed) return { found: false, total: 0, activeIndex: 0 };
+    this.detachScrollRestore?.();
+    this.detachScrollRestore = null;
+    const cleaned = target.lineText ? stripMarkdownSyntaxForSearchMatch(target.lineText) : '';
+    const res = this.editor.action((ctx) =>
+      jumpToProseMirrorSearchMatch(ctx.get(editorViewCtx), target, cleaned),
+    );
+    if (!res.found && target.totalLines && target.totalLines > 1) {
+      const scrollApprox = () => {
+        if (this.destroyed) return;
+        const vp = this.mountEl.parentElement;
+        if (!vp) return;
+        const ratio = Math.min(1, Math.max(0, (target.line - 1) / (target.totalLines! - 1)));
+        const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+        vp.scrollTop = Math.round(maxScroll * ratio);
+      };
+      scrollApprox();
+      requestAnimationFrame(scrollApprox);
+    }
+    return res;
+  }
+
+  clearJumpHighlight(): void {
+    if (!this.editor || this.destroyed) return;
+    this.editor.action((ctx) => clearProseMirrorJumpHighlight(ctx.get(editorViewCtx)));
+  }
+
   replaceSearchMatch(
     spec: SearchQuerySpec,
     replacement: string,
@@ -1217,7 +1256,9 @@ export class MilkdownHeadlessController {
   private getMarkdownHeadingElements(): HTMLElement[] {
     if (!this.proseHost) return [];
     return Array.from(this.proseHost.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).filter(
-      (el) => !el.closest('[data-typeveil-html-node]') && (el.textContent?.trim().length ?? 0) > 0,
+      (el) =>
+        !el.closest('[data-typeveil-html-node], blockquote, li') &&
+        (el.textContent?.trim().length ?? 0) > 0,
     );
   }
 
@@ -1233,18 +1274,13 @@ export class MilkdownHeadlessController {
     let headingIdx = -1;
     let current = 0;
     const cursorPos = view.state.selection.head;
-    view.state.doc.descendants((node, pos) => {
-      if (node.type.name === 'heading') {
-        if (node.textContent.trim().length === 0) {
-          return false;
-        }
+    view.state.doc.forEach((node, pos) => {
+      if (node.type.name === 'heading' && node.textContent.trim().length > 0) {
         if (pos <= cursorPos) {
           headingIdx = current;
         }
         current++;
-        return false;
       }
-      return true;
     });
     if (headingIdx >= 0) {
       this.callbacks.onActiveHeadingChange(headingIdx);
@@ -1255,8 +1291,9 @@ export class MilkdownHeadlessController {
     if (this.destroyed || !this.proseHost) return;
     const viewport = this.mountEl.parentElement;
     if (!viewport) return;
-    const vpTop = viewport.getBoundingClientRect().top + 96;
     const headings = this.getMarkdownHeadingElements();
+    if (headings.length === 0) return;
+    const vpTop = viewport.getBoundingClientRect().top + 96;
     let activeIdx = 0;
     for (let i = 0; i < headings.length; i++) {
       if (headings[i].getBoundingClientRect().top <= vpTop) {

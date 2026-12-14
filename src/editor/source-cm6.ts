@@ -7,8 +7,12 @@ import { COMMON_EDITOR_CONTENT_ATTRS, minimalCmBaseTheme, typeveilSyntaxHighligh
 import type { ImeAndInputGuard } from './ime-guard';
 import type { RichOrSourceCommand } from './milkdown-headless';
 import {
+  clearCmJumpHighlight,
+  cmJumpHighlightField,
   cmSearchField,
+  jumpToCmSearchMatch,
   replaceInCm,
+  type SearchJumpTarget,
   type SearchQuerySpec,
   updateCmSearch,
 } from './search-highlight';
@@ -48,6 +52,7 @@ export interface SourceCm6Callbacks {
   onViewActivity?: () => void;
   onPasteImageFile?: (file: File) => void;
   onSearchStatsChange?: (stats: { total: number; activeIndex: number }) => void;
+  onJumpHighlightChange?: (active: boolean) => void;
 }
 
 export class SourceCm6Controller {
@@ -84,6 +89,7 @@ export class SourceCm6Controller {
         typeveilSyntaxHighlight,
         cmFocusActiveLineField,
         cmSearchField,
+        cmJumpHighlightField,
         keymap.of([
           indentWithTab,
           { key: 'Mod-Shift-z', run: redo, preventDefault: true },
@@ -93,6 +99,13 @@ export class SourceCm6Controller {
         ]),
         EditorView.updateListener.of((update) => {
           if (this.destroyed) return;
+          if (callbacks.onJumpHighlightChange) {
+            const prevJump = Boolean(update.startState.field(cmJumpHighlightField, false)?.span);
+            const curJump = Boolean(update.state.field(cmJumpHighlightField, false)?.span);
+            if (prevJump !== curJump) {
+              callbacks.onJumpHighlightChange(curJump);
+            }
+          }
           if (update.docChanged) {
             const searchField = update.state.field(cmSearchField, false);
             if (searchField?.spec.query && callbacks.onSearchStatsChange) {
@@ -293,6 +306,19 @@ export class SourceCm6Controller {
   applySearch(spec: SearchQuerySpec, scrollToActive: boolean): { total: number; activeIndex: number } {
     if (this.destroyed) return { total: 0, activeIndex: 0 };
     return updateCmSearch(this.view, spec, scrollToActive);
+  }
+
+  jumpToSearchMatch(target: SearchJumpTarget): { found: boolean; total: number; activeIndex: number } {
+    if (this.destroyed) return { found: false, total: 0, activeIndex: 0 };
+    this.suppressScrollSyncUntil = Date.now() + 350;
+    const res = jumpToCmSearchMatch(this.view, target);
+    this.focusWithoutScroll();
+    return res;
+  }
+
+  clearJumpHighlight(): void {
+    if (this.destroyed) return;
+    clearCmJumpHighlight(this.view);
   }
 
   replaceSearchMatch(
@@ -510,7 +536,7 @@ export class SourceCm6Controller {
         const snippet =
           action === 'hr'
             ? '\n\n---\n'
-            : '\n\n| 列 1 | 列 2 | 列 3 |\n| :--- | :--- | :--- |\n| 内容 | 内容 | 内容 |\n';
+            : '\n\n| 列 1 | 列 2 | 列 3 |\n| :--- | :--- | :--- |\n| 内容 | 内容 | 内容 |\n|  |  |  |\n';
         this.view.dispatch({
           changes: { from: lineEnd, to: lineEnd, insert: snippet },
           selection: { anchor: lineEnd + snippet.length },

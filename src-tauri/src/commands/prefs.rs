@@ -14,6 +14,12 @@ use tauri::{AppHandle, Manager, State, Window};
 const MAX_RECENT_FILES: usize = 10;
 
 #[derive(Default)]
+pub struct PreRenameRecentMatches {
+    recent_rels: std::collections::HashMap<String, PathBuf>,
+    workspace_rel: Option<(String, PathBuf)>,
+}
+
+#[derive(Default)]
 pub struct PrefsManager {
     lock: Mutex<()>,
 }
@@ -189,7 +195,7 @@ impl PrefsManager {
             return;
         }
         let entry = canonical.to_string_lossy().to_string();
-        let _ = self.mutate_strict(app, |prefs| {
+        if let Ok(updated) = self.mutate_strict(app, |prefs| {
             prefs.recent_files.retain(|p| {
                 path_eq_or_strip_prefix(Path::new(p), &canonical)
                     .map(|rel| !rel.as_os_str().is_empty())
@@ -197,13 +203,15 @@ impl PrefsManager {
             });
             prefs.recent_files.insert(0, entry);
             prefs.recent_files.truncate(MAX_RECENT_FILES);
-            (true, ())
-        });
+            (true, prefs.recent_files.clone())
+        }) {
+            crate::menu::sync_macos_recent_menu(app, &updated);
+        }
     }
 
     pub fn remove_recent(&self, app: &AppHandle, target_path: &str) {
         let target_pb = Path::new(target_path);
-        let _ = self.mutate_strict(app, |prefs| {
+        if let Ok(Some(updated)) = self.mutate_strict(app, |prefs| {
             let before = prefs.recent_files.len();
             prefs.recent_files.retain(|p| {
                 if p == target_path {
@@ -213,16 +221,41 @@ impl PrefsManager {
                     .map(|rel| !rel.as_os_str().is_empty())
                     .unwrap_or(true)
             });
-            (prefs.recent_files.len() != before, ())
-        });
+            let changed = prefs.recent_files.len() != before;
+            (changed, changed.then(|| prefs.recent_files.clone()))
+        }) {
+            crate::menu::sync_macos_recent_menu(app, &updated);
+        }
     }
 
-    pub fn rewrite_recent_prefix(
+    pub fn collect_recent_matches_for_rename(
+        &self,
+        app: &AppHandle,
+        old_base: &Path,
+    ) -> PreRenameRecentMatches {
+        let prefs = self.load(app);
+        let mut recent_rels = std::collections::HashMap::new();
+        for raw in prefs.recent_files {
+            if let Some(rel) = path_eq_or_strip_prefix(Path::new(&raw), old_base) {
+                recent_rels.insert(raw, rel);
+            }
+        }
+        let workspace_rel = prefs.last_workspace_dir.and_then(|ws| {
+            path_eq_or_strip_prefix(Path::new(&ws), old_base).map(|rel| (ws, rel))
+        });
+        PreRenameRecentMatches {
+            recent_rels,
+            workspace_rel,
+        }
+    }
+
+    pub fn rewrite_recent_prefix_with_matches(
         &self,
         app: &AppHandle,
         old_base: &Path,
         new_base: &Path,
         promote_active: Option<&Path>,
+        pre_matches: Option<&PreRenameRecentMatches>,
     ) -> Result<Vec<String>, String> {
         self.mutate_strict(app, |prefs| {
             let mut updated = Vec::with_capacity(prefs.recent_files.len() + 1);
@@ -234,8 +267,10 @@ impl PrefsManager {
                 updated.push(entry);
             }
             for raw in prefs.recent_files.drain(..) {
-                let pb = Path::new(&raw);
-                let mapped = if let Some(rel) = path_eq_or_strip_prefix(pb, old_base) {
+                let matched_rel = pre_matches
+                    .and_then(|m| m.recent_rels.get(&raw).cloned())
+                    .or_else(|| path_eq_or_strip_prefix(Path::new(&raw), old_base));
+                let mapped = if let Some(rel) = matched_rel {
                     if rel.as_os_str().is_empty() {
                         new_base.to_string_lossy().to_string()
                     } else {
@@ -251,8 +286,14 @@ impl PrefsManager {
             updated.truncate(MAX_RECENT_FILES);
             prefs.recent_files = updated.clone();
             if let Some(ref ws) = prefs.last_workspace_dir {
-                let pb = Path::new(ws);
-                if let Some(rel) = path_eq_or_strip_prefix(pb, old_base) {
+                let matched_ws_rel = pre_matches
+                    .and_then(|m| {
+                        m.workspace_rel
+                            .as_ref()
+                            .and_then(|(s, rel)| (s == ws).then(|| rel.clone()))
+                    })
+                    .or_else(|| path_eq_or_strip_prefix(Path::new(ws), old_base));
+                if let Some(rel) = matched_ws_rel {
                     prefs.last_workspace_dir = Some(if rel.as_os_str().is_empty() {
                         new_base.to_string_lossy().to_string()
                     } else {
@@ -262,18 +303,26 @@ impl PrefsManager {
             }
             (true, updated)
         })
+        .map(|list| {
+            crate::menu::sync_macos_recent_menu(app, &list);
+            list
+        })
     }
 
-    pub fn remove_recent_under(
+    pub fn remove_recent_under_with_matches(
         &self,
         app: &AppHandle,
         target_base: &Path,
         only_if_missing: bool,
+        pre_matches: Option<&PreRenameRecentMatches>,
     ) -> Result<Vec<String>, String> {
         self.mutate_strict(app, |prefs| {
             prefs.recent_files.retain(|raw| {
                 let pb = Path::new(raw);
-                let matched = path_eq_or_strip_prefix(pb, target_base).is_some();
+                let matched = pre_matches
+                    .map(|m| m.recent_rels.contains_key(raw))
+                    .unwrap_or(false)
+                    || path_eq_or_strip_prefix(pb, target_base).is_some();
                 if !matched {
                     true
                 } else if only_if_missing {
@@ -288,7 +337,11 @@ impl PrefsManager {
             let out = prefs.recent_files.clone();
             if let Some(ref ws) = prefs.last_workspace_dir {
                 let pb = Path::new(ws);
-                let matched = path_eq_or_strip_prefix(pb, target_base).is_some();
+                let matched = pre_matches
+                    .and_then(|m| m.workspace_rel.as_ref())
+                    .map(|(s, _)| s == ws)
+                    .unwrap_or(false)
+                    || path_eq_or_strip_prefix(pb, target_base).is_some();
                 if matched {
                     let should_clear = if only_if_missing {
                         matches!(
@@ -305,6 +358,10 @@ impl PrefsManager {
             }
             (true, out)
         })
+        .map(|list| {
+            crate::menu::sync_macos_recent_menu(app, &list);
+            list
+        })
     }
 
     pub fn clear_recent(&self, app: &AppHandle) -> Result<Vec<String>, String> {
@@ -312,6 +369,10 @@ impl PrefsManager {
             let had_any = !prefs.recent_files.is_empty();
             prefs.recent_files.clear();
             (had_any, Vec::new())
+        })
+        .map(|list| {
+            crate::menu::sync_macos_recent_menu(app, &list);
+            list
         })
     }
 
@@ -866,115 +927,129 @@ pub fn clear_recent_files(
 }
 
 #[tauri::command]
-pub fn open_recent_document(
+pub async fn open_recent_document(
     app: AppHandle,
     window: Window,
     path: String,
     next_session_id: u64,
-    save_lock: State<'_, SingleWindowSaveLock>,
-    asset_registry: State<'_, MdAssetRegistry>,
-    lifecycle: State<'_, WindowLifecycleRegistry>,
-    prefs_mgr: State<'_, PrefsManager>,
-    license_mgr: State<'_, LicenseManager>,
 ) -> Result<DocumentPayload, String> {
-    license_mgr.ensure_allowed(&app)?;
-    let _guard = save_lock
-        .0
-        .lock()
-        .map_err(|_| "文件保存队列锁异常".to_string())?;
-    if !lifecycle.is_newer_session(window.label(), next_session_id) {
-        return Err("过期的文档打开请求已忽略".to_string());
-    }
+    let window_label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let save_lock = app.state::<SingleWindowSaveLock>();
+        let asset_registry = app.state::<MdAssetRegistry>();
+        let lifecycle = app.state::<WindowLifecycleRegistry>();
+        let prefs_mgr = app.state::<PrefsManager>();
+        let license_mgr = app.state::<LicenseManager>();
 
-    if !prefs_mgr.is_exact_authorized_recent(&app, &path) {
-        return Err("路径不在最近文件白名单中，请通过打开对话框重新授权".to_string());
-    }
+        license_mgr.ensure_allowed(&app)?;
+        let _guard = save_lock
+            .0
+            .lock()
+            .map_err(|_| "文件保存队列锁异常".to_string())?;
+        if !lifecycle.is_newer_session(&window_label, next_session_id) {
+            return Err("过期的文档打开请求已忽略".to_string());
+        }
 
-    match fs::symlink_metadata(&path) {
-        Ok(sym_meta) => {
-            if sym_meta.file_type().is_symlink() {
+        if !prefs_mgr.is_exact_authorized_recent(&app, &path) {
+            return Err("路径不在最近文件白名单中，请通过打开对话框重新授权".to_string());
+        }
+
+        match fs::symlink_metadata(&path) {
+            Ok(sym_meta) => {
+                if sym_meta.file_type().is_symlink() {
+                    prefs_mgr.remove_recent(&app, &path);
+                    return Err("原文档位置已变为符号链接，请通过打开对话框重新授权".to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 prefs_mgr.remove_recent(&app, &path);
-                return Err("原文档位置已变为符号链接，请通过打开对话框重新授权".to_string());
+                return Err("该文件已被移动或删除，已从最近打开列表中移除".to_string());
+            }
+            Err(e) => {
+                return Err(format!("暂时无法访问该文件: {e}"));
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            prefs_mgr.remove_recent(&app, &path);
-            return Err("该文件已被移动或删除，已从最近打开列表中移除".to_string());
-        }
-        Err(e) => {
-            return Err(format!("暂时无法访问该文件: {e}"));
-        }
-    }
 
-    let canonical_target = match fs::canonicalize(&path) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            prefs_mgr.remove_recent(&app, &path);
-            return Err("该文件已被移动或删除，已从最近打开列表中移除".to_string());
-        }
-        Err(e) => return Err(format!("暂时无法解析该文件路径: {e}")),
-    };
-    if !canonical_target.is_file() {
-        prefs_mgr.remove_recent(&app, &path);
-        return Err("目标不是有效文件，已从最近打开列表中移除".to_string());
-    }
-    let canonical_str = canonical_target.to_string_lossy().to_string();
-    if !prefs_mgr.is_exact_authorized_recent(&app, &canonical_str) {
-        return Err("路径目标已变更或不在最近文件白名单中，请通过打开对话框重新授权".to_string());
-    }
-
-    let doc = load_document_internal(window.label(), &canonical_target, &asset_registry, false)?;
-    lifecycle.reset_for_new_session(window.label(), next_session_id);
-    prefs_mgr.record_recent_best_effort(&app, &canonical_target);
-    Ok(doc)
-}
-
-#[tauri::command]
-pub fn list_custom_themes(app: AppHandle) -> Result<Vec<CustomThemeItem>, String> {
-    let themes_dir = resolve_themes_dir(&app)?;
-    let mut out = Vec::new();
-    let entries = fs::read_dir(&themes_dir).map_err(|e| format!("读取主题目录失败: {e}"))?;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        if !validate_plain_css_filename(&file_name) {
-            continue;
-        }
-        let Ok(canonical_item) = fs::canonicalize(entry.path()) else {
-            continue;
+        let canonical_target = match fs::canonicalize(&path) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                prefs_mgr.remove_recent(&app, &path);
+                return Err("该文件已被移动或删除，已从最近打开列表中移除".to_string());
+            }
+            Err(e) => return Err(format!("暂时无法解析该文件路径: {e}")),
         };
-        if !canonical_item.starts_with(&themes_dir) || !canonical_item.is_file() {
-            continue;
+        if !canonical_target.is_file() {
+            prefs_mgr.remove_recent(&app, &path);
+            return Err("目标不是有效文件，已从最近打开列表中移除".to_string());
         }
-        let stem = file_name[..file_name.len() - 4].to_string();
-        out.push(CustomThemeItem {
-            id: format!("custom:{file_name}"),
-            label: stem,
-            file_name,
-        });
-    }
-    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
-    Ok(out)
+        let canonical_str = canonical_target.to_string_lossy().to_string();
+        if !prefs_mgr.is_exact_authorized_recent(&app, &canonical_str) {
+            return Err("路径目标已变更或不在最近文件白名单中，请通过打开对话框重新授权".to_string());
+        }
+
+        let doc = load_document_internal(&window_label, &canonical_target, &asset_registry, false)?;
+        lifecycle.reset_for_new_session(&window_label, next_session_id);
+        prefs_mgr.record_recent_best_effort(&app, &canonical_target);
+        Ok(doc)
+    })
+    .await
+    .map_err(|e| format!("打开最近文档后台任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn read_custom_theme_css(app: AppHandle, file_name: String) -> Result<String, String> {
-    if !validate_plain_css_filename(&file_name) {
-        return Err("非法的自定义主题文件名".to_string());
-    }
-    let themes_dir = resolve_themes_dir(&app)?;
-    let canonical_target = fs::canonicalize(themes_dir.join(&file_name))
-        .map_err(|_| "自定义主题文件不存在".to_string())?;
-    if !canonical_target.starts_with(&themes_dir) || !canonical_target.is_file() {
-        return Err("拒绝读取主题目录之外的文件".to_string());
-    }
-    let (raw_bytes, _) = crate::commands::fs_atomic::read_file_nofollow_bounded(
-        &canonical_target,
-        MAX_CUSTOM_THEME_CSS_BYTES,
-        "自定义主题 CSS",
-    )?;
-    let raw = String::from_utf8(raw_bytes)
-        .map_err(|_| "自定义主题 CSS 必须为有效的 UTF-8 编码".to_string())?;
-    sanitize_custom_theme_css(&raw)
+pub async fn list_custom_themes(app: AppHandle) -> Result<Vec<CustomThemeItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let themes_dir = resolve_themes_dir(&app)?;
+        let mut out = Vec::new();
+        let entries = fs::read_dir(&themes_dir).map_err(|e| format!("读取主题目录失败: {e}"))?;
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if !validate_plain_css_filename(&file_name) {
+                continue;
+            }
+            let Ok(canonical_item) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !canonical_item.starts_with(&themes_dir) || !canonical_item.is_file() {
+                continue;
+            }
+            let stem = file_name[..file_name.len() - 4].to_string();
+            out.push(CustomThemeItem {
+                id: format!("custom:{file_name}"),
+                label: stem,
+                file_name,
+            });
+        }
+        out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("读取自定义主题列表后台任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn read_custom_theme_css(app: AppHandle, file_name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !validate_plain_css_filename(&file_name) {
+            return Err("非法的自定义主题文件名".to_string());
+        }
+        let themes_dir = resolve_themes_dir(&app)?;
+        let canonical_target = fs::canonicalize(themes_dir.join(&file_name))
+            .map_err(|_| "自定义主题文件不存在".to_string())?;
+        if !canonical_target.starts_with(&themes_dir) || !canonical_target.is_file() {
+            return Err("拒绝读取主题目录之外的文件".to_string());
+        }
+        let (raw_bytes, _) = crate::commands::fs_atomic::read_file_nofollow_bounded(
+            &canonical_target,
+            MAX_CUSTOM_THEME_CSS_BYTES,
+            "自定义主题 CSS",
+        )?;
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|_| "自定义主题 CSS 必须为有效的 UTF-8 编码".to_string())?;
+        sanitize_custom_theme_css(&raw)
+    })
+    .await
+    .map_err(|e| format!("读取自定义主题 CSS 后台任务异常: {e}"))?
 }
 
 #[tauri::command]

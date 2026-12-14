@@ -258,10 +258,13 @@ export function extractMarkdownToc(markdown: string): TocHeading[] {
     }
     if (inFence) continue;
 
-    const headingMatch = rawLine.match(/^\s{0,3}(#{1,6})(?:\s+|$)(.*?)\s*#*$/);
+    const headingMatch = rawLine.match(/^\s{0,3}(#{1,6})(?:\s+(.*))?$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      const text = cleanHeadingInlineText(headingMatch[2]);
+      const rawTitle = (headingMatch[2] ?? '')
+        .replace(/\s+#+\s*$/, '')
+        .replace(/^#+\s*$/, '');
+      const text = cleanHeadingInlineText(rawTitle);
       if (text) {
         toc.push({
           id: `heading-line-${i + 1}`,
@@ -300,7 +303,14 @@ export function extractMarkdownToc(markdown: string): TocHeading[] {
   return toc;
 }
 
+function isWindowsStylePath(path: string): boolean {
+  return path.startsWith('\\\\') || path.startsWith('//') || /^[a-zA-Z]:[\\/]/.test(path);
+}
+
 export function normalizeFsPath(path: string): string {
+  if (!isWindowsStylePath(path)) {
+    return path === '/' ? '/' : path.replace(/\/+$/, '');
+  }
   let clean = path;
   if (clean.startsWith('\\\\?\\UNC\\')) {
     clean = `//${clean.slice(8)}`;
@@ -321,6 +331,24 @@ export function normalizeFsPathForMatch(path: string): string {
   return isWinLike ? norm.toLowerCase() : norm;
 }
 
+export function isSessionDiskStateSynced(
+  tabs: ReadonlyArray<Pick<OpenDocTab, 'entryId' | 'isDirty' | 'hasUncommittedDraft' | 'revision'>>,
+  persistedDrafts: ReadonlyMap<string, { revision: number }>,
+): boolean {
+  const dirtyEntryIds = new Set<string>();
+  for (const tab of tabs) {
+    if (!tab.isDirty) continue;
+    if (tab.hasUncommittedDraft) return false;
+    const ack = persistedDrafts.get(tab.entryId);
+    if (!ack || ack.revision !== tab.revision) return false;
+    dirtyEntryIds.add(tab.entryId);
+  }
+  for (const persistedEntryId of persistedDrafts.keys()) {
+    if (!dirtyEntryIds.has(persistedEntryId)) return false;
+  }
+  return true;
+}
+
 export function getDisplayFileName(
   path: string | null,
   untitledIndex = 1,
@@ -330,7 +358,7 @@ export function getDisplayFileName(
     if (orphanFileName) return orphanFileName;
     return untitledIndex <= 1 ? 'Untitled.md' : `Untitled-${untitledIndex}.md`;
   }
-  const normalized = path.replace(/\\/g, '/');
+  const normalized = normalizeFsPath(path);
   const idx = normalized.lastIndexOf('/');
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
@@ -412,7 +440,7 @@ export class DocSessionStore {
         recentFiles: [],
         customThemes: [],
         sidebarOpen: true,
-        sidebarWidth: 236,
+        sidebarWidth: 256,
         folderPanelOpen: false,
         folderPanelWidth: 248,
         activeHeadingIndex: 0,
@@ -578,23 +606,6 @@ export class DocSessionStore {
     return created;
   }
 
-  resetNewDocument(explicitSessionId?: number): void {
-    const nextSessionId = explicitSessionId ?? this.state.sessionId + 1;
-    const otherTabs = this.state.tabs.filter((t) => t.tabId !== this.state.activeTabId);
-    const idx = this.nextAvailableUntitledIndex(otherTabs);
-    // Always allocate a brand-new tabId so tearing-down editor instances can never write into the reset tab!
-    this.uncommittedDraftsByTab.delete(this.state.activeTabId);
-    const fresh = this.buildEmptyTab('', idx);
-    const nextTabs = this.state.tabs.map((t) => (t.tabId === this.state.activeTabId ? fresh : t));
-    this.emit(
-      this.composeStateWithTabs(
-        { ...this.state, sessionId: nextSessionId, statusNotice: null },
-        nextTabs,
-        fresh.tabId,
-      ),
-    );
-  }
-
   activateTab(
     tabId: string,
     outgoingAnchorLine?: number,
@@ -644,6 +655,7 @@ export class DocSessionStore {
     }
     const closedTab = this.state.tabs[idx];
     this.uncommittedDraftsByTab.delete(tabId);
+    this.cancelPendingDerivedMetrics(tabId);
     if (this.state.tabs.length === 1) {
       const nextSessionId = explicitSessionIdIfSwitched ?? this.state.sessionId + 1;
       const fresh = this.buildEmptyTab('', 1);
@@ -863,6 +875,7 @@ export class DocSessionStore {
     const forceSource =
       doc.lineCount > LARGE_DOC_LINE_LIMIT || doc.byteLen > LARGE_DOC_BYTE_LIMIT;
     this.uncommittedDraftsByTab.delete(this.state.activeTabId);
+    this.cancelPendingDerivedMetrics(this.state.activeTabId);
     this.updateActiveTab((tab) => {
       const nextRev = tab.revision + 1;
       return {
@@ -1503,10 +1516,6 @@ export class DocSessionStore {
 
   ensureOutlineVisible(): void {
     this.emit({ ...this.state, sidebarOpen: true });
-  }
-
-  ensureFilesVisible(): void {
-    this.emit({ ...this.state, folderPanelOpen: true });
   }
 
   setStatusNotice(notice: string | null): void {

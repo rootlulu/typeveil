@@ -1,6 +1,7 @@
 import { useEffect, useRef, type MouseEvent, type RefObject } from 'react';
 
 export const ESCAPE_PRIORITY = {
+  GLOBAL_JUMP_HIGHLIGHT: 5,
   FIND_BAR: 10,
   POPOVER: 20,
   MODAL: 30,
@@ -51,7 +52,7 @@ function handleGlobalEscape(e: KeyboardEvent): void {
       target &&
       !target.closest('.find-replace-bar') &&
       target.closest(
-        '.file-inline-input, .typeveil-html-editor, .typeveil-math-inline-input, .typeveil-math-block-editor, .typeveil-image-editor-bar, .typeveil-link-popover, .typeveil-codeblock-footer',
+        '.file-inline-input, .typeveil-html-editor, .typeveil-math-inline-input, .typeveil-math-block-editor, .typeveil-image-editor-bar, .typeveil-link-popover, .typeveil-codeblock-footer, .typeveil-heading-picker, .typeveil-codeblock-mermaid.mermaid-editing',
       )
     ) {
       return;
@@ -115,7 +116,17 @@ export function useModalBehavior(
   const prevFocusRef = useRef<HTMLElement | null>(null);
 
   const modalPriority = opts.priority ?? ESCAPE_PRIORITY.MODAL;
-  useEscapeLayer(open && opts.canClose, modalPriority, opts.onClose);
+  const canCloseRef = useRef(opts.canClose);
+  canCloseRef.current = opts.canClose;
+  const onCloseRef = useRef(opts.onClose);
+  onCloseRef.current = opts.onClose;
+  // Top modal ALWAYS registers an Escape layer so Esc never leaks through a non-closable modal
+  // (e.g. saving CloseConfirmModal, installing UpdateModal, or locked LicenseModal) to popovers behind it.
+  useEscapeLayer(open, modalPriority, () => {
+    if (canCloseRef.current) {
+      onCloseRef.current();
+    }
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -123,6 +134,9 @@ export function useModalBehavior(
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const dialogEl = dialogRef.current;
+    if (dialogEl && !dialogEl.hasAttribute('tabindex')) {
+      dialogEl.tabIndex = -1;
+    }
     const modalEntry = dialogEl
       ? { id: nextEscapeId++, priority: modalPriority, el: dialogEl }
       : null;
@@ -142,7 +156,11 @@ export function useModalBehavior(
       const focusables = Array.from(
         dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
       ).filter((el) => el.offsetParent !== null || el === document.activeElement);
-      if (focusables.length === 0) return;
+      if (focusables.length === 0) {
+        e.preventDefault();
+        dialogEl.focus();
+        return;
+      }
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       if (e.shiftKey) {

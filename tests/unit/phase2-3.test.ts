@@ -6,6 +6,7 @@ import {
 import { renderLatexSafe } from '../../src/editor/math-plugin';
 import { findLiteralSpans } from '../../src/editor/search-highlight';
 import { DocSessionStore } from '../../src/store/doc-session';
+import { buildExportStylesheetText } from '../../src/styles/export-styles';
 
 describe('Phase 2 & 3 core contracts', () => {
   it('matches literal search spans with Unicode-safe case-insensitive offsets', () => {
@@ -103,5 +104,16 @@ describe('Phase 2 & 3 core contracts', () => {
     }
     expect(store.getState().recentFiles).toHaveLength(10);
     expect(store.getState().recentFiles[0]).toBe('/notes/doc-12.md');
+  });
+
+  it('caps literal search matches and builds standalone export CSS without desktop chrome or KaTeX fonts', () => {
+    expect(findLiteralSpans('a'.repeat(50), 'a', false, 12)).toHaveLength(12);
+
+    const exportedCss = buildExportStylesheetText('night');
+    expect(exportedCss).toContain('.typeveil-prosemirror');
+    expect(exportedCss).toContain("data-theme='night'");
+    expect(exportedCss).not.toContain('.titlebar-win');
+    expect(exportedCss).not.toContain('.folder-drawer');
+    expect(exportedCss).not.toContain('@font-face');
   });
 });

@@ -33,7 +33,6 @@ enum CloseStage {
 struct WindowDirtyRecord {
     session_id: u64,
     current_revision: u64,
-    saved_revision: u64,
     is_dirty: bool,
     stage: CloseStage,
     active_handshake_id: u64,
@@ -46,7 +45,6 @@ impl Default for WindowDirtyRecord {
         Self {
             session_id: 1,
             current_revision: 0,
-            saved_revision: 0,
             is_dirty: false,
             stage: CloseStage::Idle,
             active_handshake_id: 0,
@@ -74,7 +72,7 @@ impl WindowLifecycleRegistry {
         label: &str,
         session_id: u64,
         revision: u64,
-        saved_revision: u64,
+        _saved_revision: u64,
         is_dirty: bool,
         title: &str,
     ) -> Option<bool> {
@@ -84,7 +82,6 @@ impl WindowLifecycleRegistry {
                 return None;
             }
             rec.current_revision = revision;
-            rec.saved_revision = saved_revision;
             rec.is_dirty = is_dirty;
             let title_changed = rec.last_title != title;
             if title_changed {
@@ -114,22 +111,8 @@ impl WindowLifecycleRegistry {
             let rec = guard.entry(label.to_string()).or_default();
             rec.session_id = next_session_id;
             rec.current_revision = 0;
-            rec.saved_revision = 0;
             rec.is_dirty = false;
         }
-    }
-
-    pub fn record_saved_revision(&self, label: &str, session_id: u64, saved_rev: u64) -> bool {
-        if let Ok(mut guard) = self.records.lock() {
-            let rec = guard.entry(label.to_string()).or_default();
-            if rec.session_id != session_id {
-                return false;
-            }
-            rec.saved_revision = saved_rev;
-            rec.is_dirty = rec.current_revision != saved_rev;
-            return true;
-        }
-        false
     }
 
     pub fn begin_close_handshake(&self, label: &str, quit_whole_app: bool) -> CloseHandshakeStep {
@@ -193,7 +176,7 @@ impl WindowLifecycleRegistry {
         handshake_id: u64,
         session_id: u64,
         revision: u64,
-        saved_revision: u64,
+        _saved_revision: u64,
         is_dirty: bool,
         needs_confirm: bool,
     ) -> PrecheckOutcome {
@@ -204,14 +187,17 @@ impl WindowLifecycleRegistry {
         if rec.active_handshake_id != handshake_id {
             return PrecheckOutcome::Ignore;
         }
-        rec.session_id = session_id;
-        rec.current_revision = revision;
-        rec.saved_revision = saved_revision;
-        rec.is_dirty = is_dirty;
+        let stale_vs_known = rec.session_id != session_id || revision < rec.current_revision;
+        if !stale_vs_known {
+            rec.session_id = session_id;
+            rec.current_revision = revision;
+            rec.is_dirty = is_dirty;
+        }
         if rec.stage != CloseStage::Precheck {
             return PrecheckOutcome::Ignore;
         }
-        if !needs_confirm {
+        let effective_needs_confirm = needs_confirm || (stale_vs_known && (is_dirty || rec.is_dirty));
+        if !effective_needs_confirm {
             rec.stage = CloseStage::Approved;
             rec.active_handshake_id = 0;
             PrecheckOutcome::CloseClean
@@ -620,9 +606,16 @@ mod tests {
             lc.consume_close_precheck("main", hid2, 1, 3, 0, true, false),
             PrecheckOutcome::CloseClean
         ));
+        // Stale precheck lagging behind a newer known dirty revision must never approve clean close.
+        lc.revoke_force_close("main");
+        lc.sync_revision("main", 1, 5, 0, true, "● Doc — Typeveil");
+        let hid_stale = match lc.begin_close_handshake("main", true) {
+            CloseHandshakeStep::AskFrontendFlush(id) => id,
+            _ => panic!("expected AskFrontendFlush"),
+        };
         assert!(matches!(
-            lc.begin_close_handshake("main", true),
-            CloseHandshakeStep::AllowImmediate
+            lc.consume_close_precheck("main", hid_stale, 1, 4, 0, true, false),
+            PrecheckOutcome::ShowDirtyDialog
         ));
     }
 

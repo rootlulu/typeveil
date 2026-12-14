@@ -1,14 +1,78 @@
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
+#[cfg(target_os = "macos")]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, SubmenuBuilder};
-use tauri::{AppHandle, Emitter, Manager, Runtime, State, Window};
+#[cfg(target_os = "macos")]
+use tauri::{Emitter, Manager, Runtime};
+use tauri::AppHandle;
 
-pub struct AppMenuState<R: Runtime>(pub Menu<R>);
+#[cfg(target_os = "macos")]
+pub struct MacRecentMenuState(Mutex<Vec<String>>);
 
-pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+#[cfg(target_os = "macos")]
+impl MacRecentMenuState {
+    pub fn new(initial: Vec<String>) -> Self {
+        Self(Mutex::new(initial))
+    }
+
+    pub fn replace(&self, next: Vec<String>) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = next;
+        }
+    }
+
+    pub fn get(&self, idx: usize) -> Option<String> {
+        self.0.lock().ok().and_then(|g| g.get(idx).cloned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn build_macos_menu<R: Runtime>(
+    app: &AppHandle<R>,
+    recent_files: &[String],
+) -> tauri::Result<Menu<R>> {
     // 1. 文件 (File)
     let file_new = MenuItem::with_id(app, "file.new", "新建标签页", true, Some("CmdOrCtrl+N"))?;
     let file_open = MenuItem::with_id(app, "file.open", "打开…", true, Some("CmdOrCtrl+O"))?;
     let file_open_folder =
         MenuItem::with_id(app, "file.open_folder", "打开文件夹…", true, Some("CmdOrCtrl+Shift+O"))?;
+
+    let mut recent_builder = SubmenuBuilder::new(app, "最近打开");
+    if recent_files.is_empty() {
+        let empty_item = MenuItem::with_id(
+            app,
+            "file.recent.empty",
+            "暂无最近打开的文件",
+            false,
+            None::<&str>,
+        )?;
+        recent_builder = recent_builder.item(&empty_item);
+    } else {
+        for (idx, raw_path) in recent_files.iter().take(10).enumerate() {
+            let label = std::path::Path::new(raw_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_path);
+            let item = MenuItem::with_id(
+                app,
+                format!("file.recent.{idx}"),
+                label,
+                true,
+                None::<&str>,
+            )?;
+            recent_builder = recent_builder.item(&item);
+        }
+    }
+    let clear_recent = MenuItem::with_id(
+        app,
+        "file.clear_recent",
+        "清空最近打开",
+        !recent_files.is_empty(),
+        None::<&str>,
+    )?;
+    let recent_menu = recent_builder.separator().item(&clear_recent).build()?;
+
     let file_close_tab =
         MenuItem::with_id(app, "file.close_tab", "关闭当前标签页", true, Some("CmdOrCtrl+W"))?;
     let file_save = MenuItem::with_id(app, "file.save", "保存", true, Some("CmdOrCtrl+S"))?;
@@ -20,13 +84,12 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         MenuItem::with_id(app, "file.export_pdf", "导出 / 打印 PDF…", true, Some("CmdOrCtrl+P"))?;
     let file_export_html =
         MenuItem::with_id(app, "file.export_html", "导出单文件 HTML…", true, None::<&str>)?;
-    #[cfg(not(target_os = "macos"))]
-    let app_quit = MenuItem::with_id(app, "app.quit", "退出", true, Some("CmdOrCtrl+Q"))?;
 
-    let file_builder = SubmenuBuilder::new(app, "文件")
+    let file_menu = SubmenuBuilder::new(app, "文件")
         .item(&file_new)
         .item(&file_open)
         .item(&file_open_folder)
+        .item(&recent_menu)
         .item(&file_close_tab)
         .separator()
         .item(&file_save)
@@ -34,10 +97,8 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         .item(&file_autosave)
         .separator()
         .item(&file_export_pdf)
-        .item(&file_export_html);
-    #[cfg(not(target_os = "macos"))]
-    let file_builder = file_builder.separator().item(&app_quit);
-    let file_menu = file_builder.build()?;
+        .item(&file_export_html)
+        .build()?;
 
     // 2. 编辑 (Edit)
     let edit_undo = MenuItem::with_id(app, "edit.undo", "撤销", true, Some("CmdOrCtrl+Z"))?;
@@ -50,12 +111,15 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         Some("CmdOrCtrl+Shift+C"),
     )?;
     let edit_find = MenuItem::with_id(app, "edit.find", "查找…", true, Some("CmdOrCtrl+F"))?;
-    #[cfg(target_os = "macos")]
-    let replace_accel = "CmdOrCtrl+Alt+F";
-    #[cfg(not(target_os = "macos"))]
-    let replace_accel = "CmdOrCtrl+H";
     let edit_replace =
-        MenuItem::with_id(app, "edit.replace", "替换…", true, Some(replace_accel))?;
+        MenuItem::with_id(app, "edit.replace", "替换…", true, Some("CmdOrCtrl+Alt+F"))?;
+    let edit_global_search = MenuItem::with_id(
+        app,
+        "edit.global_search",
+        "在文件夹中查找…",
+        true,
+        Some("CmdOrCtrl+Shift+F"),
+    )?;
     let edit_menu = SubmenuBuilder::new(app, "编辑")
         .item(&edit_undo)
         .item(&edit_redo)
@@ -68,6 +132,7 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         .separator()
         .item(&edit_find)
         .item(&edit_replace)
+        .item(&edit_global_search)
         .build()?;
 
     // 3. 段落 (Paragraph)
@@ -84,11 +149,8 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         MenuItem::with_id(app, "para.codeblock", "围栏代码块", true, Some("CmdOrCtrl+Shift+K"))?;
     let para_math =
         MenuItem::with_id(app, "para.mathblock", "公式块", true, Some("CmdOrCtrl+Shift+M"))?;
-    #[cfg(target_os = "macos")]
-    let quote_accel = "CmdOrCtrl+Alt+Q";
-    #[cfg(not(target_os = "macos"))]
-    let quote_accel = "CmdOrCtrl+Shift+Q";
-    let para_quote = MenuItem::with_id(app, "para.quote", "引用块", true, Some(quote_accel))?;
+    let para_quote =
+        MenuItem::with_id(app, "para.quote", "引用块", true, Some("CmdOrCtrl+Alt+Q"))?;
     let para_ul =
         MenuItem::with_id(app, "para.ul", "无序列表", true, Some("CmdOrCtrl+Shift+]"))?;
     let para_ol =
@@ -119,16 +181,12 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         .item(&para_hr)
         .build()?;
 
-    // 4. 格式 (Format — everyday inline formatting)
+    // 4. 格式 (Format)
     let fmt_bold = MenuItem::with_id(app, "fmt.bold", "加粗", true, Some("CmdOrCtrl+B"))?;
     let fmt_italic = MenuItem::with_id(app, "fmt.italic", "斜体", true, Some("CmdOrCtrl+I"))?;
     let fmt_strike =
         MenuItem::with_id(app, "fmt.strike", "删除线", true, Some("Alt+Shift+5"))?;
-    #[cfg(target_os = "macos")]
-    let inline_code_accel = "Ctrl+`";
-    #[cfg(not(target_os = "macos"))]
-    let inline_code_accel = "CmdOrCtrl+`";
-    let fmt_code = MenuItem::with_id(app, "fmt.code", "行内代码", true, Some(inline_code_accel))?;
+    let fmt_code = MenuItem::with_id(app, "fmt.code", "行内代码", true, Some("Ctrl+`"))?;
     let fmt_link = MenuItem::with_id(app, "fmt.link", "超链接…", true, Some("CmdOrCtrl+K"))?;
     let fmt_image =
         MenuItem::with_id(app, "fmt.image", "插入本地图片…", true, Some("CmdOrCtrl+Shift+I"))?;
@@ -153,14 +211,14 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     let view_files = MenuItem::with_id(
         app,
         "view.toggle_folder_panel",
-        "文件列表",
+        "右侧文件夹面板",
         true,
         Some("CmdOrCtrl+Shift+2"),
     )?;
     let view_toggle_sidebar = MenuItem::with_id(
         app,
         "view.toggle_sidebar",
-        "显示 / 隐藏侧边栏",
+        "左侧大纲栏",
         true,
         Some("CmdOrCtrl+Shift+L"),
     )?;
@@ -192,16 +250,10 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     let theme_nord = MenuItem::with_id(app, "theme.nord", "主题：Nord 极光", true, None::<&str>)?;
     let theme_folder =
         MenuItem::with_id(app, "theme.open_folder", "自定义主题目录路径…", true, None::<&str>)?;
-    #[cfg(not(target_os = "macos"))]
-    let help_check_update =
-        MenuItem::with_id(app, "help.check_update", "检查更新…", true, None::<&str>)?;
-    #[cfg(not(target_os = "macos"))]
-    let help_license =
-        MenuItem::with_id(app, "help.license", "输入激活码 / 授权信息…", true, None::<&str>)?;
     let help_shortcuts =
         MenuItem::with_id(app, "help.shortcuts", "快捷键一览…", true, Some("F1"))?;
 
-    let view_builder = SubmenuBuilder::new(app, "视图与主题")
+    let view_menu = SubmenuBuilder::new(app, "视图与主题")
         .item(&view_outline)
         .item(&view_files)
         .item(&view_toggle_sidebar)
@@ -221,60 +273,72 @@ pub fn build_unified_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
         .item(&theme_night)
         .item(&theme_nord)
         .separator()
-        .item(&theme_folder);
-    #[cfg(not(target_os = "macos"))]
-    let view_builder = view_builder.item(&help_check_update).item(&help_license);
-    let view_menu = view_builder.item(&help_shortcuts).build()?;
+        .item(&theme_folder)
+        .item(&help_shortcuts)
+        .build()?;
 
-    #[cfg(target_os = "macos")]
-    {
-        let app_check_update =
-            MenuItem::with_id(app, "help.check_update", "检查更新…", true, None::<&str>)?;
-        let app_license = MenuItem::with_id(
-            app,
-            "help.license",
-            "输入激活码 / 授权信息…",
-            true,
-            None::<&str>,
-        )?;
-        let app_menu_quit =
-            MenuItem::with_id(app, "app.quit", "退出 Typeveil", true, Some("CmdOrCtrl+Q"))?;
-        let app_menu = SubmenuBuilder::new(app, "Typeveil")
-            .item(&PredefinedMenuItem::about(app, Some("关于 Typeveil"), None)?)
-            .item(&app_check_update)
-            .separator()
-            .item(&app_license)
-            .separator()
-            .item(&PredefinedMenuItem::hide(app, Some("隐藏 Typeveil"))?)
-            .item(&PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?)
-            .item(&PredefinedMenuItem::show_all(app, Some("全部显示"))?)
-            .separator()
-            .item(&app_menu_quit)
-            .build()?;
-        let window_menu = SubmenuBuilder::new(app, "窗口")
-            .item(&PredefinedMenuItem::minimize(app, Some("最小化"))?)
-            .item(&PredefinedMenuItem::maximize(app, Some("缩放"))?)
-            .separator()
-            .item(&PredefinedMenuItem::fullscreen(app, Some("切换全屏"))?)
-            .build()?;
-        return Menu::with_items(
-            app,
-            &[
-                &app_menu,
-                &file_menu,
-                &edit_menu,
-                &para_menu,
-                &fmt_menu,
-                &view_menu,
-                &window_menu,
-            ],
-        );
-    }
+    let app_check_update =
+        MenuItem::with_id(app, "help.check_update", "检查更新…", true, None::<&str>)?;
+    let app_license = MenuItem::with_id(
+        app,
+        "help.license",
+        "输入激活码 / 授权信息…",
+        true,
+        None::<&str>,
+    )?;
+    let app_menu_quit =
+        MenuItem::with_id(app, "app.quit", "退出 Typeveil", true, Some("CmdOrCtrl+Q"))?;
+    let app_menu = SubmenuBuilder::new(app, "Typeveil")
+        .item(&PredefinedMenuItem::about(app, Some("关于 Typeveil"), None)?)
+        .item(&app_check_update)
+        .separator()
+        .item(&app_license)
+        .separator()
+        .item(&PredefinedMenuItem::hide(app, Some("隐藏 Typeveil"))?)
+        .item(&PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?)
+        .item(&PredefinedMenuItem::show_all(app, Some("全部显示"))?)
+        .separator()
+        .item(&app_menu_quit)
+        .build()?;
+    let window_menu = SubmenuBuilder::new(app, "窗口")
+        .item(&PredefinedMenuItem::minimize(app, Some("最小化"))?)
+        .item(&PredefinedMenuItem::maximize(app, Some("缩放"))?)
+        .separator()
+        .item(&PredefinedMenuItem::fullscreen(app, Some("切换全屏"))?)
+        .build()?;
 
-    #[cfg(not(target_os = "macos"))]
-    Menu::with_items(app, &[&file_menu, &edit_menu, &para_menu, &fmt_menu, &view_menu])
+    Menu::with_items(
+        app,
+        &[
+            &app_menu,
+            &file_menu,
+            &edit_menu,
+            &para_menu,
+            &fmt_menu,
+            &view_menu,
+            &window_menu,
+        ],
+    )
 }
 
+#[cfg(target_os = "macos")]
+pub fn sync_macos_recent_menu(app: &AppHandle, recent_files: &[String]) {
+    if let Some(state) = app.try_state::<MacRecentMenuState>() {
+        state.replace(recent_files.to_vec());
+    }
+    let app_clone = app.clone();
+    let list = recent_files.to_vec();
+    let _ = app.run_on_main_thread(move || {
+        if let Ok(menu) = build_macos_menu(&app_clone, &list) {
+            let _ = app_clone.set_menu(menu);
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sync_macos_recent_menu(_app: &AppHandle, _recent_files: &[String]) {}
+
+#[cfg(target_os = "macos")]
 pub fn bind_menu_events<R: Runtime>(app: &AppHandle<R>) {
     app.on_menu_event(|app_handle, event| {
         let id = event.id().as_ref();
@@ -282,8 +346,23 @@ pub fn bind_menu_events<R: Runtime>(app: &AppHandle<R>) {
             crate::window_setup::request_graceful_app_quit(app_handle);
             return;
         }
+        if let Some(idx_str) = id.strip_prefix("file.recent.") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                let target = app_handle
+                    .try_state::<MacRecentMenuState>()
+                    .and_then(|st| st.get(idx));
+                if let Some(path) = target {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        if !win.is_visible().unwrap_or(true) {
+                            crate::window_setup::reveal_main_window(&win);
+                        }
+                        let _ = win.emit("app://open-recent-path", path);
+                    }
+                }
+            }
+            return;
+        }
         if let Some(win) = app_handle.get_webview_window("main") {
-            #[cfg(target_os = "macos")]
             if !win.is_visible().unwrap_or(true) {
                 if id == "file.close_tab" {
                     return;
@@ -297,9 +376,4 @@ pub fn bind_menu_events<R: Runtime>(app: &AppHandle<R>) {
             let _ = win.emit("app://menu-action", id.to_string());
         }
     });
-}
-
-#[tauri::command]
-pub fn popup_app_menu(window: Window, menu_state: State<'_, AppMenuState<tauri::Wry>>) -> Result<(), String> {
-    window.popup_menu(&menu_state.0).map_err(|e| e.to_string())
 }

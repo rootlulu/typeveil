@@ -5,6 +5,7 @@ import { isInTable, selectedRect } from '@milkdown/kit/prose/tables';
 import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
 import { $command, $inputRule, $nodeSchema, $remark, $view } from '@milkdown/kit/utils';
 import remarkMath from 'remark-math';
+import { isMacPlatform } from '../bridge/tauri-api';
 import type { ImeAndInputGuard } from './ime-guard';
 
 let katexPromise: Promise<typeof import('katex')> | null = null;
@@ -341,13 +342,12 @@ class MathInlineNodeView implements NodeView {
         }
         return;
       }
-      if (e.key === 'Enter' && !this.imeGuard.isComposing) {
+      if (e.key === 'Enter' && !e.isComposing && !this.imeGuard.isComposing) {
         e.preventDefault();
         this.commitDraft(true);
-      } else if (e.key === 'Escape') {
+      } else if (e.key === 'Escape' && !e.isComposing && !this.imeGuard.isComposing) {
         e.preventDefault();
-        this.draftDirty = false;
-        this.closeInlineEditor(true);
+        this.commitDraft(true);
       }
     });
 
@@ -501,7 +501,7 @@ class MathBlockNodeView implements NodeView {
 
     const badge = document.createElement('div');
     badge.className = 'typeveil-math-block-header';
-    badge.textContent = '$$ LaTeX 公式块 (Ctrl/Cmd+Enter 完成)';
+    badge.textContent = `$$ LaTeX 公式块 (${isMacPlatform() ? '⌘' : 'Ctrl'}+Enter 或 Esc 完成)`;
 
     this.textarea = document.createElement('textarea');
     this.textarea.className = 'typeveil-math-block-textarea';
@@ -554,8 +554,8 @@ class MathBlockNodeView implements NodeView {
         return;
       }
       if ((e.key === 'Enter' && (e.metaKey || e.ctrlKey)) || e.key === 'Escape') {
-        e.preventDefault();
-        if (!this.imeGuard.isComposing) {
+        if (!e.isComposing && !this.imeGuard.isComposing) {
+          e.preventDefault();
           this.commitDraft();
           this.exitEditMode(true);
         }

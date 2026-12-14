@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { isMacPlatform } from '../bridge/tauri-api';
 import type { TocHeading } from '../store/doc-session';
 import { IconChevronRight, IconFoldVertical } from './Icons';
 
@@ -155,7 +156,9 @@ export const Sidebar = memo(function Sidebar({
         {toc.length === 0 ? (
           <div className="sidebar-empty">
             <p>暂无标题大纲</p>
-            <span className="sidebar-hint-sub">输入 # 标题 或按 Ctrl+1 生成目录</span>
+            <span className="sidebar-hint-sub">
+              输入 # 标题 或按 {isMacPlatform() ? '⌘1' : 'Ctrl+1'} 生成目录
+            </span>
           </div>
         ) : (
           <ul className={`toc-list ${showFoldGutter ? 'has-fold' : 'flat-toc'}`} data-testid="toc-list">

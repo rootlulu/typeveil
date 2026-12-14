@@ -1,6 +1,6 @@
 import type { MarkType } from '@milkdown/kit/prose/model';
 import type { EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
-import { desktopApi } from '../bridge/tauri-api';
+import { desktopApi, isMacPlatform } from '../bridge/tauri-api';
 import { sanitizeHtmlHref } from './html-sanitizer';
 
 function sanitizeEditableLinkHref(raw: string): string | null {
@@ -64,6 +64,9 @@ export class InlineLinkPopover {
     applyBtn.textContent = '确定';
     applyBtn.addEventListener('mousedown', (e) => {
       e.preventDefault();
+    });
+    applyBtn.addEventListener('click', (e) => {
+      e.preventDefault();
       this.commitHref(true);
     });
 
@@ -71,9 +74,12 @@ export class InlineLinkPopover {
     this.openBtn.type = 'button';
     this.openBtn.className = 'typeveil-link-popover-icon-btn';
     this.openBtn.setAttribute('data-testid', 'link-popover-open');
-    this.openBtn.title = '在默认浏览器中打开链接 (Ctrl/Cmd+点击)';
+    this.openBtn.title = `在默认浏览器中打开链接 (${isMacPlatform() ? '⌘' : 'Ctrl'}+点击)`;
     this.openBtn.textContent = '↗';
     this.openBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+    this.openBtn.addEventListener('click', (e) => {
       e.preventDefault();
       const href = this.input.value.trim();
       if (/^https?:\/\//i.test(href)) {
@@ -88,6 +94,9 @@ export class InlineLinkPopover {
     unlinkBtn.title = '取消超链接';
     unlinkBtn.textContent = '✕';
     unlinkBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+    unlinkBtn.addEventListener('click', (e) => {
       e.preventDefault();
       this.removeLink();
     });

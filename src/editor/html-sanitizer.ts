@@ -157,6 +157,7 @@ const SAFE_SCOPE_VALUES = new Set(['row', 'col', 'rowgroup', 'colgroup']);
 const SAFE_DIR_VALUES = new Set(['ltr', 'rtl', 'auto']);
 
 export type SanitizedHtmlKind = 'render' | 'fragment' | 'truncated';
+export type HtmlTruncationReason = 'size' | 'depth' | 'nodes';
 
 export interface SanitizedHtmlResult {
   kind: SanitizedHtmlKind;
@@ -164,6 +165,7 @@ export interface SanitizedHtmlResult {
   fragment: DocumentFragment;
   nodeCount: number;
   badgeLabel: string;
+  truncationReason?: HtmlTruncationReason;
 }
 
 /**
@@ -340,14 +342,21 @@ export function sanitizeRawHtml(
   const maxDepth = limits?.maxDepth ?? HTML_SANITIZER_MAX_DEPTH;
   const maxNodes = limits?.maxNodes ?? HTML_SANITIZER_MAX_NODES;
   const emptyFragment = doc.createDocumentFragment();
+  if (rawHtml.length > HTML_SANITIZER_MAX_RAW_LENGTH) {
+    return {
+      kind: 'truncated',
+      isBlock: true,
+      fragment: emptyFragment,
+      nodeCount: 0,
+      badgeLabel: makeBadgeLabel(rawHtml.slice(0, 128)),
+      truncationReason: 'size',
+    };
+  }
   const trimmed = rawHtml.trim();
   const badgeLabel = makeBadgeLabel(rawHtml);
 
   if (!trimmed) {
     return { kind: 'fragment', isBlock: false, fragment: emptyFragment, nodeCount: 0, badgeLabel };
-  }
-  if (rawHtml.length > HTML_SANITIZER_MAX_RAW_LENGTH) {
-    return { kind: 'truncated', isBlock: true, fragment: emptyFragment, nodeCount: 0, badgeLabel };
   }
 
   // Standalone non-void opening/closing tag (e.g. remark splits `<kbd>Ctrl</kbd>` into `<kbd>`, `Ctrl`, `</kbd>`).
@@ -377,26 +386,26 @@ export function sanitizeRawHtml(
 
   const out = doc.createDocumentFragment();
   let nodeCount = 0;
-  let truncated = false;
+  let truncationReason: HtmlTruncationReason | undefined;
   let hasBlock = false;
   let hasRenderableContent = false;
 
   const visitChildren = (sourceParent: Node, targetParent: Node, depth: number): void => {
-    if (truncated) return;
+    if (truncationReason) return;
     if (depth > maxDepth) {
-      truncated = true;
+      truncationReason = 'depth';
       return;
     }
 
     for (const child of Array.from(sourceParent.childNodes)) {
-      if (truncated) return;
+      if (truncationReason) return;
 
       if (child.nodeType === 3) {
         const text = child.nodeValue ?? '';
         if (!text) continue;
         nodeCount++;
         if (nodeCount > maxNodes) {
-          truncated = true;
+          truncationReason = 'nodes';
           return;
         }
         if (text.trim().length > 0) {
@@ -429,7 +438,7 @@ export function sanitizeRawHtml(
 
       nodeCount++;
       if (nodeCount > maxNodes) {
-        truncated = true;
+        truncationReason = 'nodes';
         return;
       }
 
@@ -447,7 +456,7 @@ export function sanitizeRawHtml(
       }
 
       visitChildren(el, cleanEl, depth + 1);
-      if (truncated) return;
+      if (truncationReason) return;
 
       // Skip empty `<img>` whose `src` was rejected and has no `alt`.
       if (tag === 'img' && !cleanEl.hasAttribute('src') && !cleanEl.hasAttribute('alt')) {
@@ -460,13 +469,14 @@ export function sanitizeRawHtml(
 
   visitChildren(tpl.content, out, 0);
 
-  if (truncated) {
+  if (truncationReason) {
     return {
       kind: 'truncated',
       isBlock: true,
       fragment: doc.createDocumentFragment(),
       nodeCount,
       badgeLabel,
+      truncationReason,
     };
   }
 

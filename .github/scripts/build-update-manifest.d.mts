@@ -17,10 +17,12 @@ export interface LatestManifest {
 }
 
 export function normalizeVersion(rawVersion: string): string;
+export function isPrereleaseVersion(rawVersion: string): boolean;
 export function compareSemver(rawA: string, rawB: string): number;
 export function verifyVersionConsistency(params: {
   packageVersion: string;
   cargoTomlText: string;
+  licenseCoreCargoTomlText?: string;
   tauriConfVersion: string;
   expectedTag?: string | null;
 }): string;
