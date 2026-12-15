@@ -30,11 +30,14 @@ export class InlineLinkPopover {
   private openBtn: HTMLButtonElement;
   private hostContainer: HTMLElement;
   private activeRange: { from: number; to: number } | null = null;
+  private activeLinkKey: string | null = null;
+  private dismissedLinkKey: string | null = null;
   private initialHref = '';
   private initialTitle: string | null = null;
   private view: ProseEditorView | null = null;
   private linkType: MarkType | null = null;
   private onOutsideDown: (e: MouseEvent) => void;
+  private onWindowKeyDown: (e: KeyboardEvent) => void;
   private onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
   private draftToken = Symbol('link-popover-draft');
   private reportedDraftDirty = false;
@@ -114,6 +117,8 @@ export class InlineLinkPopover {
         this.commitHref(true);
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        this.dismissedLinkKey = this.activeLinkKey;
         this.hide();
         this.view?.focus();
       }
@@ -132,7 +137,21 @@ export class InlineLinkPopover {
         }
       }
     };
+    this.onWindowKeyDown = (e: KeyboardEvent) => {
+      if (this.el.hidden || e.defaultPrevented || e.key !== 'Escape' || e.isComposing || e.keyCode === 229) {
+        return;
+      }
+      if (document.activeElement === this.input) return;
+      if (document.querySelector('.modal-backdrop')) return;
+      if (!this.view?.hasFocus() && !this.el.contains(document.activeElement)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.dismissedLinkKey = this.activeLinkKey;
+      this.hide();
+      this.view?.focus();
+    };
     window.addEventListener('mousedown', this.onOutsideDown, true);
+    window.addEventListener('keydown', this.onWindowKeyDown, true);
   }
 
   inspectSelection(view: ProseEditorView, linkType: MarkType, focusInput = false): void {
@@ -146,8 +165,10 @@ export class InlineLinkPopover {
     }
 
     const $pos = state.doc.resolve(from);
-    const mark = $pos.marks().find((m) => m.type === linkType);
+    const activeMarks = state.storedMarks ?? $pos.marks();
+    const mark = activeMarks.find((m) => m.type === linkType);
     if (!mark) {
+      this.dismissedLinkKey = null;
       this.hide();
       return;
     }
@@ -168,8 +189,9 @@ export class InlineLinkPopover {
       offset += child.nodeSize;
     });
 
-    let activeIdx = segs.findIndex((s) => s.sameLink && s.from <= from && from <= s.to);
+    const activeIdx = segs.findIndex((s) => s.sameLink && s.from <= from && from <= s.to);
     if (activeIdx < 0) {
+      this.dismissedLinkKey = null;
       this.hide();
       return;
     }
@@ -178,21 +200,50 @@ export class InlineLinkPopover {
     let endIdx = activeIdx;
     while (endIdx + 1 < segs.length && segs[endIdx + 1].sameLink) endIdx++;
 
-    this.activeRange = { from: segs[startIdx].from, to: segs[endIdx].to };
-    this.initialHref = targetHref;
-    this.initialTitle = typeof mark.attrs.title === 'string' ? mark.attrs.title : null;
-    this.input.value = targetHref;
-    this.openBtn.disabled = !/^https?:\/\//i.test(targetHref);
-    this.setDraftDirty(false);
+    const rangeFrom = segs[startIdx].from;
+    const rangeTo = segs[endIdx].to;
+    const linkKey = `${rangeFrom}:${rangeTo}:${targetHref}`;
+
+    if (focusInput) {
+      this.dismissedLinkKey = null;
+    } else if (this.dismissedLinkKey === linkKey) {
+      this.hide();
+      return;
+    } else if (this.dismissedLinkKey && this.dismissedLinkKey !== linkKey) {
+      this.dismissedLinkKey = null;
+    }
+
+    const preserveDraft =
+      !this.el.hidden &&
+      !focusInput &&
+      this.activeLinkKey === linkKey &&
+      (document.activeElement === this.input || this.reportedDraftDirty);
+
+    this.activeRange = { from: rangeFrom, to: rangeTo };
+    this.activeLinkKey = linkKey;
+    if (!preserveDraft) {
+      this.initialHref = targetHref;
+      this.initialTitle = typeof mark.attrs.title === 'string' ? mark.attrs.title : null;
+      this.input.value = targetHref;
+      this.openBtn.disabled = !/^https?:\/\//i.test(targetHref);
+      this.setDraftDirty(false);
+    }
 
     const coords = view.coordsAtPos(from);
     const hostRect = this.hostContainer.getBoundingClientRect();
-    const popoverWidth = 340;
-    const rawLeft = coords.left - hostRect.left;
-    const maxLeft = Math.max(16, hostRect.width - popoverWidth - 16);
-    this.el.style.top = `${coords.bottom - hostRect.top + 6}px`;
-    this.el.style.left = `${Math.max(16, Math.min(rawLeft, maxLeft))}px`;
     this.el.hidden = false;
+    const popoverWidth = this.el.offsetWidth || 340;
+    const popoverHeight = this.el.offsetHeight || 36;
+    const rawLeft = coords.left - hostRect.left;
+    const maxLeft = Math.max(8, hostRect.width - popoverWidth - 8);
+    const openUp =
+      coords.bottom + popoverHeight + 12 > window.innerHeight &&
+      coords.top - popoverHeight - 12 > 0;
+    const topPx = openUp
+      ? Math.max(4, coords.top - hostRect.top - popoverHeight - 6)
+      : coords.bottom - hostRect.top + 6;
+    this.el.style.top = `${topPx}px`;
+    this.el.style.left = `${Math.max(8, Math.min(rawLeft, maxLeft))}px`;
     if (focusInput) {
       this.input.focus();
       this.input.select();
@@ -282,6 +333,7 @@ export class InlineLinkPopover {
   hide(): void {
     this.el.hidden = true;
     this.activeRange = null;
+    this.activeLinkKey = null;
     this.initialTitle = null;
     this.setDraftDirty(false);
   }
@@ -289,10 +341,13 @@ export class InlineLinkPopover {
   destroy(): void {
     this.setDraftDirty(false);
     window.removeEventListener('mousedown', this.onOutsideDown, true);
+    window.removeEventListener('keydown', this.onWindowKeyDown, true);
     this.el.remove();
     this.view = null;
     this.linkType = null;
     this.activeRange = null;
+    this.activeLinkKey = null;
+    this.dismissedLinkKey = null;
     this.initialTitle = null;
   }
 }

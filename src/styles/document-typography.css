@@ -31,7 +31,7 @@ body.exported-paper *::after {
 
 @media (max-width: 720px) {
   .paper-column {
-    padding: 20px 22px 96px;
+    padding: 24px 22px 96px;
   }
 }
 

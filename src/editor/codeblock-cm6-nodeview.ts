@@ -8,7 +8,7 @@ import {
   keymap,
 } from '@codemirror/view';
 import type { Node as ProseNode } from '@milkdown/kit/prose/model';
-import { Selection, TextSelection } from '@milkdown/kit/prose/state';
+import { TextSelection } from '@milkdown/kit/prose/state';
 import type {
   Decoration as PmDecoration,
   DecorationSource,
@@ -16,6 +16,7 @@ import type {
   NodeView,
 } from '@milkdown/kit/prose/view';
 import { desktopApi } from '../bridge/tauri-api';
+import { escapeBlockBoundary } from './block-escape';
 import { COMMON_EDITOR_CONTENT_ATTRS, minimalCmBaseTheme, typeveilSyntaxHighlight } from './cm6-theme';
 import { renderMermaidDiagram } from './mermaid-renderer';
 
@@ -144,9 +145,6 @@ export class CodeBlockCm6NodeView implements NodeView {
       e.stopPropagation();
     });
 
-    const topToolbar = document.createElement('div');
-    topToolbar.className = 'typeveil-codeblock-toptools';
-
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'typeveil-codeblock-copy-btn';
@@ -169,7 +167,6 @@ export class CodeBlockCm6NodeView implements NodeView {
         })
         .catch(() => {});
     });
-    topToolbar.appendChild(copyBtn);
 
     const footer = document.createElement('div');
     footer.className = 'typeveil-codeblock-footer';
@@ -364,8 +361,8 @@ export class CodeBlockCm6NodeView implements NodeView {
     });
 
     langWrap.append(this.langInput, this.langClearBtn);
-    footer.append(langWrap, this.langMenu);
-    this.dom.append(topToolbar, this.editorMount, this.printPre, this.mermaidPreview, footer);
+    footer.append(copyBtn, langWrap, this.langMenu);
+    this.dom.append(this.editorMount, this.printPre, this.mermaidPreview, footer);
 
     this.cm = new EditorView({
       parent: this.editorMount,
@@ -705,31 +702,28 @@ export class CodeBlockCm6NodeView implements NodeView {
 
     const pos = this.getPos();
     if (typeof pos !== 'number') return false;
-    const targetPos = atStart ? pos : pos + this.node.nodeSize;
-    const nearSel = Selection.near(this.view.state.doc.resolve(targetPos), atStart ? -1 : 1);
-    this.view.dispatch(this.view.state.tr.setSelection(nearSel).scrollIntoView());
-    this.view.focus();
-    return true;
+    return escapeBlockBoundary(
+      this.view,
+      pos,
+      atStart ? 'before' : 'after',
+      'arrow',
+      dir === 'down',
+    );
   }
 
   private exitCodeBlockBelow(insertParagraph: boolean): boolean {
     const pos = this.getPos();
     if (typeof pos !== 'number') return false;
-    const after = pos + this.node.nodeSize;
     if (insertParagraph) {
+      const after = pos + this.node.nodeSize;
       const pNode = this.view.state.schema.nodes.paragraph.create();
       const tr = this.view.state.tr.insert(after, pNode);
       tr.setSelection(TextSelection.create(tr.doc, after + 1));
       this.view.dispatch(tr.scrollIntoView());
-    } else {
-      const nearSel = Selection.near(
-        this.view.state.doc.resolve(Math.min(after, this.view.state.doc.content.size)),
-        1,
-      );
-      this.view.dispatch(this.view.state.tr.setSelection(nearSel).scrollIntoView());
+      this.view.focus();
+      return true;
     }
-    this.view.focus();
-    return true;
+    return escapeBlockBoundary(this.view, pos, 'after', 'exit', true);
   }
 
   update(

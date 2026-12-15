@@ -281,12 +281,20 @@ export class TableFloatingToolbar {
 
     const hostRect = this.hostContainer.getBoundingClientRect();
     const tableRect = tableEl.getBoundingClientRect();
-    const topPx = Math.max(4, tableRect.top - hostRect.top - 32);
-    const rightPx = Math.max(16, hostRect.right - tableRect.right);
+    this.el.hidden = false;
+
+    const toolbarWidth = this.el.offsetWidth || 300;
+    const toolbarHeight = this.el.offsetHeight || 28;
+    const maxRight = Math.max(8, hostRect.width - toolbarWidth - 8);
+    const rawRight = Math.max(8, hostRect.right - tableRect.right);
+    const rightPx = Math.min(rawRight, maxRight);
+
+    const rawTop = tableRect.top - hostRect.top - toolbarHeight - 4;
+    const belowFits = tableRect.bottom + toolbarHeight + 8 <= window.innerHeight;
+    const topPx = rawTop < 4 && belowFits ? tableRect.bottom - hostRect.top + 4 : Math.max(4, rawTop);
 
     this.el.style.top = `${topPx}px`;
     this.el.style.right = `${rightPx}px`;
-    this.el.hidden = false;
   }
 
   runQuickAction(

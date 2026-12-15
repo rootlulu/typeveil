@@ -140,7 +140,7 @@ export class HeadingLevelPicker {
   syncPosition(view: EditorView): void {
     this.currentView = view;
     const { $from } = view.state.selection;
-    if ($from.parent.type.name !== 'heading') {
+    if ($from.parent.type.name !== 'heading' || $from.depth !== 1) {
       this.currentHeadingPos = null;
       this.currentLevel = 0;
       this.closeMenu();
@@ -163,7 +163,12 @@ export class HeadingLevelPicker {
 
     const hostRect = this.host.getBoundingClientRect();
     const headRect = domNode.getBoundingClientRect();
-    const top = Math.max(4, headRect.top - hostRect.top + Math.max(0, (headRect.height - 22) / 2 - 2));
+    const computedLineHeight = parseFloat(getComputedStyle(domNode).lineHeight);
+    const firstLineHeight =
+      Number.isFinite(computedLineHeight) && computedLineHeight > 0
+        ? Math.min(computedLineHeight, headRect.height)
+        : headRect.height;
+    const top = Math.max(4, headRect.top - hostRect.top + Math.max(0, (firstLineHeight - 21) / 2));
     this.wrap.style.top = `${Math.round(top)}px`;
     this.wrap.hidden = false;
   }

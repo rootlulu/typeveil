@@ -2,6 +2,7 @@ import type { Node as ProseNode } from '@milkdown/kit/prose/model';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
 import { desktopApi, isMacPlatform } from '../bridge/tauri-api';
+import { escapeBlockBoundary } from './block-escape';
 import { sanitizeRawHtml, type SanitizedHtmlKind } from './html-sanitizer';
 import type { ImeAndInputGuard } from './ime-guard';
 import type { MathDraftRegistry } from './math-plugin';
@@ -403,14 +404,9 @@ export class SafeHtmlNodeView implements NodeView {
 
     if (focusEditor && !this.destroyed) {
       const pos = this.getPos();
-      if (typeof pos === 'number') {
-        const after = Math.min(pos + this.node.nodeSize, this.view.state.doc.content.size);
-        const tr = this.view.state.tr.setSelection(
-          TextSelection.near(this.view.state.doc.resolve(after), 1),
-        );
-        this.view.dispatch(tr.scrollIntoView());
+      if (typeof pos !== 'number' || !escapeBlockBoundary(this.view, pos, 'after', 'exit', false)) {
+        this.view.focus();
       }
-      this.view.focus();
     }
   }
 

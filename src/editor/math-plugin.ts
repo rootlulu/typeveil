@@ -1,12 +1,15 @@
 import { InputRule } from '@milkdown/kit/prose/inputrules';
 import type { Node as ProseNode } from '@milkdown/kit/prose/model';
-import { NodeSelection, TextSelection } from '@milkdown/kit/prose/state';
+import { NodeSelection, Plugin, PluginKey, TextSelection } from '@milkdown/kit/prose/state';
 import { isInTable, selectedRect } from '@milkdown/kit/prose/tables';
 import type { EditorView as ProseEditorView, NodeView } from '@milkdown/kit/prose/view';
-import { $command, $inputRule, $nodeSchema, $remark, $view } from '@milkdown/kit/utils';
+import { $command, $inputRule, $nodeSchema, $prose, $remark, $view } from '@milkdown/kit/utils';
 import remarkMath from 'remark-math';
 import { isMacPlatform } from '../bridge/tauri-api';
+import { escapeBlockBoundary } from './block-escape';
 import type { ImeAndInputGuard } from './ime-guard';
+
+const mathPrevHeadKey = new PluginKey<number>('typeveilMathPrevHead');
 
 let katexPromise: Promise<typeof import('katex')> | null = null;
 
@@ -269,7 +272,15 @@ class MathInlineNodeView implements NodeView {
     this.dom.addEventListener('mousedown', (e) => {
       if (this.inputEl) return;
       e.preventDefault();
-      this.openInlineEditor();
+      // Open first so input.focus() synchronously blurs any previously edited formula at top-level
+      // before clearing stale NodeSelection (avoids re-entrant view.dispatch inside updateStateInner).
+      this.openInlineEditor('select');
+      const pos = this.getPos();
+      if (typeof pos === 'number' && this.view.state.selection instanceof NodeSelection) {
+        this.view.dispatch(
+          this.view.state.tr.setSelection(TextSelection.create(this.view.state.doc, pos)),
+        );
+      }
     });
 
     this.unregisterDraft = draftRegistry.register(() => {
@@ -303,7 +314,7 @@ class MathInlineNodeView implements NodeView {
     }
   }
 
-  private openInlineEditor(): void {
+  private openInlineEditor(caretMode: 'select' | 'start' | 'end' = 'select'): void {
     if (this.destroyed || this.inputEl) return;
     const input = document.createElement('input');
     input.type = 'text';
@@ -313,27 +324,32 @@ class MathInlineNodeView implements NodeView {
     input.spellcheck = false;
     this.inputEl = input;
     this.draftDirty = false;
+    this.draftOwnerNode = null;
     this.dom.classList.add('editing');
     this.dom.insertBefore(input, this.previewSpan);
 
     input.addEventListener('input', () => {
-      if (!this.draftDirty) {
+      const modified = input.value !== String(this.node.attrs.value || '');
+      if (modified && !this.draftDirty) {
         this.draftDirty = true;
         this.draftOwnerNode = this.node;
+      } else if (!modified && this.draftDirty) {
+        this.draftDirty = false;
+        this.draftOwnerNode = null;
       }
-      this.setReportedDraftDirty(true);
+      this.setReportedDraftDirty(modified);
       void this.renderFormula(input.value);
-      this.imeGuard.runWhenSettled(() => {
-        this.commitDraft(false);
-      });
     });
 
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Backspace' && input.value === '' && !this.imeGuard.isComposing) {
+      if (e.isComposing || e.keyCode === 229 || this.imeGuard.isComposing) return;
+      if (e.key === 'Backspace' && input.value === '') {
         e.preventDefault();
+        e.stopPropagation();
         const pos = this.getPos();
         this.draftDirty = false;
-        this.closeInlineEditor(false);
+        this.draftOwnerNode = null;
+        this.closeInlineEditor(null);
         if (typeof pos === 'number') {
           const tr = this.view.state.tr.delete(pos, pos + this.node.nodeSize);
           tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(pos, tr.doc.content.size))));
@@ -342,11 +358,34 @@ class MathInlineNodeView implements NodeView {
         }
         return;
       }
-      if (e.key === 'Enter' && !e.isComposing && !this.imeGuard.isComposing) {
+      const noMods = !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+      if (
+        noMods &&
+        e.key === 'ArrowLeft' &&
+        input.selectionStart === 0 &&
+        input.selectionEnd === 0
+      ) {
         e.preventDefault();
-        this.commitDraft(true);
-      } else if (e.key === 'Escape' && !e.isComposing && !this.imeGuard.isComposing) {
+        e.stopPropagation();
+        this.commitDraft(false);
+        this.closeInlineEditor('before');
+        return;
+      }
+      if (
+        noMods &&
+        e.key === 'ArrowRight' &&
+        input.selectionStart === input.value.length &&
+        input.selectionEnd === input.value.length
+      ) {
         e.preventDefault();
+        e.stopPropagation();
+        this.commitDraft(false);
+        this.closeInlineEditor('after');
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         this.commitDraft(true);
       }
     });
@@ -355,17 +394,22 @@ class MathInlineNodeView implements NodeView {
       if (this.destroyed) return;
       this.imeGuard.runWhenSettled(() => {
         this.commitDraft(false);
-        this.closeInlineEditor(false);
+        this.closeInlineEditor(null);
       });
     });
 
     input.focus();
-    input.select();
+    if (caretMode === 'select') {
+      input.select();
+    } else {
+      const caretOffset = caretMode === 'start' ? 0 : input.value.length;
+      input.setSelectionRange(caretOffset, caretOffset);
+    }
   }
 
   private commitDraft(restoreEditorFocus: boolean): void {
     if (this.destroyed || !this.inputEl || !this.draftDirty) {
-      if (restoreEditorFocus) this.closeInlineEditor(true);
+      if (restoreEditorFocus) this.closeInlineEditor('after');
       return;
     }
     const nextVal = this.inputEl.value;
@@ -391,26 +435,48 @@ class MathInlineNodeView implements NodeView {
     }
     this.setReportedDraftDirty(false);
     if (restoreEditorFocus) {
-      this.closeInlineEditor(true);
+      this.closeInlineEditor('after');
     }
   }
 
-  private closeInlineEditor(focusEditor: boolean): void {
-    if (!this.inputEl) return;
-    this.setReportedDraftDirty(false);
-    this.inputEl.remove();
+  private closeInlineEditor(focusSide: 'before' | 'after' | null): void {
+    const input = this.inputEl;
+    if (!input) return;
+    // Clear inputEl before removing from DOM so synchronous blur triggered by remove() cannot re-enter.
     this.inputEl = null;
+    this.setReportedDraftDirty(false);
+    input.remove();
     this.dom.classList.remove('editing');
     void this.renderFormula(String(this.node.attrs.value || ''));
-    if (focusEditor && !this.destroyed) {
+    if (focusSide && !this.destroyed) {
       const pos = this.getPos();
       if (typeof pos === 'number') {
-        const after = Math.min(pos + this.node.nodeSize, this.view.state.doc.content.size);
+        const target =
+          focusSide === 'before'
+            ? pos
+            : Math.min(pos + this.node.nodeSize, this.view.state.doc.content.size);
         this.view.dispatch(
-          this.view.state.tr.setSelection(TextSelection.near(this.view.state.doc.resolve(after))),
+          this.view.state.tr.setSelection(TextSelection.create(this.view.state.doc, target)),
         );
       }
       this.view.focus();
+    }
+  }
+
+  selectNode(): void {
+    if (!this.destroyed && !this.inputEl && this.view.hasFocus()) {
+      const pos = this.getPos();
+      const prevHead = mathPrevHeadKey.getState(this.view.state);
+      const caretMode =
+        typeof pos === 'number' && typeof prevHead === 'number' && prevHead <= pos ? 'start' : 'end';
+      this.openInlineEditor(caretMode);
+    }
+  }
+
+  deselectNode(): void {
+    if (!this.destroyed && this.inputEl) {
+      this.commitDraft(false);
+      this.closeInlineEditor(null);
     }
   }
 
@@ -524,24 +590,29 @@ class MathBlockNodeView implements NodeView {
     });
 
     this.textarea.addEventListener('input', () => {
-      if (!this.draftDirty) {
+      const modified = this.textarea.value !== String(this.node.attrs.value || '');
+      if (modified && !this.draftDirty) {
         this.draftDirty = true;
         this.draftOwnerNode = this.node;
+      } else if (!modified && this.draftDirty) {
+        this.draftDirty = false;
+        this.draftOwnerNode = null;
       }
-      this.setReportedDraftDirty(true);
+      this.setReportedDraftDirty(modified);
       this.textarea.rows = Math.max(2, this.textarea.value.split('\n').length);
       void this.renderPreview(this.textarea.value);
-      this.imeGuard.runWhenSettled(() => {
-        this.commitDraft();
-      });
     });
 
     this.textarea.addEventListener('keydown', (e) => {
-      if (e.key === 'Backspace' && this.textarea.value === '' && !this.imeGuard.isComposing) {
+      if (e.isComposing || e.keyCode === 229 || this.imeGuard.isComposing) return;
+      if (e.key === 'Backspace' && this.textarea.value === '') {
         e.preventDefault();
+        e.stopPropagation();
         const pos = this.getPos();
         this.draftDirty = false;
+        this.draftOwnerNode = null;
         this.editing = false;
+        this.setReportedDraftDirty(false);
         if (typeof pos === 'number') {
           const pType = this.view.state.schema.nodes.paragraph;
           const tr = pType
@@ -553,12 +624,47 @@ class MathBlockNodeView implements NodeView {
         }
         return;
       }
-      if ((e.key === 'Enter' && (e.metaKey || e.ctrlKey)) || e.key === 'Escape') {
-        if (!e.isComposing && !this.imeGuard.isComposing) {
+      const noMods = !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+      const selStart = this.textarea.selectionStart;
+      const selEnd = this.textarea.selectionEnd;
+      if (
+        noMods &&
+        e.key === 'ArrowUp' &&
+        selStart === selEnd &&
+        !this.textarea.value.slice(0, selStart).includes('\n')
+      ) {
+        const pos = this.getPos();
+        if (typeof pos === 'number') {
           e.preventDefault();
+          e.stopPropagation();
           this.commitDraft();
-          this.exitEditMode(true);
+          if (escapeBlockBoundary(this.view, pos, 'before', 'arrow', false)) {
+            this.exitEditMode(false);
+          }
         }
+        return;
+      }
+      if (
+        noMods &&
+        e.key === 'ArrowDown' &&
+        selStart === selEnd &&
+        !this.textarea.value.slice(selEnd).includes('\n')
+      ) {
+        const pos = this.getPos();
+        if (typeof pos === 'number') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.commitDraft();
+          this.exitEditMode(false);
+          escapeBlockBoundary(this.view, pos, 'after', 'arrow', true);
+        }
+        return;
+      }
+      if ((e.key === 'Enter' && (e.metaKey || e.ctrlKey)) || e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.commitDraft();
+        this.exitEditMode(true);
       }
     });
 
@@ -665,13 +771,10 @@ class MathBlockNodeView implements NodeView {
     if (moveCursorBelow && !this.destroyed) {
       const pos = this.getPos();
       if (typeof pos === 'number') {
-        const after = Math.min(pos + this.node.nodeSize, this.view.state.doc.content.size);
-        const tr = this.view.state.tr.setSelection(
-          TextSelection.near(this.view.state.doc.resolve(after), 1),
-        );
-        this.view.dispatch(tr.scrollIntoView());
+        escapeBlockBoundary(this.view, pos, 'after', 'exit', true);
+      } else {
+        this.view.focus();
       }
-      this.view.focus();
     }
   }
 
@@ -732,5 +835,16 @@ export function createMathViewPlugins(
     () => (node, view, getPos) =>
       new MathBlockNodeView(node, view, getPos, imeGuard, draftRegistry, onDraftDirtyChange),
   );
-  return [inlineView, blockView];
+  const mathPrevHeadPlugin = $prose(
+    () =>
+      new Plugin<number>({
+        key: mathPrevHeadKey,
+        state: {
+          init: (_, state) => state.selection.head,
+          apply: (tr, prev, oldState) =>
+            tr.selectionSet ? tr.mapping.map(oldState.selection.head) : prev,
+        },
+      }),
+  );
+  return [inlineView, blockView, mathPrevHeadPlugin] as const;
 }

@@ -32,11 +32,27 @@ import {
 import { gfm, insertTableCommand, toggleStrikethroughCommand } from '@milkdown/kit/preset/gfm';
 import { lift } from '@milkdown/kit/prose/commands';
 import { keymap as proseKeymap } from '@milkdown/kit/prose/keymap';
-import { NodeSelection, Plugin, PluginKey, TextSelection } from '@milkdown/kit/prose/state';
-import { addRowAfter, goToNextCell, isInTable } from '@milkdown/kit/prose/tables';
+import type { Mark, Node as ProseNode } from '@milkdown/kit/prose/model';
+import { liftListItem } from '@milkdown/kit/prose/schema-list';
+import {
+  type EditorState,
+  NodeSelection,
+  Plugin,
+  PluginKey,
+  TextSelection,
+  type Transaction,
+} from '@milkdown/kit/prose/state';
+import {
+  TableMap,
+  addRowAfter,
+  goToNextCell,
+  isInTable,
+  selectedRect,
+} from '@milkdown/kit/prose/tables';
 import { Decoration, DecorationSet } from '@milkdown/kit/prose/view';
 import { $prose, $view, callCommand, getMarkdown } from '@milkdown/kit/utils';
 import { desktopApi, resolveMdAssetUrl } from '../bridge/tauri-api';
+import { escapeBlockBoundary, resolveOuterAfterPos } from './block-escape';
 import { COMMON_EDITOR_CONTENT_ATTRS } from './cm6-theme';
 import { CodeBlockCm6NodeView } from './codeblock-cm6-nodeview';
 import { HeadingLevelPicker } from './heading-picker';
@@ -73,6 +89,113 @@ import { TableFloatingToolbar } from './table-toolbar';
 const focusBlockKey = new PluginKey<DecorationSet>('typeveilFocusActiveBlock');
 const calloutBlockKey = new PluginKey<DecorationSet>('typeveilCalloutBlocks');
 const liveSyntaxKey = new PluginKey<DecorationSet>('typeveilLiveSyntaxReveal');
+const INLINE_SYNTAX_MARKS = new Set(['inlineCode', 'strong', 'emphasis', 'strike_through']);
+const ESCAPABLE_INLINE_MARKS = new Set(['inlineCode', 'strong', 'emphasis', 'strike_through', 'link']);
+
+const INLINE_SYNTAX_META: Record<string, { token: string; cls: string; order: number }> = {
+  strong: { token: '**', cls: 'typeveil-active-mark-strong', order: 0 },
+  emphasis: { token: '*', cls: 'typeveil-active-mark-em', order: 1 },
+  strike_through: { token: '~~', cls: 'typeveil-active-mark-strike', order: 2 },
+  inlineCode: { token: '`', cls: 'typeveil-active-mark-code', order: 3 },
+};
+
+const graphemeSegmenter: Intl.Segmenter | null =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+function firstGraphemeLength(text: string): number {
+  if (!text) return 0;
+  if (graphemeSegmenter) {
+    for (const seg of graphemeSegmenter.segment(text)) {
+      return seg.segment.length;
+    }
+  }
+  const cp = text.codePointAt(0);
+  return cp !== undefined && cp > 0xffff ? 2 : 1;
+}
+
+function collectInlineMarkNames(marks: readonly { type: { name: string } }[]): Set<string> {
+  const names = new Set<string>();
+  for (const m of marks) {
+    if (INLINE_SYNTAX_MARKS.has(m.type.name)) {
+      names.add(m.type.name);
+    }
+  }
+  return names;
+}
+
+function collectEscapableMarks(marks: readonly Mark[]): Mark[] {
+  return marks.filter((m) => ESCAPABLE_INLINE_MARKS.has(m.type.name));
+}
+
+export function handleListItemBackspace(
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const { $from, empty } = state.selection;
+  if (!empty || $from.parentOffset !== 0) return false;
+  if ($from.parent.type.name !== 'paragraph' || $from.depth < 3) return false;
+
+  const liDepth = $from.depth - 1;
+  const li = $from.node(liDepth);
+  if (li.type.name !== 'list_item' || $from.index(liDepth) !== 0) return false;
+
+  const listDepth = liDepth - 1;
+  const list = $from.node(listDepth);
+  const indexInList = $from.index(listDepth);
+
+  // 1. Preceding sibling item is empty (`5.\n6. |text`): remove empty `5.` so `|text` moves onto `5.`.
+  if (indexInList > 0) {
+    const prevLi = list.child(indexInList - 1);
+    if (
+      prevLi.type === li.type &&
+      prevLi.childCount === 1 &&
+      prevLi.firstChild?.type.name === 'paragraph' &&
+      prevLi.firstChild.content.size === 0
+    ) {
+      if (dispatch) {
+        const prevEnd = $from.before(liDepth);
+        const prevStart = prevEnd - prevLi.nodeSize;
+        dispatch(state.tr.delete(prevStart, prevEnd).scrollIntoView());
+      }
+      return true;
+    }
+  }
+
+  // 2. First item of a nested list under a parent item with an empty first paragraph (`5.\n  ○ |text`):
+  // promote `|text` directly into `5. |text`, keeping extra child blocks and remaining nested siblings.
+  if (indexInList === 0 && listDepth >= 2) {
+    const parentLiDepth = listDepth - 1;
+    const parentLi = $from.node(parentLiDepth);
+    if (
+      parentLi.type === li.type &&
+      $from.index(parentLiDepth) === 1 &&
+      parentLi.firstChild?.type.name === 'paragraph' &&
+      parentLi.firstChild.content.size === 0
+    ) {
+      if (dispatch) {
+        const replacement: ProseNode[] = [li.firstChild!];
+        for (let i = 1; i < li.childCount; i++) {
+          replacement.push(li.child(i));
+        }
+        if (list.childCount > 1) {
+          replacement.push(list.copy(list.content.cut(li.nodeSize)));
+        }
+        const replaceFrom = $from.start(parentLiDepth);
+        const replaceTo = $from.after(listDepth);
+        const tr = state.tr.replaceWith(replaceFrom, replaceTo, replacement);
+        tr.setSelection(TextSelection.create(tr.doc, replaceFrom + 1));
+        dispatch(tr.scrollIntoView());
+      }
+      return true;
+    }
+  }
+
+  // 3. Typora behavior: Backspace at start of a list item lifts one level (nested -> outer list;
+  // top-level -> normal paragraph) instead of swallowing into the previous list item as a 2nd paragraph.
+  return liftListItem(li.type)(state, dispatch);
+}
 
 export type RichOrSourceCommand =
   | 'undo'
@@ -197,7 +320,7 @@ export class MilkdownHeadlessController {
         ),
     );
 
-    const [mathInlineView, mathBlockView] = createMathViewPlugins(
+    const [mathInlineView, mathBlockView, mathPrevHeadPlugin] = createMathViewPlugins(
       this.callbacks.imeGuard,
       this.mathDrafts,
       this.callbacks.onDraftDirtyChange,
@@ -205,40 +328,76 @@ export class MilkdownHeadlessController {
 
     let lastHeadingHashBumpAt = 0;
 
-    const addTableRowShortcut: Parameters<typeof proseKeymap>[0][string] = (
+    const insertRowAfterAndFocusFirstCell = (
+      state: Parameters<typeof addRowAfter>[0],
+      dispatch: Parameters<typeof addRowAfter>[1],
+    ): boolean => {
+      if (!isInTable(state)) return false;
+      let rect: ReturnType<typeof selectedRect>;
+      try {
+        rect = selectedRect(state);
+      } catch {
+        return false;
+      }
+      let capturedTr: Transaction | null = null;
+      const ok = addRowAfter(state, (tr) => {
+        capturedTr = tr;
+      });
+      if (!ok || !capturedTr) return false;
+      if (!dispatch) return true;
+      const tr: Transaction = capturedTr;
+      const tablePos = rect.tableStart - 1;
+      const tableNode = tr.doc.nodeAt(tablePos);
+      if (tableNode) {
+        const map = TableMap.get(tableNode);
+        const newRow = rect.bottom;
+        if (newRow < map.height && map.width > 0) {
+          let targetCol = 0;
+          if (newRow > 0) {
+            for (let c = 0; c < map.width; c++) {
+              if (map.map[newRow * map.width + c] !== map.map[(newRow - 1) * map.width + c]) {
+                targetCol = c;
+                break;
+              }
+            }
+          }
+          const cellRelPos = map.map[newRow * map.width + targetCol];
+          const cellContentPos = Math.min(rect.tableStart + cellRelPos + 1, tr.doc.content.size);
+          tr.setSelection(TextSelection.near(tr.doc.resolve(cellContentPos), 1));
+        }
+      }
+      dispatch(tr.scrollIntoView());
+      return true;
+    };
+
+    const addTableRowOrExitBlockShortcut: Parameters<typeof proseKeymap>[0][string] = (
       state,
       dispatch,
       view,
     ) => {
-      if (!isInTable(state)) return false;
-      // Typeveil table shortcut: Ctrl/Cmd+Enter inserts a new row below and focuses its first cell.
-      if (addRowAfter(state, dispatch)) {
-        if (view) {
-          goToNextCell(1)(view.state, view.dispatch);
-        }
-        return true;
+      if (isInTable(state)) {
+        // Typeveil table shortcut: Ctrl/Cmd+Enter inserts a new row below and focuses its first cell in one transaction.
+        return insertRowAfterAndFocusFirstCell(state, dispatch);
+      }
+      if (state.selection instanceof NodeSelection && state.selection.node.isBlock && view) {
+        if (!dispatch) return true;
+        return escapeBlockBoundary(view, state.selection.from, 'after', 'exit', true);
       }
       return false;
     };
 
     const blockquoteExitKeymap = $prose(() =>
       proseKeymap({
-        Tab: (state, dispatch, view) => {
+        Tab: (state, dispatch) => {
           if (!isInTable(state)) return false;
-          // Move to next table cell; if already at the last cell, auto-append a new row like Typeveil!
+          // Move to next table cell; if already at the last cell, auto-append a new row in one transaction.
           if (goToNextCell(1)(state, dispatch)) {
             return true;
           }
-          if (addRowAfter(state, dispatch)) {
-            if (view) {
-              goToNextCell(1)(view.state, view.dispatch);
-            }
-            return true;
-          }
-          return true;
+          return insertRowAfterAndFocusFirstCell(state, dispatch);
         },
-        'Mod-Enter': addTableRowShortcut,
-        'Ctrl-Enter': addTableRowShortcut,
+        'Mod-Enter': addTableRowOrExitBlockShortcut,
+        'Ctrl-Enter': addTableRowOrExitBlockShortcut,
         'Shift-Enter': (state, dispatch) => {
           if (!isInTable(state)) return false;
           const brType = state.schema.nodes.hardbreak;
@@ -248,20 +407,155 @@ export class MilkdownHeadlessController {
           }
           return true;
         },
+        ArrowUp: (state, dispatch, view) => {
+          if (!view) return false;
+          if (state.selection instanceof NodeSelection && state.selection.node.isBlock) {
+            if (!dispatch) return true;
+            return escapeBlockBoundary(view, state.selection.from, 'before', 'arrow', false);
+          }
+          return false;
+        },
+        ArrowDown: (state, dispatch, view) => {
+          if (!view) return false;
+          if (state.selection instanceof NodeSelection && state.selection.node.isBlock) {
+            if (!dispatch) return true;
+            return escapeBlockBoundary(view, state.selection.from, 'after', 'arrow', true);
+          }
+          if (!state.selection.empty || !isInTable(state)) return false;
+          let rect: ReturnType<typeof selectedRect>;
+          try {
+            rect = selectedRect(state);
+          } catch {
+            return false;
+          }
+          if (rect.bottom < rect.map.height || !view.endOfTextblock('down')) return false;
+          // In multi-block cells (e.g. cell containing multiple paragraphs/lists), only escape on the last block.
+          const { $from } = state.selection;
+          for (let d = $from.depth - 1; d >= 1; d--) {
+            const anc = $from.node(d);
+            if ($from.indexAfter(d) !== anc.childCount) {
+              return false;
+            }
+            const role = anc.type.spec.tableRole;
+            if (role === 'cell' || role === 'header_cell') break;
+          }
+          const tablePos = rect.tableStart - 1;
+          const outerAfterPos = resolveOuterAfterPos(state.doc, tablePos + rect.table.nodeSize);
+          const nextNode =
+            outerAfterPos < state.doc.content.size
+              ? state.doc.resolve(outerAfterPos).nodeAfter
+              : null;
+          const shouldEscape =
+            outerAfterPos >= state.doc.content.size ||
+            nextNode?.type.name === 'code_block' ||
+            nextNode?.type.name === 'math_block';
+          if (!shouldEscape) return false;
+          if (!dispatch) return true;
+          return escapeBlockBoundary(view, tablePos, 'after', 'arrow', true);
+        },
         ArrowRight: (state, dispatch) => {
           const { $from, empty } = state.selection;
-          if (!empty || !$from.parent.isTextblock) return false;
-          // Typeveil inline-mark escape: at the trailing end of a block with active inline code/bold/italic/strike,
-          // pressing ArrowRight clears storedMarks so the user can immediately type plain text.
-          if ($from.parentOffset !== $from.parent.content.size) return false;
+          if (!empty || !$from.parent.isTextblock || $from.textOffset !== 0) return false;
           const activeMarks = state.storedMarks ?? $from.marks();
-          const escapable = ['inlineCode', 'strong', 'emphasis', 'strike_through'];
-          if (activeMarks.some((m) => escapable.includes(m.type.name))) {
+          const activeEscapable = collectEscapableMarks(activeMarks);
+          const afterMarks = $from.nodeAfter?.isText ? $from.nodeAfter.marks : [];
+          const afterEscapable = collectEscapableMarks(afterMarks);
+
+          // 1. Typora-style right-edge escape: exit active inline/link mark(s) not continued on the right.
+          if (activeEscapable.some((m) => !m.isInSet(afterMarks))) {
             if (dispatch) {
-              dispatch(state.tr.setStoredMarks([]));
+              const nextMarks = activeMarks.filter(
+                (m) => !ESCAPABLE_INLINE_MARKS.has(m.type.name) || Boolean(m.isInSet(afterMarks)),
+              );
+              dispatch(state.tr.setStoredMarks(nextMarks));
             }
             return true;
           }
+
+          // 2. Step into an adjacent inline/link mark on the right from outside its opening delimiter.
+          if (afterEscapable.some((m) => !m.isInSet(activeMarks))) {
+            if (dispatch) {
+              dispatch(state.tr.setStoredMarks(afterMarks));
+            }
+            return true;
+          }
+
+          return false;
+        },
+        ArrowLeft: (state, dispatch) => {
+          const { $from, empty } = state.selection;
+          if (!empty || !$from.parent.isTextblock) return false;
+
+          // 0. Non-start-of-block left-edge symmetry: stepping left across the first grapheme of a
+          // marked text segment lands INSIDE its opening delimiter first instead of jumping outside.
+          if ($from.textOffset > 0 && $from.index() > 0) {
+            const curNode = $from.parent.maybeChild($from.index());
+            const prevNode = $from.parent.maybeChild($from.index() - 1);
+            if (curNode?.isText && curNode.text && $from.textOffset === firstGraphemeLength(curNode.text)) {
+              const prevMarks = prevNode?.isText ? prevNode.marks : [];
+              const curEscapable = collectEscapableMarks(curNode.marks);
+              if (curEscapable.some((m) => !m.isInSet(prevMarks))) {
+                if (dispatch) {
+                  const boundaryPos = $from.pos - $from.textOffset;
+                  const tr = state.tr
+                    .setSelection(TextSelection.create(state.doc, boundaryPos))
+                    .setStoredMarks(curNode.marks);
+                  dispatch(tr);
+                }
+                return true;
+              }
+            }
+            return false;
+          }
+
+          if ($from.textOffset !== 0) return false;
+          const activeMarks = state.storedMarks ?? $from.marks();
+          const activeEscapable = collectEscapableMarks(activeMarks);
+          const beforeMarks = $from.nodeBefore?.isText ? $from.nodeBefore.marks : [];
+          const beforeEscapable = collectEscapableMarks(beforeMarks);
+
+          // 1. Typora-style left-edge escape: exit active inline/link mark(s) not present on the left.
+          if (activeEscapable.some((m) => !m.isInSet(beforeMarks))) {
+            if (dispatch) {
+              const nextMarks = activeMarks.filter(
+                (m) => !ESCAPABLE_INLINE_MARKS.has(m.type.name) || Boolean(m.isInSet(beforeMarks)),
+              );
+              dispatch(state.tr.setStoredMarks(nextMarks));
+            }
+            return true;
+          }
+
+          // 2. Re-enter an adjacent inline/link mark on the left from outside its closing delimiter.
+          if (beforeEscapable.some((m) => !m.isInSet(activeMarks))) {
+            if (dispatch) {
+              dispatch(state.tr.setStoredMarks(beforeMarks));
+            }
+            return true;
+          }
+
+          // 3. Single-grapheme marked segment on the left (e.g. `foo **x|**` or `foo `x|``):
+          // stop inside its opening delimiter first instead of jumping directly outside.
+          const beforeNode = $from.nodeBefore;
+          if (
+            beforeNode?.isText &&
+            beforeNode.text &&
+            beforeNode.text.length === firstGraphemeLength(beforeNode.text) &&
+            $from.index() - 1 > 0
+          ) {
+            const prevBeforeNode = $from.parent.maybeChild($from.index() - 2);
+            const prevBeforeMarks = prevBeforeNode?.isText ? prevBeforeNode.marks : [];
+            if (beforeEscapable.some((m) => !m.isInSet(prevBeforeMarks))) {
+              if (dispatch) {
+                const targetPos = $from.pos - beforeNode.nodeSize;
+                const tr = state.tr
+                  .setSelection(TextSelection.create(state.doc, targetPos))
+                  .setStoredMarks(beforeNode.marks);
+                dispatch(tr);
+              }
+              return true;
+            }
+          }
+
           return false;
         },
         Enter: (state, dispatch) => {
@@ -417,6 +711,9 @@ export class MilkdownHeadlessController {
           ) {
             return lift(state, dispatch);
           }
+          if (handleListItemBackspace(state, dispatch)) {
+            return true;
+          }
           return false;
         },
       }),
@@ -426,8 +723,6 @@ export class MilkdownHeadlessController {
     // - Active heading reveals inline `# `..`###### ` via CSS ::before (zero DOM textContent pollution)
     // - Active bold/italic/code/strikethrough reveals muted `**`/`*`/`~`/`` ` `` boundaries around the mark span
     const liveSyntaxRevealPlugin = $prose(() => {
-      const INLINE_MARKS = ['inlineCode', 'strong', 'emphasis', 'strike_through'] as const;
-
       const buildLiveSyntaxDecos = (state: Parameters<typeof DecorationSet.create>[0] extends never ? never : import('@milkdown/kit/prose/state').EditorState) => {
         const { selection, doc } = state;
         const { $from } = selection;
@@ -455,72 +750,110 @@ export class MilkdownHeadlessController {
           let cursor = 0;
           parent.forEach((child) => {
             const len = child.nodeSize;
-            const markNames = new Set<string>();
-            if (child.isText) {
-              for (const m of child.marks) {
-                if ((INLINE_MARKS as readonly string[]).includes(m.type.name)) {
-                  markNames.add(m.type.name);
-                }
-              }
-            }
+            const markNames = child.isText ? collectInlineMarkNames(child.marks) : new Set<string>();
             segs.push({ from: cursor, to: cursor + len, marks: markNames });
             cursor += len;
           });
 
-          // Find segment containing caret (prefer segment right before caret if at boundary, or after)
+          const effectiveInline = collectInlineMarkNames(state.storedMarks ?? $from.marks());
+          const intersectInline = (segMarks: Set<string>): Set<string> => {
+            const out = new Set<string>();
+            for (const name of segMarks) {
+              if (effectiveInline.has(name)) out.add(name);
+            }
+            return out;
+          };
+
+          // Strictly inside a marked segment -> always reveal it.
+          // At a segment boundary -> reveal only if the mark is actually active at the caret
+          // (respecting storedMarks so escaping with ArrowRight/ArrowLeft collapses ** / * immediately).
           let activeIdx = segs.findIndex(
             (s) => parentOffset > s.from && parentOffset < s.to && s.marks.size > 0,
           );
-          if (activeIdx < 0) {
-            activeIdx = segs.findIndex(
-              (s) => parentOffset === s.to && s.marks.size > 0,
-            );
-          }
-          if (activeIdx < 0) {
-            activeIdx = segs.findIndex(
-              (s) => parentOffset === s.from && s.marks.size > 0,
-            );
+          let activeMarks: Set<string> | null = activeIdx >= 0 ? segs[activeIdx].marks : null;
+          if (activeIdx < 0 && effectiveInline.size > 0) {
+            const beforeIdx = segs.findIndex((s) => parentOffset === s.to && s.marks.size > 0);
+            const afterIdx = segs.findIndex((s) => parentOffset === s.from && s.marks.size > 0);
+            const beforeInter = beforeIdx >= 0 ? intersectInline(segs[beforeIdx].marks) : null;
+            const afterInter = afterIdx >= 0 ? intersectInline(segs[afterIdx].marks) : null;
+            const beforeSize = beforeInter?.size ?? 0;
+            const afterSize = afterInter?.size ?? 0;
+            if (afterSize > beforeSize && afterInter) {
+              activeIdx = afterIdx;
+              activeMarks = afterInter;
+            } else if (beforeSize > 0 && beforeInter) {
+              activeIdx = beforeIdx;
+              activeMarks = beforeInter;
+            } else if (afterSize > 0 && afterInter) {
+              activeIdx = afterIdx;
+              activeMarks = afterInter;
+            }
           }
 
-          if (activeIdx >= 0) {
-            const activeMarks = segs[activeIdx].marks;
-            const primaryKind = activeMarks.has('inlineCode')
-              ? 'code'
-              : activeMarks.has('strong') && activeMarks.has('emphasis')
-                ? 'strong-em'
-                : activeMarks.has('strong')
-                  ? 'strong'
-                  : activeMarks.has('emphasis')
-                    ? 'em'
-                    : activeMarks.has('strike_through')
-                      ? 'strike'
-                      : null;
-
-            if (primaryKind) {
-              const matchesPrimary = (m: Set<string>) => {
-                if (primaryKind === 'code') return m.has('inlineCode');
-                if (primaryKind === 'strong-em') return m.has('strong') && m.has('emphasis');
-                if (primaryKind === 'strong') return m.has('strong');
-                if (primaryKind === 'em') return m.has('emphasis');
-                return m.has('strike_through');
-              };
+          if (activeIdx >= 0 && activeMarks && activeMarks.size > 0) {
+            // Expand each active inline mark independently across contiguous segments, then aggregate
+            // open/close tokens onto single homogeneous segments so ProseMirror never splits a
+            // cross-mark inline decoration into duplicate ::before / ::after pseudo-elements.
+            const spans: Array<{
+              markName: string;
+              startIdx: number;
+              endIdx: number;
+              span: number;
+              order: number;
+            }> = [];
+            for (const markName of activeMarks) {
+              const meta = INLINE_SYNTAX_META[markName];
+              if (!meta) continue;
               let startIdx = activeIdx;
-              while (startIdx > 0 && matchesPrimary(segs[startIdx - 1].marks)) {
+              while (startIdx > 0 && segs[startIdx - 1].marks.has(markName)) {
                 startIdx--;
               }
               let endIdx = activeIdx;
-              while (endIdx + 1 < segs.length && matchesPrimary(segs[endIdx + 1].marks)) {
+              while (endIdx + 1 < segs.length && segs[endIdx + 1].marks.has(markName)) {
                 endIdx++;
               }
-              const spanFrom = parentStart + segs[startIdx].from;
-              const spanTo = parentStart + segs[endIdx].to;
-              if (spanTo > spanFrom) {
-                decos.push(
-                  Decoration.inline(spanFrom, spanTo, {
-                    class: `typeveil-active-mark typeveil-active-mark-${primaryKind}`,
-                  }),
-                );
+              spans.push({
+                markName,
+                startIdx,
+                endIdx,
+                span: endIdx - startIdx,
+                order: meta.order,
+              });
+            }
+
+            // Wider span wraps outside narrower span; equal span uses strong > emphasis > strike > code.
+            spans.sort((a, b) => b.span - a.span || a.order - b.order);
+
+            const segOpen = new Map<number, string>();
+            const segClose = new Map<number, string>();
+            const segClasses = new Map<number, Set<string>>();
+            for (const s of spans) {
+              const meta = INLINE_SYNTAX_META[s.markName];
+              segOpen.set(s.startIdx, `${segOpen.get(s.startIdx) ?? ''}${meta.token}`);
+              segClose.set(s.endIdx, `${meta.token}${segClose.get(s.endIdx) ?? ''}`);
+              for (let i = s.startIdx; i <= s.endIdx; i++) {
+                let clsSet = segClasses.get(i);
+                if (!clsSet) {
+                  clsSet = new Set<string>();
+                  segClasses.set(i, clsSet);
+                }
+                clsSet.add(meta.cls);
               }
+            }
+
+            for (const [segIdx, clsSet] of segClasses) {
+              const seg = segs[segIdx];
+              const segFrom = parentStart + seg.from;
+              const segTo = parentStart + seg.to;
+              if (segTo <= segFrom) continue;
+              const attrs: Record<string, string> = {
+                class: ['typeveil-active-mark', ...Array.from(clsSet)].join(' '),
+              };
+              const openTok = segOpen.get(segIdx);
+              const closeTok = segClose.get(segIdx);
+              if (openTok) attrs['data-mark-open'] = openTok;
+              if (closeTok) attrs['data-mark-close'] = closeTok;
+              decos.push(Decoration.inline(segFrom, segTo, attrs));
             }
           }
         }
@@ -533,7 +866,9 @@ export class MilkdownHeadlessController {
         state: {
           init: (_, state) => buildLiveSyntaxDecos(state),
           apply: (tr, prev, _oldState, newState) =>
-            tr.selectionSet || tr.docChanged ? buildLiveSyntaxDecos(newState) : prev,
+            tr.selectionSet || tr.docChanged || tr.storedMarksSet
+              ? buildLiveSyntaxDecos(newState)
+              : prev,
         },
         props: {
           decorations: (state) => liveSyntaxKey.getState(state) ?? DecorationSet.empty,
@@ -840,6 +1175,7 @@ export class MilkdownHeadlessController {
       .use(safeHtmlViewPlugin)
       .use(mathInlineView)
       .use(mathBlockView)
+      .use(mathPrevHeadPlugin)
       .use(liveSyntaxRevealPlugin)
       .use(focusModePlugin)
       .use(calloutPlugin)
@@ -1448,7 +1784,7 @@ export class MilkdownHeadlessController {
         return;
       }
       if (empty) {
-        if ($from.marks().some((m) => m.type === linkType)) {
+        if ((view.state.storedMarks ?? $from.marks()).some((m) => m.type === linkType)) {
           this.popover?.inspectSelection(view, linkType, true);
           return;
         }

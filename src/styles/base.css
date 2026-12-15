@@ -1342,20 +1342,13 @@ body,
   user-select: none;
 }
 
-.typeveil-prosemirror .typeveil-active-mark-strong::before,
-.typeveil-prosemirror .typeveil-active-mark-strong::after { content: '**'; }
+.typeveil-prosemirror .typeveil-active-mark[data-mark-open]::before {
+  content: attr(data-mark-open);
+}
 
-.typeveil-prosemirror .typeveil-active-mark-em::before,
-.typeveil-prosemirror .typeveil-active-mark-em::after { content: '*'; }
-
-.typeveil-prosemirror .typeveil-active-mark-strong-em::before,
-.typeveil-prosemirror .typeveil-active-mark-strong-em::after { content: '***'; }
-
-.typeveil-prosemirror .typeveil-active-mark-code::before,
-.typeveil-prosemirror .typeveil-active-mark-code::after { content: '`'; }
-
-.typeveil-prosemirror .typeveil-active-mark-strike::before,
-.typeveil-prosemirror .typeveil-active-mark-strike::after { content: '~~'; }
+.typeveil-prosemirror .typeveil-active-mark[data-mark-close]::after {
+  content: attr(data-mark-close);
+}
 
 /* Active Heading Left-Gutter H1..H6 Badge & 1-Click Switcher */
 .typeveil-heading-picker {
@@ -1449,6 +1442,8 @@ body,
   position: absolute;
   z-index: 35;
   height: 28px;
+  max-width: calc(100% - 16px);
+  overflow-x: auto;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -1507,7 +1502,7 @@ body,
   margin: 0 2px;
 }
 
-/* Fenced Code Block (Compact Typeveil density, floating lang badge without wasted footer height) */
+/* Fenced Code Block (Compact Typeveil density, dedicated footer row so lang badge never overlaps code) */
 .typeveil-codeblock {
   position: relative;
   margin: 0.9em 0;
@@ -1521,30 +1516,17 @@ body,
   line-height: 1.58;
 }
 
-.typeveil-codeblock-toptools {
-  position: absolute;
-  top: 7px;
-  right: 8px;
-  z-index: 5;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.typeveil-codeblock:hover .typeveil-codeblock-toptools,
-.typeveil-codeblock:focus-within .typeveil-codeblock-toptools {
-  opacity: 1;
-}
-
 .typeveil-codeblock-copy-btn {
   border: 1px solid var(--border-subtle);
   background: var(--paper-bg);
   color: var(--text-secondary);
   font-family: var(--font-ui);
   font-size: 11px;
-  padding: 3px 8px;
+  padding: 2px 7px;
   border-radius: 5px;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 .typeveil-codeblock-copy-btn:hover {
@@ -1557,9 +1539,12 @@ body,
 }
 
 .typeveil-codeblock-footer {
-  position: absolute;
-  right: 8px;
-  bottom: 5px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  margin: 4px -8px -6px auto;
   z-index: 6;
   opacity: 0;
   transition: opacity 0.15s ease;
@@ -1582,7 +1567,7 @@ body,
   gap: 2px;
   padding: 1px 4px 1px 6px;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--code-bg) 88%, var(--paper-bg));
+  background: transparent;
   border: 1px solid transparent;
   transition: background-color 0.12s ease, border-color 0.12s ease;
 }
@@ -1704,6 +1689,11 @@ body,
 
 .typeveil-codeblock-mermaid.mermaid-has-svg:not(.mermaid-editing) .typeveil-codeblock-cm {
   display: none;
+}
+
+.typeveil-codeblock-mermaid.mermaid-has-svg:not(.mermaid-editing) .typeveil-codeblock-footer {
+  margin-right: 0;
+  margin-bottom: 0;
 }
 
 .typeveil-mermaid-preview {
@@ -1869,13 +1859,23 @@ body,
 
 .typeveil-html-toolbar {
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: auto;
+  bottom: 100%;
+  right: 0;
+  padding-bottom: 4px;
   z-index: 10;
   display: inline-flex;
   align-items: center;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.14s ease;
+}
+
+.typeveil-html-node.typeveil-html-inline > .typeveil-html-toolbar {
+  left: 0;
+  right: auto;
+  transform: none;
+  padding-bottom: 2px;
 }
 
 .typeveil-html-toolbar[hidden] {
@@ -1886,6 +1886,7 @@ body,
 .typeveil-html-node:focus-within > .typeveil-html-toolbar,
 .typeveil-html-node.ProseMirror-selectednode > .typeveil-html-toolbar {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .typeveil-html-edit-btn {

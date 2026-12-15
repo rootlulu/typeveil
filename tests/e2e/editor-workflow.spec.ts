@@ -1320,4 +1320,524 @@ test.describe('Typeveil core desktop workflow', () => {
       activeIsUntitled: true,
     });
   });
+
+  test('codeblock footer language badge stays below last code line without overlapping text', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    await page.keyboard.press('Control+n');
+    await page.locator('.typeveil-prosemirror').click();
+    await page.keyboard.type('```json');
+    await page.keyboard.press('Enter');
+
+    const block = page.locator('.typeveil-codeblock[data-code-lang="json"]');
+    await expect(block).toBeVisible();
+    await page.keyboard.type(
+      '  "url": "https://example.com/platform/very-long-endpoint-url-path",',
+    );
+    await page.keyboard.press('Enter');
+    await page.keyboard.type(
+      '  "git": "https://git.example.com/analyst/matrix-testcase-long-repo.git"',
+    );
+
+    await block.hover();
+    const footer = block.locator('.typeveil-codeblock-footer');
+    await expect(footer).toHaveCSS('opacity', '1');
+
+    const [blockBox, lastLineBox, footerBox] = await Promise.all([
+      block.boundingBox(),
+      block.locator('.cm-line').last().boundingBox(),
+      footer.boundingBox(),
+    ]);
+    expect(blockBox).not.toBeNull();
+    expect(lastLineBox).not.toBeNull();
+    expect(footerBox).not.toBeNull();
+    expect(lastLineBox!.y + lastLineBox!.height).toBeLessThanOrEqual(footerBox!.y);
+    expect(footerBox!.y + footerBox!.height).toBeLessThanOrEqual(blockBox!.y + blockBox!.height);
+    expect(footerBox!.x + footerBox!.width).toBeLessThanOrEqual(blockBox!.x + blockBox!.width);
+
+    await block.locator('.typeveil-codeblock-lang').click();
+    await expect(block.locator('.typeveil-codeblock-lang-menu')).toBeVisible();
+    const [focusedLastLineBox, focusedFooterBox] = await Promise.all([
+      block.locator('.cm-line').last().boundingBox(),
+      footer.boundingBox(),
+    ]);
+    expect(focusedLastLineBox!.y + focusedLastLineBox!.height).toBeLessThanOrEqual(
+      focusedFooterBox!.y,
+    );
+  });
+
+  test('inline mark ArrowRight/ArrowLeft escapes and re-enters bold/italic like Typora and collapses live syntax markers', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    await page.keyboard.press('Control+n');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.insertText('**豆腐干**\n\n*斜体*\n\n前面**居中**后面\n\n**开头**');
+    await page.keyboard.press('Control+/');
+    await expect(page.locator('.typeveil-prosemirror strong', { hasText: '豆腐干' })).toBeVisible();
+
+    const setCaretAtText = async (selector: string, text: string, offset: number) => {
+      await page.locator(selector, { hasText: text }).first().click();
+      await page.evaluate(
+        ({ sel, txt, off }) => {
+          const el = Array.from(document.querySelectorAll(sel)).find((n) => n.textContent === txt);
+          if (!el) throw new Error(`Element not found: ${sel} (${txt})`);
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          const textNode = walker.nextNode();
+          if (!textNode) throw new Error(`Text node not found in ${sel}`);
+          const range = document.createRange();
+          range.setStart(textNode, off);
+          range.collapse(true);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        },
+        { sel: selector, txt: text, off: offset },
+      );
+    };
+
+    // 1. Trailing bold: **豆腐干|** -> ArrowRight collapses ** & escapes; ArrowLeft re-enters; typing after escape stays plain
+    await setCaretAtText('.typeveil-prosemirror strong', '豆腐干', 3);
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(1);
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(0);
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(1);
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(0);
+    await page.keyboard.type('尾字');
+    await expect(page.locator('.typeveil-prosemirror strong', { hasText: '豆腐干' })).toHaveText('豆腐干');
+    await expect(page.locator('.typeveil-prosemirror p').nth(0)).toHaveText('豆腐干尾字');
+
+    // 2. Trailing italic: *斜体|* -> ArrowRight collapses * & escapes to plain text
+    await setCaretAtText('.typeveil-prosemirror em', '斜体', 2);
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-em')).toHaveCount(1);
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-em')).toHaveCount(0);
+    await page.keyboard.type('后');
+    await expect(page.locator('.typeveil-prosemirror em', { hasText: '斜体' })).toHaveText('斜体');
+    await expect(page.locator('.typeveil-prosemirror p').nth(1)).toHaveText('斜体后');
+
+    // 3. Mid-paragraph bold: 前面**居中|**后面 -> ArrowRight stops outside ** before 后面 (does not skip 后)
+    await setCaretAtText('.typeveil-prosemirror strong', '居中', 2);
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(1);
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(0);
+    await page.keyboard.type('中');
+    await expect(page.locator('.typeveil-prosemirror strong', { hasText: '居中' })).toHaveText('居中');
+    await expect(page.locator('.typeveil-prosemirror p').nth(2)).toHaveText('前面居中中后面');
+
+    // 4. Start-of-paragraph bold: **|开头** -> ArrowLeft collapses ** & escapes before bold
+    await setCaretAtText('.typeveil-prosemirror strong', '开头', 0);
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(1);
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(0);
+    await page.keyboard.type('前');
+    await expect(page.locator('.typeveil-prosemirror strong', { hasText: '开头' })).toHaveText('开头');
+    await expect(page.locator('.typeveil-prosemirror p').nth(3)).toHaveText('前开头');
+  });
+
+  test('covers link escape/popover dismiss, nested inline markers, table Mod+Enter col0 focus, block escape, inline math arrows/undo, and non-overlapping copy/html/table overlays', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    const setCaretAtText = async (selector: string, text: string, offset: number) => {
+      await page.locator(selector, { hasText: text }).first().click();
+      await page.evaluate(
+        ({ sel, txt, off }) => {
+          const el = Array.from(document.querySelectorAll(sel)).find((n) => n.textContent === txt);
+          if (!el) throw new Error(`Element not found: ${sel} (${txt})`);
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          const textNode = walker.nextNode();
+          if (!textNode) throw new Error(`Text node not found in ${sel}`);
+          const range = document.createRange();
+          range.setStart(textNode, off);
+          range.collapse(true);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        },
+        { sel: selector, txt: text, off: offset },
+      );
+    };
+
+    // 1. Link trailing ArrowRight escape + popover hides + Escape dismiss memory + nested bold/italic tokens + left-edge symmetry + inline HTML toolbar above text
+    await page.keyboard.press('Control+n');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.insertText(
+      '[文档](https://example.com)\n\n**bold *italic***\n\nfoo **bold**\n\n<details><summary>展开标题</summary>内容</details>\n\n前 $x^2$ 后',
+    );
+    await page.keyboard.press('Control+/');
+
+    // Link escape
+    await setCaretAtText('.typeveil-prosemirror a', '文档', 2);
+    await expect(page.getByTestId('link-popover')).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByTestId('link-popover')).toBeHidden();
+    await page.keyboard.type('纯文本');
+    await expect(page.locator('.typeveil-prosemirror a', { hasText: '文档' })).toHaveText('文档');
+    await expect(page.locator('.typeveil-prosemirror p').nth(0)).toHaveText('文档纯文本');
+
+    // Link Escape dismiss memory inside same link
+    await setCaretAtText('.typeveil-prosemirror a', '文档', 1);
+    await expect(page.getByTestId('link-popover')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('link-popover')).toBeHidden();
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.getByTestId('link-popover')).toBeHidden();
+
+    // Nested **bold *italic*** emits non-duplicated open/close delimiter attributes
+    await setCaretAtText('.typeveil-prosemirror em', 'italic', 3);
+    const nestedAttrs = await page.evaluate(() => {
+      const spans = Array.from(document.querySelectorAll('.typeveil-prosemirror .typeveil-active-mark'));
+      return spans.map((el) => ({
+        text: el.textContent,
+        open: el.getAttribute('data-mark-open'),
+        close: el.getAttribute('data-mark-close'),
+      }));
+    });
+    expect(nestedAttrs).toEqual([
+      { text: 'bold ', open: '**', close: null },
+      { text: 'italic', open: '*', close: '***' },
+    ]);
+
+    // Non-start foo **b|old** -> 1st ArrowLeft stays inside **|bold**; 2nd ArrowLeft escapes outside
+    await setCaretAtText('.typeveil-prosemirror strong', 'bold', 1);
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(1);
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(0);
+    await page.keyboard.type('Y');
+    await expect(page.locator('.typeveil-prosemirror p').nth(2).locator('strong')).toHaveText('bold');
+    await expect(page.locator('.typeveil-prosemirror p').nth(2)).toHaveText('foo Ybold');
+
+    // Block HTML <details> toolbar floats above the block without covering its <summary> header
+    const blockHtml = page.locator('.typeveil-html-node.typeveil-html-block').first();
+    await blockHtml.hover();
+    const [summaryBox, htmlBtnBox] = await Promise.all([
+      blockHtml.locator('summary').boundingBox(),
+      blockHtml.locator('.typeveil-html-edit-btn').boundingBox(),
+    ]);
+    expect(summaryBox).not.toBeNull();
+    expect(htmlBtnBox).not.toBeNull();
+    expect(htmlBtnBox!.y + htmlBtnBox!.height).toBeLessThanOrEqual(summaryBox!.y + 1);
+
+    // Inline math ArrowRight exit + single-step Undo
+    await page.locator('.typeveil-math-inline').first().click();
+    const inlineMathInput = page.locator('.typeveil-math-inline-input');
+    await expect(inlineMathInput).toBeVisible();
+    await inlineMathInput.fill('y^3');
+    await page.keyboard.press('ArrowRight');
+    await expect(inlineMathInput).toHaveCount(0);
+    await expect(page.locator('.typeveil-math-inline').first()).toHaveAttribute('data-latex', 'y^3');
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('.typeveil-math-inline').first()).toHaveAttribute('data-latex', 'x^2');
+
+    // 2. Trailing math block Escape & ArrowDown exit without infinite re-entry loop
+    await page.keyboard.press('Control+n');
+    await page.locator('.typeveil-prosemirror').click();
+    await page.keyboard.type('$$');
+    await page.keyboard.press('Enter');
+    const mathBlockTextarea = page.locator('.typeveil-math-block-textarea');
+    await expect(mathBlockTextarea).toBeVisible();
+    await mathBlockTextarea.fill('a^2 + b^2');
+    await page.keyboard.press('Escape');
+    await expect(mathBlockTextarea).toBeHidden();
+    await page.keyboard.type('公式后正文');
+    await expect(page.locator('.typeveil-prosemirror')).toContainText('公式后正文');
+
+    // 3. Trailing codeblock copy button sits in footer (below line 1) & ArrowDown exits cleanly
+    await page.keyboard.press('Control+n');
+    await page.locator('.typeveil-prosemirror').click();
+    await page.keyboard.type('```json');
+    await page.keyboard.press('Enter');
+    const codeBlock = page.locator('.typeveil-codeblock[data-code-lang="json"]');
+    await expect(codeBlock).toBeVisible();
+    await page.keyboard.type('"url": "https://example.com/very-long-first-line-should-not-be-covered"');
+    await codeBlock.hover();
+    const [firstLineBox, copyBtnBox] = await Promise.all([
+      codeBlock.locator('.cm-line').first().boundingBox(),
+      codeBlock.locator('.typeveil-codeblock-copy-btn').boundingBox(),
+    ]);
+    expect(firstLineBox).not.toBeNull();
+    expect(copyBtnBox).not.toBeNull();
+    expect(firstLineBox!.y + firstLineBox!.height).toBeLessThanOrEqual(copyBtnBox!.y);
+
+    await codeBlock.locator('.cm-content').click();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('代码后正文');
+    await expect(page.locator('.typeveil-prosemirror')).toContainText('代码后正文');
+
+    // 4. First-block table toolbar never covers header & Control+Enter from col 0 focuses new row col 0
+    await page.keyboard.press('Control+n');
+    await page.locator('.typeveil-prosemirror').click();
+    await page.keyboard.type('| A | B |');
+    await page.keyboard.press('Enter');
+    const table = page.locator('.typeveil-prosemirror table');
+    await expect(table).toBeVisible();
+    const toolbar = page.getByTestId('table-toolbar');
+    await expect(toolbar).toBeVisible();
+    const [thBox, toolbarBox] = await Promise.all([
+      table.locator('th').first().boundingBox(),
+      toolbar.boundingBox(),
+    ]);
+    expect(thBox).not.toBeNull();
+    expect(toolbarBox).not.toBeNull();
+    const noOverlap =
+      toolbarBox!.y + toolbarBox!.height <= thBox!.y + 1 ||
+      toolbarBox!.y >= thBox!.y + thBox!.height - 1;
+    expect(noOverlap).toBe(true);
+
+    // Body cell (row 1, col 0): Control+Enter inserts row 2 and focuses (row 2, col 0) in one transaction
+    await table.locator('td').first().click();
+    await page.keyboard.press('Control+Enter');
+    await page.keyboard.type('R2C0');
+    await expect(table.locator('td').nth(2)).toHaveText('R2C0');
+    await expect(table.locator('td').nth(1)).toHaveText('');
+    // Narrow viewport (<=720px): toolbar stays within left edge and never overlaps header
+    await page.setViewportSize({ width: 640, height: 800 });
+    await table.locator('th').first().click();
+    const [narrowThBox, narrowTableBox, narrowToolbarBox] = await Promise.all([
+      table.locator('th').first().boundingBox(),
+      table.boundingBox(),
+      toolbar.boundingBox(),
+    ]);
+    expect(narrowThBox).not.toBeNull();
+    expect(narrowTableBox).not.toBeNull();
+    expect(narrowToolbarBox).not.toBeNull();
+    expect(narrowToolbarBox!.x).toBeGreaterThanOrEqual(0);
+    const narrowNoOverlap =
+      narrowToolbarBox!.y + narrowToolbarBox!.height <= narrowThBox!.y + 1 ||
+      narrowToolbarBox!.y >= narrowTableBox!.y + narrowTableBox!.height - 1;
+    expect(narrowNoOverlap).toBe(true);
+  });
+
+  test('handles Typora-style list Backspace without leaving empty list items or swallowing into previous item', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    // 1. Empty preceding item (5. empty + 6. |text): Backspace moves text straight onto 5.
+    //    Next Backspace at 5. |text lifts cleanly to top-level paragraph (never 2nd <p> inside 4.).
+    await page.keyboard.press('Control+n');
+    await page.locator('.typeveil-prosemirror').click();
+    await page.keyboard.type('4. 测试');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('x');
+    await page.keyboard.press('Enter');
+    await page.keyboard.insertText('是的方式飞');
+
+    // Clear "x" in item 5 so item 5 is empty
+    const li5P = page.locator('.typeveil-prosemirror ol > li').nth(1).locator('p');
+    await li5P.click();
+    await page.keyboard.press('End');
+    await page.keyboard.press('Backspace');
+
+    // Caret at start of item 6 ("是的方式飞") -> Backspace #1 moves directly onto 5.
+    const li6P = page.locator('.typeveil-prosemirror ol > li').nth(2).locator('p');
+    await li6P.click();
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Backspace');
+
+    const olItems = page.locator('.typeveil-prosemirror ol > li');
+    await expect(olItems).toHaveCount(2);
+    await expect(olItems.nth(1)).toHaveAttribute('data-label', '5.');
+    await expect(olItems.nth(1).locator('p')).toHaveCount(1);
+    await expect(olItems.nth(1).locator('p')).toHaveText('是的方式飞');
+
+    // Backspace #2 at start of 5. |是的方式飞 lifts out of <ol> into normal paragraph
+    await page.keyboard.press('Backspace');
+    await expect(olItems).toHaveCount(1);
+    await expect(olItems.nth(0).locator('p')).toHaveCount(1);
+    await expect(olItems.nth(0).locator('p')).toHaveText('测试');
+    await expect(page.locator('.typeveil-prosemirror > p', { hasText: '是的方式飞' })).toHaveCount(1);
+
+    // 2. Empty parent item + nested bullet (`5.\n   - |是的方式飞`): Backspace promotes directly to 5. |是的方式飞
+    await page.keyboard.press('Control+n');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.insertText('4. 测试\n5.\n   - 是的方式飞\n   - 保留子项');
+    await page.keyboard.press('Control+/');
+
+    const nestedFirstP = page.locator('.typeveil-prosemirror ol > li').nth(1).locator('ul > li').first().locator('p');
+    await nestedFirstP.click();
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Backspace');
+
+    const ol2Items = page.locator('.typeveil-prosemirror ol > li');
+    await expect(ol2Items).toHaveCount(2);
+    await expect(ol2Items.nth(1).locator('> p')).toHaveCount(1);
+    await expect(ol2Items.nth(1).locator('> p')).toHaveText('是的方式飞');
+    await expect(ol2Items.nth(1).locator('ul > li')).toHaveCount(1);
+    await expect(ol2Items.nth(1).locator('ul > li p')).toHaveText('保留子项');
+
+    // 3. Multi-paragraph item with empty first <p> (`5. <br />\n\n   是的方式飞`):
+    //    Backspace #1 collapses to 5. |是的方式飞, Backspace #2 exits list cleanly to top-level <p>
+    await page.keyboard.press('Control+n');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.insertText('4. 测试\n5. <br />\n\n   是的方式飞');
+    await page.keyboard.press('Control+/');
+
+    const secondParaInLi5 = page.locator('.typeveil-prosemirror ol > li').nth(1).locator('p').nth(1);
+    await secondParaInLi5.click();
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Backspace');
+    await expect(page.locator('.typeveil-prosemirror ol > li')).toHaveCount(2);
+    await expect(page.locator('.typeveil-prosemirror ol > li').nth(1).locator('p')).toHaveCount(1);
+    await expect(page.locator('.typeveil-prosemirror ol > li').nth(1).locator('p')).toHaveText('是的方式飞');
+
+    await page.keyboard.press('Backspace');
+    await expect(page.locator('.typeveil-prosemirror ol > li')).toHaveCount(1);
+    await expect(page.locator('.typeveil-prosemirror > p', { hasText: '是的方式飞' })).toHaveCount(1);
+  });
+
+  test('covers review fixes: adjacent block focus, nested blockquote escape, nested mark step-in, 1-char ArrowLeft, directional inline math, and link Esc with FindBar', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', {
+        value: 'Win32',
+        configurable: true,
+      });
+    });
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    const setCaretAtText = async (selector: string, text: string, offset: number) => {
+      await page.locator(selector, { hasText: text }).first().click();
+      await page.evaluate(
+        ({ sel, txt, off }) => {
+          const el = Array.from(document.querySelectorAll(sel)).find((n) => n.textContent === txt);
+          if (!el) throw new Error(`Element not found: ${sel} (${txt})`);
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          const textNode = walker.nextNode();
+          if (!textNode) throw new Error(`Text node not found in ${sel}`);
+          const range = document.createRange();
+          range.setStart(textNode, off);
+          range.collapse(true);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        },
+        { sel: selector, txt: text, off: offset },
+      );
+    };
+
+    // 1. Adjacent code_block -> math_block ArrowDown keeps math textarea focused & editable
+    await page.keyboard.press('Control+n');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.insertText(
+      '```js\nconst a = 1;\n```\n\n$$\nx^2\n$$\n\n上一段\n\n> ```js\n> const q = 2;\n> ```\n\n下一段',
+    );
+    await page.keyboard.press('Control+/');
+
+    const firstCm = page.locator('.typeveil-codeblock .cm-content').first();
+    await firstCm.click();
+    await page.keyboard.press('ArrowDown');
+    const mathTextarea = page.locator('.typeveil-math-block-textarea').first();
+    await expect(mathTextarea).toBeVisible();
+    await expect(mathTextarea).toBeFocused();
+    await page.keyboard.type('+1');
+    await expect(mathTextarea).toHaveValue('x^2+1');
+
+    // 2. Nested blockquote > code_block: ArrowUp escapes above blockquote, ArrowDown escapes below blockquote
+    const quotedCm = page.locator('.typeveil-prosemirror blockquote .typeveil-codeblock .cm-content').first();
+    await quotedCm.click();
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.type('顶');
+    await expect(page.locator('.typeveil-prosemirror > p', { hasText: '上一段' })).toContainText('顶');
+
+    await quotedCm.click();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('底');
+    await expect(page.locator('.typeveil-prosemirror > p', { hasText: '下一段' })).toContainText('底');
+
+    // 3. Nested **hello *world*** step-in + 1-char foo **x** ArrowLeft + directional inline math + FindBar Esc
+    await page.keyboard.press('Control+n');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.insertText(
+      '**hello *world***\n\nfoo **x**\n\n左 $x+y$ 中 $a+b$ 右\n\n[链接](https://example.com)',
+    );
+    await page.keyboard.press('Control+/');
+
+    // Step right from end of "hello " into "*world*" -> both ** and * reveal immediately
+    await setCaretAtText('.typeveil-prosemirror strong', 'hello ', 6);
+    await page.keyboard.press('ArrowRight');
+    const emOpen = await page
+      .locator('.typeveil-prosemirror em .typeveil-active-mark, .typeveil-prosemirror .typeveil-active-mark-em')
+      .first()
+      .getAttribute('data-mark-open');
+    expect(emOpen).toBe('*');
+
+    // Single-grapheme foo **x** -> ArrowLeft from right edge stops INSIDE **|x** first
+    await setCaretAtText('.typeveil-prosemirror strong', 'x', 1);
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.locator('.typeveil-prosemirror .typeveil-active-mark-strong')).toHaveCount(1);
+    await page.keyboard.type('A');
+    await expect(page.locator('.typeveil-prosemirror p').nth(1).locator('strong')).toHaveText('Ax');
+
+    // Directional inline math entry from left -> caret lands at start (0), not end
+    await page.locator('.typeveil-prosemirror p').nth(2).click();
+    await page.evaluate(() => {
+      const p = document.querySelectorAll('.typeveil-prosemirror p')[2];
+      const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+      const firstText = walker.nextNode();
+      if (!firstText) throw new Error('Missing leading text node before inline math');
+      const range = document.createRange();
+      range.setStart(firstText, firstText.textContent?.length ?? 0);
+      range.collapse(true);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    });
+    await page.keyboard.press('ArrowRight');
+    const mathInput = page.locator('.typeveil-math-inline-input');
+    await expect(mathInput).toBeVisible();
+    const selStart = await mathInput.evaluate((el) => (el as HTMLInputElement).selectionStart);
+    expect(selStart).toBe(0);
+    await mathInput.fill('z+1');
+    // Directly clicking second inline math commits first cleanly without re-entrant dispatch error
+    await page.locator('.typeveil-math-inline').nth(1).click();
+    await expect(page.locator('.typeveil-math-inline').first()).toHaveAttribute('data-latex', 'z+1');
+
+    // Link popover + FindBar: Escape closes FindBar first without stealing focus or hiding link popover prematurely
+    await setCaretAtText('.typeveil-prosemirror a', '链接', 1);
+    await expect(page.getByTestId('link-popover')).toBeVisible();
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('find-replace-bar')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('find-replace-bar')).toHaveCount(0);
+    await expect(page.getByTestId('link-popover')).toBeVisible();
+  });
 });
