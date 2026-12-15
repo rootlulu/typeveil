@@ -2,6 +2,12 @@
 
 发版更新日志维护于此文件。推送 `vX.Y.Z` 标签触发发版时，流水线会自动提取对应 `## vX.Y.Z` 章节写入 GitHub Release 与客户端自动更新清单 `latest.json` 的 `notes` 字段。
 
+## v0.3.4
+
+- 新增 VS Code 风格全局文件夹搜索：Rust 零依赖并行扫描与按窗口取消机制、右侧文件夹面板「文件 / 搜索」双标签、目录右键与 `Cmd/Ctrl+Shift+F` 范围锁定、跨目录外部文件夹选择、未保存标签页内存融合搜索与独立跳转高亮
+- 架构模块化拆分：拆出 `web-mock-bridge`、`css-sanitizer`、`useAppUpdater`、`export-styles` 与 `document-typography`，提升可维护性与测试隔离度
+- 修复自动化测试与三端打包流水线阻塞：同步修复 Rust 桌面端单测签名及 Linux CI Playwright 源码模式行号点击时序竞态，恢复 Windows / macOS / Linux 三端稳定发版
+
 ## v0.3.3
 
 - 安全与文件持久化加固：收紧会话与偏好私密目录/文件权限，Unix 只读文件保存改为明确提示拒绝覆写、新建文档遵循系统 `umask`，重命名拦截同目录硬链接覆盖，阻塞文件 I/O 迁至后台线程并补齐符号链接遍历与目录规模上限
