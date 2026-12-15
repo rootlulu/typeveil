@@ -1170,14 +1170,22 @@ test.describe('Typeveil core desktop workflow', () => {
 
     // Keep cursor on line 1, scroll viewport manually to bottom, then click bottom gutter line number:
     // scroll must NOT snap back to line 1 AND active line must move to the last line!
-    await page.getByTestId('editor-viewport').evaluate((el) => {
-      el.scrollTop = el.scrollHeight;
-    });
+    const lastLineNumber = String(longMd.split('\n').length);
+    const gutterItem = page
+      .locator('.typeveil-source-host .cm-lineNumbers .cm-gutterElement')
+      .filter({ hasText: new RegExp(`^${lastLineNumber}$`) });
+    await expect
+      .poll(async () => {
+        await page.getByTestId('editor-viewport').evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+        return gutterItem.isVisible();
+      })
+      .toBe(true);
     const scrollBefore = await page
       .getByTestId('editor-viewport')
       .evaluate((el) => el.scrollTop);
     expect(scrollBefore).toBeGreaterThan(100);
-    const gutterItem = page.locator('.typeveil-source-host .cm-lineNumbers .cm-gutterElement').last();
     await gutterItem.click();
     const scrollAfter = await page
       .getByTestId('editor-viewport')
