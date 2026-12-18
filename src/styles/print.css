@@ -70,6 +70,7 @@ body.exported-paper {
   .typeveil-link-popover,
   .typeveil-math-block-editor,
   .typeveil-math-inline-input,
+  .typeveil-frontmatter,
   .typeveil-html-toolbar,
   .typeveil-html-editor,
   .typeveil-html-badge,
@@ -159,7 +160,8 @@ body.exported-paper {
 
   .typeveil-prosemirror .typeveil-active-heading::before,
   .typeveil-prosemirror .typeveil-active-mark::before,
-  .typeveil-prosemirror .typeveil-active-mark::after {
+  .typeveil-prosemirror .typeveil-active-mark::after,
+  .typeveil-prosemirror .typeveil-pending-mark {
     content: none !important;
     display: none !important;
   }

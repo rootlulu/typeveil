@@ -1,4 +1,5 @@
 import type { CustomThemeItem, RenamedTabPayload, RestoredTabPayload } from '../bridge/tauri-api';
+import { extractLeadingFrontMatter } from '../editor/markdown-utils';
 
 export type EditorMode = 'rich' | 'source';
 export type BuiltinThemeName = 'github' | 'newsprint' | 'vue' | 'lapis' | 'night' | 'nord';
@@ -223,25 +224,47 @@ function sameToc(a: TocHeading[], b: TocHeading[]): boolean {
 }
 
 function cleanHeadingInlineText(raw: string): string {
-  return raw
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\*([^*]+)\*/g, '$1')
+  // Protect inline code spans so literal HTML/math/markdown tokens inside backticks stay intact.
+  const codePlaceholders: string[] = [];
+  const withCodeProtected = raw.replace(/(`+)([\s\S]*?)\1/g, (_m, _ticks, inner: string) => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(inner);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  const cleaned = withCodeProtected
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<img\b[^>]*\balt=(?:"([^"]*)"|'([^']*)')[^>]*>/gi, (_m, d1?: string, d2?: string) => d1 ?? d2 ?? '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^<>]*)?>/g, '')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/(?<!\$|\\)\$([^\s$](?:[^$\n]*[^\s$])?)\$(?!\$)/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1');
+
+  return cleaned
+    .replace(/\u0000CODE(\d+)\u0000/g, (_m, idxStr: string) => codePlaceholders[Number(idxStr)] ?? '')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
 export function extractMarkdownToc(markdown: string): TocHeading[] {
-  const lines = markdown.split('\n');
+  const lines = markdown.split(/\r?\n/);
   const toc: TocHeading[] = [];
   let inFence = false;
   let fenceChar = '';
   let fenceLen = 0;
+  let inHtmlComment = false;
 
-  for (let i = 0; i < lines.length; i++) {
+  // Skip leading YAML Front Matter so metadata lines & closing `---` never produce bogus headings.
+  const fm = extractLeadingFrontMatter(markdown);
+  const startLine = fm ? fm.lineCount : 0;
+
+  for (let i = startLine; i < lines.length; i++) {
     const rawLine = lines[i];
     const fenceMatch = rawLine.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
-    if (fenceMatch) {
+    if (fenceMatch && !inHtmlComment) {
       const markerSeq = fenceMatch[1];
       const rest = fenceMatch[2].trim();
       if (!inFence) {
@@ -257,6 +280,21 @@ export function extractMarkdownToc(markdown: string): TocHeading[] {
       }
     }
     if (inFence) continue;
+
+    if (inHtmlComment) {
+      const closePos = rawLine.indexOf('-->');
+      if (closePos >= 0) {
+        inHtmlComment = false;
+      }
+      continue;
+    }
+    const trimmedLine = rawLine.trim();
+    if (trimmedLine.startsWith('<!--')) {
+      if (!trimmedLine.includes('-->')) {
+        inHtmlComment = true;
+      }
+      continue;
+    }
 
     const headingMatch = rawLine.match(/^\s{0,3}(#{1,6})(?:\s+(.*))?$/);
     if (headingMatch) {

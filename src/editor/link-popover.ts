@@ -2,8 +2,9 @@ import type { MarkType } from '@milkdown/kit/prose/model';
 import type { EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
 import { desktopApi, isMacPlatform } from '../bridge/tauri-api';
 import { sanitizeHtmlHref } from './html-sanitizer';
+import { resolveCaretLinkEdge } from './wysiwyg-ergonomics';
 
-function sanitizeEditableLinkHref(raw: string): string | null {
+export function sanitizeEditableLinkHref(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   const safeAbs = sanitizeHtmlHref(trimmed);
@@ -24,6 +25,10 @@ function sanitizeEditableLinkHref(raw: string): string | null {
  * - Supports Apply, Open in external browser (`↗`), Unlink, right-edge viewport clamping, outside-click close,
  *   IME-safe Enter, and synchronous draft flush on Ctrl+S.
  */
+function isInternalAnchorHref(href: string): boolean {
+  return href.startsWith('#') && href.length > 1;
+}
+
 export class InlineLinkPopover {
   private el: HTMLDivElement;
   private input: HTMLInputElement;
@@ -39,15 +44,18 @@ export class InlineLinkPopover {
   private onOutsideDown: (e: MouseEvent) => void;
   private onWindowKeyDown: (e: KeyboardEvent) => void;
   private onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
+  private onNavigateAnchor?: (hash: string) => void;
   private draftToken = Symbol('link-popover-draft');
   private reportedDraftDirty = false;
 
   constructor(
     hostContainer: HTMLElement,
     onDraftDirtyChange?: (token: symbol, dirty: boolean) => void,
+    onNavigateAnchor?: (hash: string) => void,
   ) {
     this.hostContainer = hostContainer;
     this.onDraftDirtyChange = onDraftDirtyChange;
+    this.onNavigateAnchor = onNavigateAnchor;
     this.el = document.createElement('div');
     this.el.className = 'typeveil-link-popover';
     this.el.setAttribute('data-testid', 'link-popover');
@@ -84,9 +92,14 @@ export class InlineLinkPopover {
     });
     this.openBtn.addEventListener('click', (e) => {
       e.preventDefault();
-      const href = this.input.value.trim();
-      if (/^https?:\/\//i.test(href)) {
-        void desktopApi.openExternalUrl(href);
+      if (this.el.hidden || !this.activeRange) return;
+      const safeHref = sanitizeEditableLinkHref(this.input.value);
+      if (!safeHref) return;
+      if (isInternalAnchorHref(safeHref)) {
+        if (!this.commitHref(false)) return;
+        this.onNavigateAnchor?.(safeHref);
+      } else if (/^https?:\/\//i.test(safeHref)) {
+        void desktopApi.openExternalUrl(safeHref);
       }
     });
 
@@ -106,7 +119,7 @@ export class InlineLinkPopover {
 
     this.input.addEventListener('input', () => {
       const trimmed = this.input.value.trim();
-      this.openBtn.disabled = !/^https?:\/\//i.test(trimmed);
+      this.syncOpenButtonState(trimmed);
       this.setDraftDirty(!this.el.hidden && trimmed !== this.initialHref);
     });
 
@@ -164,14 +177,14 @@ export class InlineLinkPopover {
       return;
     }
 
-    const $pos = state.doc.resolve(from);
-    const activeMarks = state.storedMarks ?? $pos.marks();
-    const mark = activeMarks.find((m) => m.type === linkType);
-    if (!mark) {
+    const edge = resolveCaretLinkEdge(state, linkType);
+    if (!edge) {
       this.dismissedLinkKey = null;
       this.hide();
       return;
     }
+    const mark = edge.mark;
+    const $pos = state.doc.resolve(from);
 
     const targetHref = String(mark.attrs.href || '');
     const parent = $pos.parent;
@@ -225,7 +238,7 @@ export class InlineLinkPopover {
       this.initialHref = targetHref;
       this.initialTitle = typeof mark.attrs.title === 'string' ? mark.attrs.title : null;
       this.input.value = targetHref;
-      this.openBtn.disabled = !/^https?:\/\//i.test(targetHref);
+      this.syncOpenButtonState(targetHref);
       this.setDraftDirty(false);
     }
 
@@ -248,6 +261,17 @@ export class InlineLinkPopover {
       this.input.focus();
       this.input.select();
     }
+  }
+
+  private syncOpenButtonState(href: string): void {
+    const safe = sanitizeEditableLinkHref(href);
+    const isAnchor = Boolean(safe && isInternalAnchorHref(safe));
+    const isHttp = Boolean(safe && /^https?:\/\//i.test(safe));
+    this.openBtn.disabled = !(isAnchor || isHttp);
+    const mod = isMacPlatform() ? '⌘' : 'Ctrl';
+    this.openBtn.title = isAnchor
+      ? `跳转至文内标题 (${mod}+点击)`
+      : `在默认浏览器中打开链接 (${mod}+点击)`;
   }
 
   flushDraft(): void {
@@ -296,26 +320,26 @@ export class InlineLinkPopover {
     this.view.focus();
   }
 
-  private commitHref(refocusEditor: boolean): void {
-    if (!this.view || !this.linkType || !this.activeRange) return;
+  private commitHref(refocusEditor: boolean): boolean {
+    if (!this.view || !this.linkType || !this.activeRange) return false;
     const rawNext = this.input.value.trim();
     if (rawNext === this.initialHref) {
       this.hide();
       if (refocusEditor) this.view.focus();
-      return;
+      return true;
     }
     const safeHref = sanitizeEditableLinkHref(rawNext);
     if (safeHref === null) {
       this.input.value = this.initialHref;
       this.hide();
       if (refocusEditor) this.view.focus();
-      return;
+      return false;
     }
     const valid = this.resolveValidRange();
     if (!valid) {
       this.hide();
       if (refocusEditor) this.view.focus();
-      return;
+      return false;
     }
     let tr = this.view.state.tr.removeMark(valid.from, valid.to, this.linkType);
     if (safeHref) {
@@ -328,6 +352,7 @@ export class InlineLinkPopover {
     if (refocusEditor) {
       this.view.focus();
     }
+    return true;
   }
 
   hide(): void {

@@ -2700,6 +2700,67 @@ pub async fn read_document_by_path(
     .map_err(|e| format!("读取文档后台任务异常: {e}"))?
 }
 
+fn open_scoped_document_verified(
+    scope: &ActiveDocScope,
+) -> Result<(PathBuf, fs::File, fs::Metadata), String> {
+    let path = scope
+        .canonical_doc_path
+        .as_deref()
+        .ok_or_else(|| "当前文档尚未保存".to_string())?;
+    if path.parent() != Some(scope.canonical_dir.as_path()) {
+        return Err("文档路径与授权目录不一致，已中止重载".to_string());
+    }
+    let expected_dir_id = scope
+        .parent_dir_id
+        .as_ref()
+        .ok_or_else(|| "文档父目录身份缺失，已中止重载".to_string())?;
+    let _ = verify_full_path_chain_no_symlinks(&scope.canonical_dir)?;
+
+    #[cfg(unix)]
+    let (file, meta) = {
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| "文档路径缺少有效文件名".to_string())?;
+        let mut name_comps = Path::new(file_name).components();
+        if !matches!(
+            (name_comps.next(), name_comps.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
+            return Err("文档文件名包含非法路径组件".to_string());
+        }
+        let pair = unix_openat::open_relative_file_under_dir(
+            &scope.canonical_dir,
+            Some(expected_dir_id),
+            &[file_name],
+        )
+        .map_err(|err| match err {
+            RelativeAssetOpenError::NotFound => "目标文档不存在或已被移动".to_string(),
+            RelativeAssetOpenError::BadRequest | RelativeAssetOpenError::Forbidden => {
+                "检测到文档所在目录身份变更或存在符号链接，已中止重载".to_string()
+            }
+        })?;
+        let _ = verify_full_path_chain_no_symlinks(&scope.canonical_dir)?;
+        pair
+    };
+
+    #[cfg(not(unix))]
+    let (file, meta) = {
+        let live_dir_id = VerifiedNodeId::from_dir_path_nofollow(&scope.canonical_dir)?;
+        if &live_dir_id != expected_dir_id {
+            return Err("检测到文档所在目录被外部替换，已中止重载".to_string());
+        }
+        let pair = open_file_nofollow(path)?;
+        let post_dir_id = VerifiedNodeId::from_dir_path_nofollow(&scope.canonical_dir)?;
+        if &post_dir_id != expected_dir_id {
+            return Err("检测到文档所在目录被外部替换，已中止重载".to_string());
+        }
+        let _ = verify_full_path_chain_no_symlinks(&scope.canonical_dir)?;
+        pair
+    };
+
+    Ok((path.to_path_buf(), file, meta))
+}
+
 #[tauri::command]
 pub async fn peek_current_document(
     app: AppHandle,
@@ -2715,10 +2776,8 @@ pub async fn peek_current_document(
         let scope = asset_registry
             .get_doc_scope_by_token(&window_label, &expected_doc_token)
             .ok_or_else(|| "当前文档尚未关联本地文件或已关闭".to_string())?;
-        let path = scope
-            .canonical_doc_path
-            .ok_or_else(|| "当前文档尚未保存".to_string())?;
-        let (raw, meta) = read_file_nofollow_bounded(&path, MAX_EXTERNAL_DOC_BYTES, "文档")?;
+        let (path, file, meta) = open_scoped_document_verified(&scope)?;
+        let raw = read_file_handle_bounded(file, &meta, MAX_EXTERNAL_DOC_BYTES, "文档")?;
         let byte_len = raw.len();
         let (content, eol, has_bom) = detect_text_meta(&raw)?;
         let line_count = content.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -3894,5 +3953,48 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_scoped_document_verified_allows_same_dir_replace_and_rejects_swapped_parent_dir() {
+        let base = std::env::temp_dir().join(format!("typeveil_scoped_peek_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let doc_dir = base.join("docs");
+        fs::create_dir_all(&doc_dir).unwrap();
+        let canonical_base = fs::canonicalize(&base).unwrap();
+        let canonical_doc_dir = canonical_base.join("docs");
+        let doc_path = canonical_doc_dir.join("note.md");
+        fs::write(&doc_path, "# v1\n").unwrap();
+
+        let registry = MdAssetRegistry::default();
+        let (doc, _) = load_verified_external_handle_document("main", &doc_path, &registry).unwrap();
+        let scope = registry
+            .get_doc_scope_by_token("main", &doc.doc_token)
+            .unwrap();
+
+        // 1. Atomic replacement inside the SAME authorized parent dir succeeds
+        let tmp_replace = canonical_doc_dir.join("note.md.tmp");
+        fs::write(&tmp_replace, "# v2\n").unwrap();
+        fs::rename(&tmp_replace, &doc_path).unwrap();
+        let (_, file, meta) = open_scoped_document_verified(&scope).unwrap();
+        let bytes = read_file_handle_bounded(file, &meta, MAX_EXTERNAL_DOC_BYTES, "文档").unwrap();
+        assert_eq!(bytes, b"# v2\n");
+
+        // 2. Replacing parent directory at the same path changes parent_dir_id and must be rejected
+        let moved_dir = canonical_base.join("docs_old");
+        fs::rename(&canonical_doc_dir, &moved_dir).unwrap();
+        fs::create_dir_all(&canonical_doc_dir).unwrap();
+        fs::write(&doc_path, "# spoofed\n").unwrap();
+        assert!(open_scoped_document_verified(&scope).is_err());
+
+        // 3. Unix: replacing parent directory with a symlink must also be rejected
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(&canonical_doc_dir).unwrap();
+            std::os::unix::fs::symlink(&moved_dir, &canonical_doc_dir).unwrap();
+            assert!(open_scoped_document_verified(&scope).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

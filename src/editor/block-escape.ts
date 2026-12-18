@@ -2,7 +2,22 @@ import type { Node as ProseNode } from '@milkdown/kit/prose/model';
 import { NodeSelection, Selection, TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
 
-const NON_TEXT_EXIT_BLOCKS = new Set(['code_block', 'math_block', 'table', 'hr']);
+const NON_TEXT_EXIT_BLOCKS = new Set([
+  'code_block',
+  'math_block',
+  'table',
+  'hr',
+  'frontmatter',
+  'toc_block',
+]);
+
+/**
+ * Returns the first valid body position in `doc`: strictly after a leading `frontmatter` block
+ * (YAML Front Matter must always remain child 0), or `0` otherwise.
+ */
+export function getBodyStartPos(doc: ProseNode): number {
+  return doc.firstChild?.type.name === 'frontmatter' ? doc.firstChild.nodeSize : 0;
+}
 
 function isSingleHtmlBlockParagraph(
   node: { type: { name: string }; childCount: number; firstChild: { type: { name: string } } | null } | null,
@@ -49,7 +64,11 @@ export function resolveOuterAfterPos(doc: ProseNode, blockEnd: number): number {
 
 function resolveArrowBlockNodeSelection(doc: ProseNode, sel: Selection): NodeSelection | null {
   if (sel instanceof NodeSelection) {
-    if (sel.node.type.name === 'code_block' || sel.node.type.name === 'math_block') {
+    if (
+      sel.node.type.name === 'code_block' ||
+      sel.node.type.name === 'math_block' ||
+      sel.node.type.name === 'frontmatter'
+    ) {
       return sel;
     }
     return null;
@@ -104,6 +123,7 @@ export function escapeBlockBoundary(
 
   const outerBeforePos = resolveOuterBeforePos(doc, blockStart);
   const outerAfterPos = resolveOuterAfterPos(doc, blockEnd);
+  const bodyStartPos = getBodyStartPos(doc);
 
   const findInsertablePos = (preferred: number, fallback: number): number | null => {
     const pType = state.schema.nodes.paragraph;
@@ -116,7 +136,8 @@ export function escapeBlockBoundary(
       if (!candidates.includes(ancPos)) candidates.push(ancPos);
     }
     for (const cand of candidates) {
-      if (cand < 0 || cand > doc.content.size) continue;
+      // Never insert any block before a leading YAML Front Matter node.
+      if (cand < bodyStartPos || cand > doc.content.size) continue;
       const $cand = doc.resolve(cand);
       if ($cand.parent.canReplaceWith($cand.index(), $cand.index(), pType)) {
         return cand;
@@ -156,8 +177,13 @@ export function escapeBlockBoundary(
   };
 
   if (dir === 'before') {
-    if (outerBeforePos <= 0) {
-      return mode === 'exit' && insertIfMissing ? insertParagraphAt(0, blockStart) : false;
+    // YAML Front Matter must stay child 0: never insert a paragraph above it.
+    if (targetNode.type.name === 'frontmatter') {
+      return false;
+    }
+
+    if (outerBeforePos <= bodyStartPos) {
+      return insertIfMissing ? insertParagraphAt(bodyStartPos, Math.max(bodyStartPos, blockStart)) : false;
     }
 
     const nearSel = Selection.near(doc.resolve(outerBeforePos), -1);

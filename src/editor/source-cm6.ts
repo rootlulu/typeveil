@@ -296,6 +296,13 @@ export class SourceCm6Controller {
     return this.view.state.doc.toString();
   }
 
+  getSelectedText(): string {
+    if (this.destroyed) return '';
+    const sel = this.view.state.selection.main;
+    if (sel.empty) return '';
+    return this.view.state.sliceDoc(sel.from, sel.to);
+  }
+
   getSelectedSingleLineText(): string {
     const sel = this.view.state.selection.main;
     if (sel.empty) return '';

@@ -12,11 +12,15 @@ export interface EditorWorkspaceHandle {
   waitUntilEditorReady: () => Promise<void>;
   waitUntilMounted: (tabId: string, docSessionKey: number) => Promise<boolean>;
   waitForImeSettled: () => Promise<boolean>;
+  isComposing: () => boolean;
   waitUntilSettledAndSync: (expectedTabId?: string) => Promise<string>;
   toggleSourceMode: () => Promise<void>;
   getExportHtml: (
     resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
   ) => Promise<string>;
+  getRichCopyPayload: (
+    resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
+  ) => Promise<{ html: string; plainText: string; isSelection: boolean; abortedNotice?: string }>;
   jumpToTocItem: (headingIndex: number, line: number) => void;
   execEditorCommand: (cmd: RichOrSourceCommand) => void;
   isCursorInTable: () => boolean;
@@ -48,6 +52,37 @@ interface EditorWorkspaceProps {
   onJumpHighlightChange?: (active: boolean) => void;
   onPasteImageFile: (file: File, ownerTabId: string) => void;
   onViewActivity?: () => void;
+}
+
+async function renderOffscreenExportHtml(
+  markdown: string,
+  docToken: string | null,
+  resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
+): Promise<string> {
+  // Mount an offscreen headless Milkdown snapshot renderer so exported/copied HTML from
+  // Source Mode is ALWAYS rich semantic HTML (incl. MathML & light Mermaid).
+  const offscreen = document.createElement('div');
+  offscreen.style.position = 'fixed';
+  offscreen.style.left = '-99999px';
+  offscreen.style.top = '0';
+  document.body.appendChild(offscreen);
+  const tempGuard = new ImeAndInputGuard();
+  const tempRich = new MilkdownHeadlessController(offscreen, {
+    initialMarkdown: markdown,
+    imeGuard: tempGuard,
+    getDocToken: () => docToken,
+    isTypewriterEnabled: () => false,
+    onUserMarkdownChange: () => {},
+    onActiveHeadingChange: () => {},
+    onPasteImageFile: () => {},
+  });
+  try {
+    await tempRich.init();
+    return await tempRich.buildSemanticExportHtml(resolveImages);
+  } finally {
+    await tempRich.destroy();
+    offscreen.remove();
+  }
 }
 
 export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspaceProps>(
@@ -443,6 +478,10 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           return (await imeGuardRef.current?.waitForSettled()) ?? true;
         },
 
+        isComposing() {
+          return Boolean(imeGuardRef.current?.isComposing);
+        },
+
         async waitUntilSettledAndSync(expectedTabId?: string) {
           await imeGuardRef.current?.waitForSettled();
           return syncNowInternal(expectedTabId);
@@ -453,6 +492,10 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           if (!settled) return;
           const effectiveMd = syncNowInternal();
           const snap = store.getState();
+          if (snap.hasUncommittedDraft) {
+            store.setStatusNotice('当前内嵌编辑区含未完成或非法内容，请修正后再切换模式');
+            return;
+          }
           if (snap.mode === 'rich') {
             const serialized = snap.richMutatedSinceSync ? effectiveMd : undefined;
             const targetMd = serialized ?? snap.currentMarkdown;
@@ -500,30 +543,30 @@ export const EditorWorkspace = forwardRef<EditorWorkspaceHandle, EditorWorkspace
           if (mountedTabIdRef.current === store.getState().activeTabId && richRef.current) {
             return richRef.current.buildSemanticExportHtml(resolveImages);
           }
-          // When exporting standalone HTML from Source Mode, mount an offscreen headless Milkdown
-          // snapshot renderer so exported HTML is ALWAYS rich semantic HTML (incl. MathML & light Mermaid)!
-          const offscreen = document.createElement('div');
-          offscreen.style.position = 'fixed';
-          offscreen.style.left = '-99999px';
-          offscreen.style.top = '0';
-          document.body.appendChild(offscreen);
-          const tempGuard = new ImeAndInputGuard();
-          const tempRich = new MilkdownHeadlessController(offscreen, {
-            initialMarkdown: curMarkdown,
-            imeGuard: tempGuard,
-            getDocToken: () => exportDocToken,
-            isTypewriterEnabled: () => false,
-            onUserMarkdownChange: () => {},
-            onActiveHeadingChange: () => {},
-            onPasteImageFile: () => {},
-          });
-          try {
-            await tempRich.init();
-            return await tempRich.buildSemanticExportHtml(resolveImages);
-          } finally {
-            await tempRich.destroy();
-            offscreen.remove();
+          return renderOffscreenExportHtml(curMarkdown, exportDocToken, resolveImages);
+        },
+
+        async getRichCopyPayload(resolveImages) {
+          const exportDocToken = store.getState().docToken;
+          if (mountedTabIdRef.current === store.getState().activeTabId) {
+            if (richRef.current) {
+              // Capture native code/HTML preview selections before any flushMarkdownSync can disturb DOM focus.
+              return richRef.current.buildRichCopyPayload(resolveImages);
+            }
+            if (sourceRef.current) {
+              const curMarkdown = syncNowInternal();
+              const selectedMd = sourceRef.current.getSelectedText();
+              if (selectedMd.length > 0) {
+                const html = await renderOffscreenExportHtml(selectedMd, exportDocToken, resolveImages);
+                return { html, plainText: selectedMd, isSelection: true };
+              }
+              const html = await renderOffscreenExportHtml(curMarkdown, exportDocToken, resolveImages);
+              return { html, plainText: curMarkdown, isSelection: false };
+            }
           }
+          const curMarkdown = syncNowInternal();
+          const html = await renderOffscreenExportHtml(curMarkdown, exportDocToken, resolveImages);
+          return { html, plainText: curMarkdown, isSelection: false };
         },
 
         jumpToTocItem(headingIndex: number, line: number) {

@@ -1350,6 +1350,33 @@ body,
   content: attr(data-mark-close);
 }
 
+.typeveil-prosemirror .typeveil-pending-mark {
+  display: inline;
+  pointer-events: none;
+  user-select: none;
+}
+
+.typeveil-prosemirror .typeveil-pending-mark::before,
+.typeveil-prosemirror .typeveil-pending-mark::after {
+  font-family: var(--font-mono);
+  font-weight: 400;
+  font-style: normal;
+  text-decoration: none;
+  font-size: 0.88em;
+  color: var(--text-muted);
+  opacity: 0.62;
+  pointer-events: none;
+  user-select: none;
+}
+
+.typeveil-prosemirror .typeveil-pending-mark[data-mark-open]::before {
+  content: attr(data-mark-open);
+}
+
+.typeveil-prosemirror .typeveil-pending-mark[data-mark-close]::after {
+  content: attr(data-mark-close);
+}
+
 /* Active Heading Left-Gutter H1..H6 Badge & 1-Click Switcher */
 .typeveil-heading-picker {
   position: absolute;
@@ -1815,6 +1842,59 @@ body,
   font-size: 13px;
   color: var(--text-muted);
   font-style: italic;
+}
+
+/* YAML Front Matter Card (Typora-style top metadata block) */
+.typeveil-frontmatter {
+  margin: 0 0 1.35em;
+  padding: 10px 14px 12px;
+  background: var(--code-bg);
+  border: 1px solid var(--sidebar-border);
+  border-radius: 6px;
+  transition: border-color 0.15s ease;
+}
+
+.typeveil-frontmatter.editing,
+.typeveil-frontmatter:hover {
+  border-color: var(--border-subtle);
+}
+
+.typeveil-frontmatter-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.typeveil-frontmatter-label {
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.typeveil-frontmatter-hint {
+  opacity: 0.78;
+}
+
+.typeveil-frontmatter-textarea {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 0;
+  resize: vertical;
+  outline: none;
+}
+
+.typeveil-frontmatter.editing .typeveil-frontmatter-textarea {
+  color: var(--text-primary);
 }
 
 /* Restricted Raw HTML Preview + Lazy Source Editor */

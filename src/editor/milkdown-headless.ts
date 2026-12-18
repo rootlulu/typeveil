@@ -5,17 +5,18 @@ import {
   editorViewOptionsCtx,
   remarkStringifyOptionsCtx,
   rootCtx,
+  serializerCtx,
 } from '@milkdown/kit/core';
 import { clipboard } from '@milkdown/kit/plugin/clipboard';
 import { history, redoCommand, undoCommand } from '@milkdown/kit/plugin/history';
-import { indent } from '@milkdown/kit/plugin/indent';
 import { trailing } from '@milkdown/kit/plugin/trailing';
 import {
   codeBlockSchema,
-  commonmark,
   createCodeBlockCommand,
+  headingIdGenerator,
   htmlSchema,
   imageSchema,
+  inlineCodeSchema,
   insertHrCommand,
   insertImageCommand,
   linkSchema,
@@ -29,38 +30,49 @@ import {
   wrapInHeadingCommand,
   wrapInOrderedListCommand,
 } from '@milkdown/kit/preset/commonmark';
-import { gfm, insertTableCommand, toggleStrikethroughCommand } from '@milkdown/kit/preset/gfm';
+import { insertTableCommand, toggleStrikethroughCommand } from '@milkdown/kit/preset/gfm';
 import { lift } from '@milkdown/kit/prose/commands';
 import { keymap as proseKeymap } from '@milkdown/kit/prose/keymap';
-import type { Mark, Node as ProseNode } from '@milkdown/kit/prose/model';
-import { liftListItem } from '@milkdown/kit/prose/schema-list';
+import { DOMSerializer, type Mark } from '@milkdown/kit/prose/model';
 import {
-  type EditorState,
   NodeSelection,
   Plugin,
   PluginKey,
   TextSelection,
-  type Transaction,
 } from '@milkdown/kit/prose/state';
 import {
-  TableMap,
-  addRowAfter,
+  CellSelection,
   goToNextCell,
   isInTable,
   selectedRect,
 } from '@milkdown/kit/prose/tables';
-import { Decoration, DecorationSet } from '@milkdown/kit/prose/view';
+import { Decoration, DecorationSet, type EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
 import { $prose, $view, callCommand, getMarkdown } from '@milkdown/kit/utils';
 import { desktopApi, resolveMdAssetUrl } from '../bridge/tauri-api';
 import { escapeBlockBoundary, resolveOuterAfterPos } from './block-escape';
 import { COMMON_EDITOR_CONTENT_ATTRS } from './cm6-theme';
 import { CodeBlockCm6NodeView } from './codeblock-cm6-nodeview';
+import {
+  createFrontmatterViewPlugin,
+  frontmatterSchema,
+  remarkFrontmatterPlugin,
+} from './frontmatter-plugin';
 import { HeadingLevelPicker } from './heading-picker';
 import { SafeHtmlNodeView } from './html-nodeview';
-import { sanitizeHtmlHref, sanitizeHtmlImageSrc, unwrapHtmlNodesForExport } from './html-sanitizer';
+import {
+  sanitizeHtmlHref,
+  sanitizeHtmlImageSrc,
+  sanitizeRawHtml,
+  unwrapHtmlNodesForExport,
+} from './html-sanitizer';
 import type { ImeAndInputGuard } from './ime-guard';
 import { SafeImageNodeView } from './image-nodeview';
 import { InlineLinkPopover } from './link-popover';
+import {
+  buildUniqueHeadingIds,
+  findHeadingIndexForAnchor,
+  slugifyHeadingText,
+} from './markdown-utils';
 import {
   createMathViewPlugins,
   insertMathBlockCommand,
@@ -73,6 +85,15 @@ import {
   renderLatexSafe,
 } from './math-plugin';
 import { renderMermaidDiagram } from './mermaid-renderer';
+import {
+  buildStaticTocNavElement,
+  createTocViewPlugins,
+  extractProseHeadingText,
+  type InlineTocHeading,
+  InlineTocRegistry,
+  remarkTocBlockPlugin,
+  tocBlockSchema,
+} from './toc-plugin';
 import { stripMarkdownSyntaxForSearchMatch } from './global-search-utils';
 import {
   clearProseMirrorJumpHighlight,
@@ -85,12 +106,39 @@ import {
   updateProseMirrorSearch,
 } from './search-highlight';
 import { TableFloatingToolbar } from './table-toolbar';
+import {
+  ESCAPABLE_INLINE_MARKS,
+  buildErgonomicCommonmark,
+  buildErgonomicGfm,
+  configureWysiwygErgonomics,
+  createEndOfLineMarkEscapePlugin,
+  createGhostStoredMarksCleanupPlugin,
+  flexibleStrongStarInputRule,
+  handleEmptyListItemEnter,
+  handleInlineMathBackspace,
+  handleListGapBackspaceAutoJoin,
+  handleListItemBackspace,
+  handleSmartListDelete,
+  handleSmartListOrParagraphTab,
+  handleStableShiftEnter,
+  handleTableBoundaryDeleteGuard,
+  handleTableCellEnter,
+  insertTableRowAfterAndFocusColumn,
+  isPureTextParagraphAtEnd,
+  liveLinkInputRule,
+  pureTextCodeBlockInputRule,
+  resolveCaretLinkEdge,
+  spaceHrInputRule,
+  strictStrikethroughInputRule,
+  wordBoundedStrongUnderscoreInputRule,
+} from './wysiwyg-ergonomics';
+
+export { handleListItemBackspace };
 
 const focusBlockKey = new PluginKey<DecorationSet>('typeveilFocusActiveBlock');
 const calloutBlockKey = new PluginKey<DecorationSet>('typeveilCalloutBlocks');
 const liveSyntaxKey = new PluginKey<DecorationSet>('typeveilLiveSyntaxReveal');
 const INLINE_SYNTAX_MARKS = new Set(['inlineCode', 'strong', 'emphasis', 'strike_through']);
-const ESCAPABLE_INLINE_MARKS = new Set(['inlineCode', 'strong', 'emphasis', 'strike_through', 'link']);
 
 const INLINE_SYNTAX_META: Record<string, { token: string; cls: string; order: number }> = {
   strong: { token: '**', cls: 'typeveil-active-mark-strong', order: 0 },
@@ -127,74 +175,6 @@ function collectInlineMarkNames(marks: readonly { type: { name: string } }[]): S
 
 function collectEscapableMarks(marks: readonly Mark[]): Mark[] {
   return marks.filter((m) => ESCAPABLE_INLINE_MARKS.has(m.type.name));
-}
-
-export function handleListItemBackspace(
-  state: EditorState,
-  dispatch?: (tr: Transaction) => void,
-): boolean {
-  const { $from, empty } = state.selection;
-  if (!empty || $from.parentOffset !== 0) return false;
-  if ($from.parent.type.name !== 'paragraph' || $from.depth < 3) return false;
-
-  const liDepth = $from.depth - 1;
-  const li = $from.node(liDepth);
-  if (li.type.name !== 'list_item' || $from.index(liDepth) !== 0) return false;
-
-  const listDepth = liDepth - 1;
-  const list = $from.node(listDepth);
-  const indexInList = $from.index(listDepth);
-
-  // 1. Preceding sibling item is empty (`5.\n6. |text`): remove empty `5.` so `|text` moves onto `5.`.
-  if (indexInList > 0) {
-    const prevLi = list.child(indexInList - 1);
-    if (
-      prevLi.type === li.type &&
-      prevLi.childCount === 1 &&
-      prevLi.firstChild?.type.name === 'paragraph' &&
-      prevLi.firstChild.content.size === 0
-    ) {
-      if (dispatch) {
-        const prevEnd = $from.before(liDepth);
-        const prevStart = prevEnd - prevLi.nodeSize;
-        dispatch(state.tr.delete(prevStart, prevEnd).scrollIntoView());
-      }
-      return true;
-    }
-  }
-
-  // 2. First item of a nested list under a parent item with an empty first paragraph (`5.\n  ○ |text`):
-  // promote `|text` directly into `5. |text`, keeping extra child blocks and remaining nested siblings.
-  if (indexInList === 0 && listDepth >= 2) {
-    const parentLiDepth = listDepth - 1;
-    const parentLi = $from.node(parentLiDepth);
-    if (
-      parentLi.type === li.type &&
-      $from.index(parentLiDepth) === 1 &&
-      parentLi.firstChild?.type.name === 'paragraph' &&
-      parentLi.firstChild.content.size === 0
-    ) {
-      if (dispatch) {
-        const replacement: ProseNode[] = [li.firstChild!];
-        for (let i = 1; i < li.childCount; i++) {
-          replacement.push(li.child(i));
-        }
-        if (list.childCount > 1) {
-          replacement.push(list.copy(list.content.cut(li.nodeSize)));
-        }
-        const replaceFrom = $from.start(parentLiDepth);
-        const replaceTo = $from.after(listDepth);
-        const tr = state.tr.replaceWith(replaceFrom, replaceTo, replacement);
-        tr.setSelection(TextSelection.create(tr.doc, replaceFrom + 1));
-        dispatch(tr.scrollIntoView());
-      }
-      return true;
-    }
-  }
-
-  // 3. Typora behavior: Backspace at start of a list item lifts one level (nested -> outer list;
-  // top-level -> normal paragraph) instead of swallowing into the previous list item as a 2nd paragraph.
-  return liftListItem(li.type)(state, dispatch);
 }
 
 export type RichOrSourceCommand =
@@ -251,6 +231,7 @@ export class MilkdownHeadlessController {
   private tableToolbar: TableFloatingToolbar | null = null;
   private headingPicker: HeadingLevelPicker | null = null;
   private mathDrafts = new MathDraftRegistry();
+  private inlineToc = new InlineTocRegistry();
   private proseHost: HTMLDivElement | null = null;
   private mountEl: HTMLElement;
   private callbacks: MilkdownHeadlessCallbacks;
@@ -265,6 +246,7 @@ export class MilkdownHeadlessController {
   private detachDomListeners: (() => void) | null = null;
   private detachScrollRestore: (() => void) | null = null;
   private restoringScroll = false;
+  private toggleEmptyInlineCodeFn: ((view: ProseEditorView) => boolean) | null = null;
 
   constructor(mountEl: HTMLElement, callbacks: MilkdownHeadlessCallbacks) {
     this.mountEl = mountEl;
@@ -278,7 +260,13 @@ export class MilkdownHeadlessController {
     this.proseHost = proseHost;
     this.mountEl.appendChild(proseHost);
 
-    const popover = new InlineLinkPopover(this.mountEl, this.callbacks.onDraftDirtyChange);
+    const popover = new InlineLinkPopover(
+      this.mountEl,
+      this.callbacks.onDraftDirtyChange,
+      (hash) => {
+        this.scrollToHeadingAnchor(hash);
+      },
+    );
     this.popover = popover;
 
     const tableToolbar = new TableFloatingToolbar(this.mountEl);
@@ -317,8 +305,21 @@ export class MilkdownHeadlessController {
           this.callbacks.imeGuard,
           this.mathDrafts,
           this.callbacks.onDraftDirtyChange,
+          (hash) => {
+            this.scrollToHeadingAnchor(hash);
+          },
         ),
     );
+
+    const frontmatterViewPlugin = createFrontmatterViewPlugin(
+      this.callbacks.imeGuard,
+      this.mathDrafts,
+      this.callbacks.onDraftDirtyChange,
+    );
+
+    const [tocViewPlugin, tocSyncPlugin] = createTocViewPlugins(this.inlineToc, (headingIdx) => {
+      this.scrollToHeadingIndex(headingIdx);
+    });
 
     const [mathInlineView, mathBlockView, mathPrevHeadPlugin] = createMathViewPlugins(
       this.callbacks.imeGuard,
@@ -327,46 +328,36 @@ export class MilkdownHeadlessController {
     );
 
     let lastHeadingHashBumpAt = 0;
+    let inlineCodeTypingActive = false;
+    const inlineCodeContMeta = 'typeveilInlineCodeCont';
 
-    const insertRowAfterAndFocusFirstCell = (
-      state: Parameters<typeof addRowAfter>[0],
-      dispatch: Parameters<typeof addRowAfter>[1],
-    ): boolean => {
-      if (!isInTable(state)) return false;
-      let rect: ReturnType<typeof selectedRect>;
-      try {
-        rect = selectedRect(state);
-      } catch {
+    const toggleEmptyInlineCode = (view: ProseEditorView): boolean => {
+      const { state } = view;
+      const inlineCodeType = state.schema.marks.inlineCode;
+      if (!inlineCodeType) return false;
+      if (!state.selection.empty) {
+        inlineCodeTypingActive = false;
         return false;
       }
-      let capturedTr: Transaction | null = null;
-      const ok = addRowAfter(state, (tr) => {
-        capturedTr = tr;
-      });
-      if (!ok || !capturedTr) return false;
-      if (!dispatch) return true;
-      const tr: Transaction = capturedTr;
-      const tablePos = rect.tableStart - 1;
-      const tableNode = tr.doc.nodeAt(tablePos);
-      if (tableNode) {
-        const map = TableMap.get(tableNode);
-        const newRow = rect.bottom;
-        if (newRow < map.height && map.width > 0) {
-          let targetCol = 0;
-          if (newRow > 0) {
-            for (let c = 0; c < map.width; c++) {
-              if (map.map[newRow * map.width + c] !== map.map[(newRow - 1) * map.width + c]) {
-                targetCol = c;
-                break;
-              }
-            }
-          }
-          const cellRelPos = map.map[newRow * map.width + targetCol];
-          const cellContentPos = Math.min(rect.tableStart + cellRelPos + 1, tr.doc.content.size);
-          tr.setSelection(TextSelection.near(tr.doc.resolve(cellContentPos), 1));
-        }
+      const { $from } = state.selection;
+      if (
+        !$from.parent.isTextblock ||
+        $from.parent.type.spec.code ||
+        !$from.parent.type.allowsMarkType(inlineCodeType)
+      ) {
+        return true;
       }
-      dispatch(tr.scrollIntoView());
+      const currentMarks = state.storedMarks ?? $from.marks();
+      const hasCode = currentMarks.some((m) => m.type === inlineCodeType);
+      if (hasCode) {
+        inlineCodeTypingActive = false;
+        view.dispatch(
+          state.tr.setStoredMarks(currentMarks.filter((m) => m.type !== inlineCodeType)),
+        );
+      } else {
+        inlineCodeTypingActive = true;
+        view.dispatch(state.tr.setStoredMarks([inlineCodeType.create()]));
+      }
       return true;
     };
 
@@ -377,7 +368,7 @@ export class MilkdownHeadlessController {
     ) => {
       if (isInTable(state)) {
         // Typeveil table shortcut: Ctrl/Cmd+Enter inserts a new row below and focuses its first cell in one transaction.
-        return insertRowAfterAndFocusFirstCell(state, dispatch);
+        return insertTableRowAfterAndFocusColumn(state, dispatch, 'first');
       }
       if (state.selection instanceof NodeSelection && state.selection.node.isBlock && view) {
         if (!dispatch) return true;
@@ -386,34 +377,120 @@ export class MilkdownHeadlessController {
       return false;
     };
 
+    const handleBackspaceKey: Parameters<typeof proseKeymap>[0][string] = (state, dispatch) => {
+      const { $from, empty } = state.selection;
+      // Typeveil behavior: Backspace at start of heading steps level down (### -> ## -> # -> paragraph)
+      // even when the heading sits immediately below a table (after stepping down to paragraph, Backspace enters table).
+      if (empty && $from.parentOffset === 0 && $from.parent.type.name === 'heading') {
+        const curLevel = Number($from.parent.attrs.level) || 1;
+        const pos = $from.before($from.depth);
+        if (dispatch) {
+          if (curLevel > 1) {
+            const tr = state.tr.setNodeMarkup(pos, undefined, {
+              ...$from.parent.attrs,
+              level: curLevel - 1,
+            });
+            dispatch(tr);
+          } else {
+            const pType = state.schema.nodes.paragraph;
+            if (!pType) return false;
+            const tr = state.tr.setNodeMarkup(pos, pType, {});
+            dispatch(tr);
+          }
+        }
+        return true;
+      }
+      if (handleTableBoundaryDeleteGuard('backward', state, dispatch)) {
+        return true;
+      }
+      if (handleInlineMathBackspace(state, dispatch)) {
+        return true;
+      }
+      if (!empty || $from.parentOffset !== 0) return false;
+      // Backspace at start of first paragraph inside blockquote lifts cleanly out of blockquote
+      if (
+        $from.parent.type.name === 'paragraph' &&
+        $from.depth >= 2 &&
+        $from.node($from.depth - 1).type.name === 'blockquote' &&
+        $from.index($from.depth - 1) === 0
+      ) {
+        return lift(state, dispatch);
+      }
+      if (handleListItemBackspace(state, dispatch)) {
+        return true;
+      }
+      if (handleListGapBackspaceAutoJoin(state, dispatch)) {
+        return true;
+      }
+      return false;
+    };
+
     const blockquoteExitKeymap = $prose(() =>
       proseKeymap({
         Tab: (state, dispatch) => {
-          if (!isInTable(state)) return false;
-          // Move to next table cell; if already at the last cell, auto-append a new row in one transaction.
-          if (goToNextCell(1)(state, dispatch)) {
-            return true;
+          if (isInTable(state)) {
+            // Move to next table cell; if already at the last cell, auto-append a new row in one transaction.
+            if (goToNextCell(1)(state, dispatch)) {
+              return true;
+            }
+            return insertTableRowAfterAndFocusColumn(state, dispatch, 'first');
           }
-          return insertRowAfterAndFocusFirstCell(state, dispatch);
+          return handleSmartListOrParagraphTab('indent', state, dispatch);
+        },
+        'Shift-Tab': (state, dispatch) => {
+          if (isInTable(state)) {
+            return goToNextCell(-1)(state, dispatch);
+          }
+          return handleSmartListOrParagraphTab('outdent', state, dispatch);
+        },
+        'Mod-e': (_state, _dispatch, view) => {
+          if (!view || !view.state.selection.empty) return false;
+          return toggleEmptyInlineCode(view);
         },
         'Mod-Enter': addTableRowOrExitBlockShortcut,
         'Ctrl-Enter': addTableRowOrExitBlockShortcut,
-        'Shift-Enter': (state, dispatch) => {
-          if (!isInTable(state)) return false;
-          const brType = state.schema.nodes.hardbreak;
-          if (!brType) return false;
-          if (dispatch) {
-            dispatch(state.tr.replaceSelectionWith(brType.create()).scrollIntoView());
-          }
-          return true;
-        },
+        'Shift-Enter': (state, dispatch) => handleStableShiftEnter(state, dispatch),
         ArrowUp: (state, dispatch, view) => {
           if (!view) return false;
           if (state.selection instanceof NodeSelection && state.selection.node.isBlock) {
             if (!dispatch) return true;
-            return escapeBlockBoundary(view, state.selection.from, 'before', 'arrow', false);
+            return escapeBlockBoundary(
+              view,
+              state.selection.from,
+              'before',
+              'arrow',
+              state.selection.node.type.name !== 'frontmatter',
+            );
           }
-          return false;
+          if (!state.selection.empty || !isInTable(state)) return false;
+          let rect: ReturnType<typeof selectedRect>;
+          try {
+            rect = selectedRect(state);
+          } catch {
+            return false;
+          }
+          if (rect.top !== 0 || !view.endOfTextblock('up')) return false;
+          const { $from } = state.selection;
+          for (let d = $from.depth - 1; d >= 1; d--) {
+            const anc = $from.node(d);
+            if ($from.index(d) !== 0) {
+              return false;
+            }
+            const role = anc.type.spec.tableRole;
+            if (role === 'cell' || role === 'header_cell') break;
+          }
+          const tablePos = rect.tableStart - 1;
+          const prevBlock = state.doc.resolve(tablePos).nodeBefore;
+          const shouldEscape =
+            !prevBlock ||
+            prevBlock.type.name === 'frontmatter' ||
+            prevBlock.type.name === 'code_block' ||
+            prevBlock.type.name === 'math_block' ||
+            prevBlock.type.name === 'hr' ||
+            prevBlock.type.name === 'toc_block';
+          if (!shouldEscape) return false;
+          if (!dispatch) return true;
+          return escapeBlockBoundary(view, tablePos, 'before', 'arrow', true);
         },
         ArrowDown: (state, dispatch, view) => {
           if (!view) return false;
@@ -460,6 +537,22 @@ export class MilkdownHeadlessController {
           const activeEscapable = collectEscapableMarks(activeMarks);
           const afterMarks = $from.nodeAfter?.isText ? $from.nodeAfter.marks : [];
           const afterEscapable = collectEscapableMarks(afterMarks);
+          const linkType = state.schema.marks.link;
+          const linkEdge = linkType ? resolveCaretLinkEdge(state, linkType) : null;
+
+          // 0. Non-inclusive link natural right edge (`storedMarks === null`, popover visible):
+          // explicitly materialize `storedMarks` excluding `link` so popover hides in place.
+          if (linkEdge?.atNaturalRightEdge) {
+            if (dispatch) {
+              const nextMarks = activeMarks.filter(
+                (m) =>
+                  m.type !== linkType &&
+                  (!ESCAPABLE_INLINE_MARKS.has(m.type.name) || Boolean(m.isInSet(afterMarks))),
+              );
+              dispatch(state.tr.setStoredMarks(nextMarks));
+            }
+            return true;
+          }
 
           // 1. Typora-style right-edge escape: exit active inline/link mark(s) not continued on the right.
           if (activeEscapable.some((m) => !m.isInSet(afterMarks))) {
@@ -513,6 +606,8 @@ export class MilkdownHeadlessController {
           const activeEscapable = collectEscapableMarks(activeMarks);
           const beforeMarks = $from.nodeBefore?.isText ? $from.nodeBefore.marks : [];
           const beforeEscapable = collectEscapableMarks(beforeMarks);
+          const linkType = state.schema.marks.link;
+          const linkEdge = linkType ? resolveCaretLinkEdge(state, linkType) : null;
 
           // 1. Typora-style left-edge escape: exit active inline/link mark(s) not present on the left.
           if (activeEscapable.some((m) => !m.isInSet(beforeMarks))) {
@@ -526,7 +621,11 @@ export class MilkdownHeadlessController {
           }
 
           // 2. Re-enter an adjacent inline/link mark on the left from outside its closing delimiter.
-          if (beforeEscapable.some((m) => !m.isInSet(activeMarks))) {
+          // Skip burning a keystroke on a non-inclusive link's natural right edge (popover already open).
+          const effectiveActiveForLeftReentry = linkEdge?.atNaturalRightEdge
+            ? [...activeMarks, linkEdge.mark]
+            : activeMarks;
+          if (beforeEscapable.some((m) => !m.isInSet(effectiveActiveForLeftReentry))) {
             if (dispatch) {
               dispatch(state.tr.setStoredMarks(beforeMarks));
             }
@@ -558,9 +657,21 @@ export class MilkdownHeadlessController {
 
           return false;
         },
-        Enter: (state, dispatch) => {
-          const { $from, empty } = state.selection;
+        Enter: (state, dispatch, view) => {
+          const { selection } = state;
+          // Never allow Enter on a selected frontmatter node to insert a paragraph above pos 0.
+          if (selection instanceof NodeSelection && selection.node.type.name === 'frontmatter') {
+            if (!dispatch) return true;
+            return view ? escapeBlockBoundary(view, selection.from, 'after', 'exit', true) : true;
+          }
+          if (handleTableCellEnter(state, dispatch)) {
+            return true;
+          }
+          const { $from, empty } = selection;
           if (!empty) return false;
+          if (handleEmptyListItemEnter(state, dispatch)) {
+            return true;
+          }
           // Empty heading + Enter -> convert cleanly to normal paragraph (Typeveil behavior)
           if ($from.parent.type.name === 'heading' && $from.parent.content.size === 0) {
             const pType = state.schema.nodes.paragraph;
@@ -572,9 +683,9 @@ export class MilkdownHeadlessController {
             }
           }
 
-          // Typeveil Enter-triggered block shorthands on top-level paragraphs:
-          // ```lang + Enter, $$ + Enter, ---/*** /___ + Enter, | col1 | col2 | + Enter
-          if ($from.parent.type.name === 'paragraph' && $from.depth === 1) {
+          // Typeveil Enter-triggered block shorthands on pure unformatted top-level paragraphs at line end:
+          // ```lang + Enter, $$ + Enter, ---/*** /___ + Enter, [TOC] + Enter, | col1 | col2 | + Enter
+          if (isPureTextParagraphAtEnd(state)) {
             const lineText = $from.parent.textContent;
             const pos = $from.before(1);
             const endPos = pos + $from.parent.nodeSize;
@@ -618,6 +729,22 @@ export class MilkdownHeadlessController {
                   const pNode = pType.create();
                   const tr = state.tr.replaceWith(pos, endPos, [hrNode, pNode]);
                   tr.setSelection(TextSelection.create(tr.doc, pos + hrNode.nodeSize + 1));
+                  dispatch(tr.scrollIntoView());
+                }
+                return true;
+              }
+            }
+
+            // 3b. [TOC] / [toc] + Enter -> Inline Table of Contents + fresh paragraph below
+            if (/^\s*\[toc\]\s*$/i.test(lineText)) {
+              const tocType = state.schema.nodes.toc_block;
+              const pType = state.schema.nodes.paragraph;
+              if (tocType && pType) {
+                if (dispatch) {
+                  const tocNode = tocType.create();
+                  const pNode = pType.create();
+                  const tr = state.tr.replaceWith(pos, endPos, [tocNode, pNode]);
+                  tr.setSelection(TextSelection.create(tr.doc, pos + tocNode.nodeSize + 1));
                   dispatch(tr.scrollIntoView());
                 }
                 return true;
@@ -678,44 +805,13 @@ export class MilkdownHeadlessController {
           }
           return false;
         },
-        Backspace: (state, dispatch) => {
-          const { $from, empty } = state.selection;
-          if (!empty || $from.parentOffset !== 0) return false;
-          // Typeveil behavior: Backspace at start of heading steps level down (### -> ## -> # -> paragraph)
-          // instead of awkwardly merging the heading into the previous block.
-          if ($from.parent.type.name === 'heading') {
-            const curLevel = Number($from.parent.attrs.level) || 1;
-            const pos = $from.before($from.depth);
-            if (dispatch) {
-              if (curLevel > 1) {
-                const tr = state.tr.setNodeMarkup(pos, undefined, {
-                  ...$from.parent.attrs,
-                  level: curLevel - 1,
-                });
-                dispatch(tr);
-              } else {
-                const pType = state.schema.nodes.paragraph;
-                if (!pType) return false;
-                const tr = state.tr.setNodeMarkup(pos, pType, {});
-                dispatch(tr);
-              }
-            }
-            return true;
-          }
-          // Backspace at start of first paragraph inside blockquote lifts cleanly out of blockquote
-          if (
-            $from.parent.type.name === 'paragraph' &&
-            $from.depth >= 2 &&
-            $from.node($from.depth - 1).type.name === 'blockquote' &&
-            $from.index($from.depth - 1) === 0
-          ) {
-            return lift(state, dispatch);
-          }
-          if (handleListItemBackspace(state, dispatch)) {
-            return true;
-          }
-          return false;
-        },
+        Backspace: handleBackspaceKey,
+        'Mod-Backspace': (state, dispatch) => handleTableBoundaryDeleteGuard('backward', state, dispatch),
+        'Shift-Backspace': (state, dispatch) => handleTableBoundaryDeleteGuard('backward', state, dispatch),
+        Delete: (state, dispatch, view) =>
+          handleTableBoundaryDeleteGuard('forward', state, dispatch) ||
+          handleSmartListDelete(state, dispatch, view),
+        'Mod-Delete': (state, dispatch) => handleTableBoundaryDeleteGuard('forward', state, dispatch),
       }),
     );
 
@@ -856,6 +952,41 @@ export class MilkdownHeadlessController {
               decos.push(Decoration.inline(segFrom, segTo, attrs));
             }
           }
+
+          // M8: Show pending inline mark delimiters on empty caret when storedMarks are explicitly armed
+          // (e.g. Ctrl+B / Ctrl+I / Ctrl+` before typing the first character).
+          if (state.storedMarks && state.storedMarks.length > 0) {
+            const pendingNames = Array.from(collectInlineMarkNames(state.storedMarks)).filter(
+              (name) => !activeMarks || !activeMarks.has(name),
+            );
+            if (pendingNames.length > 0) {
+              pendingNames.sort(
+                (a, b) => (INLINE_SYNTAX_META[a]?.order ?? 99) - (INLINE_SYNTAX_META[b]?.order ?? 99),
+              );
+              const openTok = pendingNames.map((n) => INLINE_SYNTAX_META[n]?.token ?? '').join('');
+              const closeTok = [...pendingNames]
+                .reverse()
+                .map((n) => INLINE_SYNTAX_META[n]?.token ?? '')
+                .join('');
+              if (openTok) {
+                decos.push(
+                  Decoration.widget(
+                    selection.from,
+                    () => {
+                      const el = document.createElement('span');
+                      el.className = 'typeveil-pending-mark';
+                      el.setAttribute('data-mark-open', openTok);
+                      el.setAttribute('data-mark-close', closeTok);
+                      el.contentEditable = 'false';
+                      el.setAttribute('aria-hidden', 'true');
+                      return el;
+                    },
+                    { side: -1, key: `pending-${openTok}` },
+                  ),
+                );
+              }
+            }
+          }
         }
 
         return decos.length > 0 ? DecorationSet.create(doc, decos) : DecorationSet.empty;
@@ -957,8 +1088,39 @@ export class MilkdownHeadlessController {
     const typeveilInteractionPlugin = $prose((ctx) => {
       const linkType = linkSchema.type(ctx);
       const listItemType = listItemSchema.type(ctx);
+      const inlineCodeType = inlineCodeSchema.type(ctx);
       return new Plugin({
         appendTransaction: (transactions, oldState, newState) => {
+          // M8: Keep empty-selection inlineCode armed across contiguous typing (since inlineCode is inclusive: false),
+          // resetting immediately on any non-insert navigation, deletion, newline, explicit storedMarks clear, or undo.
+          if (inlineCodeTypingActive && !transactions.some((tr) => Boolean(tr.getMeta(inlineCodeContMeta)))) {
+            const hasHistory = transactions.some((tr) => Boolean(tr.getMeta('history$')));
+            const docChanged = transactions.some((tr) => tr.docChanged);
+            const { $from, empty } = newState.selection;
+            if (
+              !hasHistory &&
+              docChanged &&
+              empty &&
+              newState.doc.content.size > oldState.doc.content.size &&
+              $from.parent.isTextblock &&
+              $from.nodeBefore?.isText &&
+              $from.nodeBefore.marks.some((m) => m.type === inlineCodeType) &&
+              !(newState.storedMarks && !newState.storedMarks.some((m) => m.type === inlineCodeType))
+            ) {
+              return newState.tr
+                .setStoredMarks($from.nodeBefore.marks)
+                .setMeta('addToHistory', false)
+                .setMeta(inlineCodeContMeta, true);
+            }
+            const explicitCodeArmed =
+              !docChanged &&
+              newState.storedMarks !== null &&
+              newState.storedMarks.some((m) => m.type === inlineCodeType);
+            if (!explicitCodeArmed) {
+              inlineCodeTypingActive = false;
+            }
+          }
+
           // Typeveil task list ergonomics: pressing Enter on a checked task `- [x] done|` creates
           // a NEW unchecked task `- [ ] |` instead of inheriting `checked: true`.
           if (!transactions.some((tr) => tr.docChanged)) return null;
@@ -1039,8 +1201,10 @@ export class MilkdownHeadlessController {
               if (anchor instanceof HTMLAnchorElement) {
                 event.preventDefault();
                 if (event.ctrlKey || event.metaKey) {
-                  const href = anchor.getAttribute('href') || '';
-                  if (/^https?:\/\//i.test(href)) {
+                  const href = (anchor.getAttribute('href') || '').trim();
+                  if (href.startsWith('#') && href.length > 1) {
+                    this.scrollToHeadingAnchor(href);
+                  } else if (/^https?:\/\//i.test(href)) {
                     void desktopApi.openExternalUrl(href);
                   }
                 }
@@ -1135,10 +1299,13 @@ export class MilkdownHeadlessController {
       });
     });
 
+    this.toggleEmptyInlineCodeFn = toggleEmptyInlineCode;
+
     const editor = Editor.make()
       .config((ctx) => {
         ctx.set(rootCtx, proseHost);
         ctx.set(defaultValueCtx, this.callbacks.initialMarkdown);
+        ctx.set(headingIdGenerator.key, (node) => slugifyHeadingText(extractProseHeadingText(node)));
         ctx.update(remarkStringifyOptionsCtx, (prev) => ({
           ...prev,
           bullet: '-' as const,
@@ -1147,6 +1314,7 @@ export class MilkdownHeadlessController {
           rule: '-' as const,
           listItemIndent: 'one' as const,
         }));
+        configureWysiwygErgonomics(ctx);
         ctx.update(editorViewOptionsCtx, (prev) => ({
           ...prev,
           attributes: {
@@ -1157,8 +1325,18 @@ export class MilkdownHeadlessController {
         }));
       })
       .use(blockquoteExitKeymap)
-      .use(commonmark)
-      .use(gfm)
+      .use(buildErgonomicCommonmark())
+      .use(buildErgonomicGfm())
+      .use(strictStrikethroughInputRule)
+      .use(flexibleStrongStarInputRule)
+      .use(wordBoundedStrongUnderscoreInputRule)
+      .use(liveLinkInputRule)
+      .use(pureTextCodeBlockInputRule)
+      .use(spaceHrInputRule)
+      .use(remarkFrontmatterPlugin)
+      .use(frontmatterSchema)
+      .use(remarkTocBlockPlugin)
+      .use(tocBlockSchema)
       .use(remarkMathPlugin)
       .use(mathInlineSchema)
       .use(mathBlockSchema)
@@ -1167,12 +1345,16 @@ export class MilkdownHeadlessController {
       .use(mathBlockInputRule)
       .use(history)
       .use(typeveilInteractionPlugin)
+      .use($prose(() => createGhostStoredMarksCleanupPlugin()))
+      .use($prose(() => createEndOfLineMarkEscapePlugin()))
       .use(clipboard)
-      .use(indent)
       .use(trailing)
       .use(codeBlockViewPlugin)
       .use(safeImageViewPlugin)
       .use(safeHtmlViewPlugin)
+      .use(frontmatterViewPlugin)
+      .use(tocViewPlugin)
+      .use(tocSyncPlugin)
       .use(mathInlineView)
       .use(mathBlockView)
       .use(mathPrevHeadPlugin)
@@ -1202,7 +1384,7 @@ export class MilkdownHeadlessController {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.typeveil-codeblock, .typeveil-math-block, .typeveil-math-inline, .typeveil-link-popover, .typeveil-html-node',
+          '.typeveil-codeblock, .typeveil-math-block, .typeveil-math-inline, .typeveil-link-popover, .typeveil-html-node, .typeveil-frontmatter',
         )
       ) {
         return;
@@ -1589,21 +1771,42 @@ export class MilkdownHeadlessController {
     });
   }
 
-  private getMarkdownHeadingElements(): HTMLElement[] {
-    if (!this.proseHost) return [];
-    return Array.from(this.proseHost.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).filter(
-      (el) =>
-        !el.closest('[data-typeveil-html-node], blockquote, li') &&
-        (el.textContent?.trim().length ?? 0) > 0,
-    );
+  private getLiveMarkdownHeadings(): Array<{ el: HTMLElement; text: string }> {
+    if (!this.editor || this.destroyed) return [];
+    return this.editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const out: Array<{ el: HTMLElement; text: string }> = [];
+      view.state.doc.forEach((node, pos) => {
+        if (node.type.name !== 'heading') return;
+        const text = extractProseHeadingText(node);
+        if (!text) return;
+        const dom = view.nodeDOM(pos);
+        if (dom instanceof HTMLElement) {
+          out.push({ el: dom, text });
+        }
+      });
+      return out;
+    });
   }
 
   scrollToHeadingIndex(headingIdx: number): void {
-    const headings = this.getMarkdownHeadingElements();
-    const target = headings[headingIdx];
+    const headings = this.getLiveMarkdownHeadings();
+    const target = headings[headingIdx]?.el;
     if (target instanceof HTMLElement) {
       target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      this.callbacks.onActiveHeadingChange(headingIdx);
     }
+  }
+
+  scrollToHeadingAnchor(rawHash: string): boolean {
+    const headings = this.getLiveMarkdownHeadings();
+    const idx = findHeadingIndexForAnchor(
+      rawHash,
+      headings.map((h) => ({ text: h.text, id: h.el.id })),
+    );
+    if (idx < 0) return false;
+    this.scrollToHeadingIndex(idx);
+    return true;
   }
 
   private reportActiveHeadingFromSelection(view: { state: { doc: Parameters<typeof DecorationSet.create>[0]; selection: { head: number } } }): void {
@@ -1611,7 +1814,7 @@ export class MilkdownHeadlessController {
     let current = 0;
     const cursorPos = view.state.selection.head;
     view.state.doc.forEach((node, pos) => {
-      if (node.type.name === 'heading' && node.textContent.trim().length > 0) {
+      if (node.type.name === 'heading' && extractProseHeadingText(node).length > 0) {
         if (pos <= cursorPos) {
           headingIdx = current;
         }
@@ -1627,12 +1830,12 @@ export class MilkdownHeadlessController {
     if (this.destroyed || !this.proseHost) return;
     const viewport = this.mountEl.parentElement;
     if (!viewport) return;
-    const headings = this.getMarkdownHeadingElements();
+    const headings = this.getLiveMarkdownHeadings();
     if (headings.length === 0) return;
     const vpTop = viewport.getBoundingClientRect().top + 96;
     let activeIdx = 0;
     for (let i = 0; i < headings.length; i++) {
-      if (headings[i].getBoundingClientRect().top <= vpTop) {
+      if (headings[i].el.getBoundingClientRect().top <= vpTop) {
         activeIdx = i;
       } else {
         break;
@@ -1712,9 +1915,16 @@ export class MilkdownHeadlessController {
       case 'strike':
         this.editor.action(callCommand(toggleStrikethroughCommand.key));
         break;
-      case 'inline_code':
-        this.editor.action(callCommand(toggleInlineCodeCommand.key));
+      case 'inline_code': {
+        const handledEmpty = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          return this.toggleEmptyInlineCodeFn ? this.toggleEmptyInlineCodeFn(view) : false;
+        });
+        if (!handledEmpty) {
+          this.editor.action(callCommand(toggleInlineCodeCommand.key));
+        }
         break;
+      }
       case 'link':
         this.insertOrEditLink();
         break;
@@ -1784,7 +1994,7 @@ export class MilkdownHeadlessController {
         return;
       }
       if (empty) {
-        if ((view.state.storedMarks ?? $from.marks()).some((m) => m.type === linkType)) {
+        if (resolveCaretLinkEdge(view.state, linkType)) {
           this.popover?.inspectSelection(view, linkType, true);
           return;
         }
@@ -1878,41 +2088,143 @@ export class MilkdownHeadlessController {
     });
   }
 
-  async buildSemanticExportHtml(
-    resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
-  ): Promise<string> {
-    this.flushMarkdownSync();
-    const pmRoot = this.proseHost?.querySelector('.typeveil-prosemirror');
-    if (!pmRoot) return '';
-    const clone = pmRoot.cloneNode(true) as HTMLElement;
+  private extractExportHeadingText(root: HTMLElement): string {
+    const parts: string[] = [];
+    const walk = (node: Node) => {
+      if (node.nodeType === 3) {
+        parts.push(node.nodeValue ?? '');
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node as HTMLElement;
+      if (el.hasAttribute('data-math-inline')) {
+        parts.push(el.getAttribute('data-latex') ?? '');
+        return;
+      }
+      if (el.tagName === 'IMG') {
+        const alt = el.getAttribute('alt') ?? '';
+        if (alt) parts.push(alt);
+        return;
+      }
+      if (el.tagName === 'BR') {
+        parts.push(' ');
+        return;
+      }
+      for (let ch = el.firstChild; ch; ch = ch.nextSibling) {
+        walk(ch);
+      }
+    };
+    walk(root);
+    return parts.join('').replace(/\s+/g, ' ').trim();
+  }
 
+  private async finalizeExportHtmlContainer(
+    container: HTMLElement,
+    resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
+    allowLiveTocFallback = true,
+  ): Promise<string> {
     // Strip ephemeral search/focus/live-syntax decorations from exported HTML.
-    clone.querySelectorAll('.typeveil-find-match').forEach((span) => {
+    container.querySelectorAll('.typeveil-find-match').forEach((span) => {
       span.replaceWith(...Array.from(span.childNodes));
     });
-    clone.querySelectorAll('.typeveil-focus-active-block').forEach((el) => {
+    container.querySelectorAll('.typeveil-focus-active-block').forEach((el) => {
       el.classList.remove('typeveil-focus-active-block');
     });
-    clone.querySelectorAll('.typeveil-active-heading').forEach((el) => {
+    container.querySelectorAll('.typeveil-active-heading').forEach((el) => {
       el.classList.remove('typeveil-active-heading');
       el.removeAttribute('data-heading-level');
     });
-    clone.querySelectorAll('.typeveil-active-mark').forEach((span) => {
+    container.querySelectorAll('.typeveil-active-mark').forEach((span) => {
       span.replaceWith(...Array.from(span.childNodes));
     });
-    clone.querySelectorAll('.typeveil-image-editor-bar, .typeveil-image-broken').forEach((el) => {
-      el.remove();
+    container
+      .querySelectorAll(
+        '.typeveil-image-editor-bar, .typeveil-image-broken, .typeveil-pending-mark, [data-frontmatter]',
+      )
+      .forEach((el) => {
+        el.remove();
+      });
+
+    // Tag true Markdown headings BEFORE unwrapping raw HTML nodes so headings inside raw HTML blocks
+    // never get mixed into exported TOC or heading ID allocation.
+    Array.from(container.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'))
+      .filter((el) => !el.closest('[data-typeveil-html-node], blockquote, li, td, th'))
+      .forEach((el) => {
+        el.setAttribute('data-typeveil-md-heading', 'true');
+      });
+
+    // Convert raw schema-serialized `html` atom nodes (`span[data-type="html"][data-value]`) into
+    // sanitized preview wrappers so selection slices follow the exact same HTML5 unwrap path as live DOM.
+    const docToken = this.callbacks.getDocToken();
+    const rawHtmlSpans = Array.from(
+      container.querySelectorAll<HTMLElement>('span[data-type="html"][data-value]'),
+    );
+    for (const rawSpan of rawHtmlSpans) {
+      const rawHtml = rawSpan.getAttribute('data-value') ?? '';
+      const sanitized = sanitizeRawHtml(rawHtml, document, docToken);
+      const wrapper = document.createElement('span');
+      wrapper.setAttribute('data-typeveil-html-node', 'true');
+      wrapper.setAttribute('data-html-kind', sanitized.kind);
+      wrapper.setAttribute('data-html-display', sanitized.isBlock ? 'block' : 'inline');
+      if (sanitized.kind === 'render') {
+        const preview = document.createElement('span');
+        preview.setAttribute('data-typeveil-html-preview', 'true');
+        preview.appendChild(sanitized.fragment);
+        wrapper.appendChild(preview);
+      }
+      rawSpan.replaceWith(wrapper);
+    }
+
+    unwrapHtmlNodesForExport(container);
+
+    // Collect Markdown heading text & stamp unique IDs AFTER unwrapping HTML (removing "HTML" badges)
+    // and BEFORE replacing `[data-math-inline]` with KaTeX MathML (avoiding double/triple text concatenation).
+    const taggedHeadings = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-typeveil-md-heading]'),
+    );
+    const exportHeadingEntries: Array<{ el: HTMLElement; text: string }> = [];
+    for (const el of taggedHeadings) {
+      el.removeAttribute('data-typeveil-md-heading');
+      const text = this.extractExportHeadingText(el);
+      if (text) {
+        exportHeadingEntries.push({ el, text });
+      }
+    }
+    const exportHeadingIds = buildUniqueHeadingIds(exportHeadingEntries.map((entry) => entry.text));
+    const exportHeadingElSet = new Set<HTMLElement>();
+    const usedExportIdSet = new Set<string>();
+    const exportedTocHeadings: InlineTocHeading[] = exportHeadingEntries.map((entry, idx) => {
+      const id = exportHeadingIds[idx];
+      entry.el.id = id;
+      exportHeadingElSet.add(entry.el);
+      usedExportIdSet.add(id);
+      const level = Math.max(1, Math.min(6, Number(entry.el.tagName.slice(1)) || 1));
+      return { index: idx, level, text: entry.text, id };
+    });
+    // Remove colliding IDs on non-TOC headings (e.g. inside blockquotes or raw HTML) so anchor targets stay unique.
+    container.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6').forEach((el) => {
+      if (!exportHeadingElSet.has(el) && el.id && usedExportIdSet.has(el.id)) {
+        el.removeAttribute('id');
+      }
     });
 
-    unwrapHtmlNodesForExport(clone);
-
     // Render Mermaid blocks in deterministic light ('neutral') SVG, and normal code blocks as static <pre><code>.
-    const codeBlocks = Array.from(clone.querySelectorAll<HTMLElement>('.typeveil-codeblock'));
+    const codeBlocks = Array.from(
+      container.querySelectorAll<HTMLElement>('.typeveil-codeblock, pre[data-language]'),
+    );
     for (const block of codeBlocks) {
-      const printPre = block.querySelector('.typeveil-codeblock-print-only');
-      const langInput = block.querySelector<HTMLInputElement>('.typeveil-codeblock-lang');
-      const lang = (langInput?.value || block.getAttribute('data-code-lang') || '').trim();
-      const rawCode = printPre?.textContent ?? '';
+      const isLiveNodeView = block.classList.contains('typeveil-codeblock');
+      let lang = '';
+      let rawCode = '';
+      if (isLiveNodeView) {
+        const printPre = block.querySelector('.typeveil-codeblock-print-only');
+        const langInput = block.querySelector<HTMLInputElement>('.typeveil-codeblock-lang');
+        lang = (langInput?.value || block.getAttribute('data-code-lang') || '').trim();
+        rawCode = printPre?.textContent ?? '';
+      } else {
+        lang = (block.getAttribute('data-language') || '').trim();
+        rawCode = block.querySelector('code')?.textContent ?? block.textContent ?? '';
+      }
 
       if (lang.toLowerCase() === 'mermaid' && rawCode.trim()) {
         const mmdRes = await renderMermaidDiagram(rawCode, 'light', true);
@@ -1934,7 +2246,7 @@ export class MilkdownHeadlessController {
     }
 
     // Export math formulas as standard self-contained MathML (zero external woff2 font dependency).
-    const inlineMaths = Array.from(clone.querySelectorAll<HTMLElement>('[data-math-inline]'));
+    const inlineMaths = Array.from(container.querySelectorAll<HTMLElement>('[data-math-inline]'));
     for (const node of inlineMaths) {
       const tex = node.getAttribute('data-latex') || '';
       const res = await renderLatexSafe(tex, false, 'mathml');
@@ -1948,7 +2260,7 @@ export class MilkdownHeadlessController {
       node.replaceWith(span);
     }
 
-    const blockMaths = Array.from(clone.querySelectorAll<HTMLElement>('[data-math-block]'));
+    const blockMaths = Array.from(container.querySelectorAll<HTMLElement>('[data-math-block]'));
     for (const node of blockMaths) {
       const tex = node.getAttribute('data-latex') || '';
       const res = await renderLatexSafe(tex, true, 'mathml');
@@ -1962,25 +2274,46 @@ export class MilkdownHeadlessController {
       node.replaceWith(div);
     }
 
-    const anchors = Array.from(clone.querySelectorAll<HTMLAnchorElement>('a[href]'));
+    const anchors = Array.from(container.querySelectorAll<HTMLAnchorElement>('a[href]'));
     for (const anchor of anchors) {
       const rawHref = anchor.getAttribute('href') || '';
       const safeHref = sanitizeHtmlHref(rawHref);
       if (safeHref) {
-        anchor.setAttribute('href', safeHref);
-        anchor.setAttribute('rel', 'noopener noreferrer');
+        if (safeHref.startsWith('#') && safeHref.length > 1) {
+          const matchedIdx = findHeadingIndexForAnchor(safeHref, exportedTocHeadings);
+          anchor.setAttribute(
+            'href',
+            matchedIdx >= 0 ? `#${encodeURIComponent(exportedTocHeadings[matchedIdx].id)}` : safeHref,
+          );
+        } else {
+          anchor.setAttribute('href', safeHref);
+          anchor.setAttribute('rel', 'noopener noreferrer');
+        }
       } else {
         anchor.removeAttribute('href');
       }
     }
 
-    const imgNodes = Array.from(clone.querySelectorAll<HTMLImageElement>('img[data-raw-src]'));
+    const tocBlocks = Array.from(container.querySelectorAll<HTMLElement>('[data-toc-block]'));
+    if (tocBlocks.length > 0) {
+      const tocHeadings =
+        exportedTocHeadings.length > 0
+          ? exportedTocHeadings
+          : allowLiveTocFallback
+            ? this.inlineToc.getHeadings()
+            : [];
+      for (const tocEl of tocBlocks) {
+        tocEl.replaceWith(buildStaticTocNavElement(document, tocHeadings));
+      }
+    }
+
+    const imgNodes = Array.from(container.querySelectorAll<HTMLImageElement>('img'));
     const relPaths = imgNodes
-      .map((img) => img.getAttribute('data-raw-src') || '')
+      .map((img) => img.getAttribute('data-raw-src') ?? img.getAttribute('src') ?? '')
       .filter((raw) => raw && !/^(https?:|data:|blob:)/i.test(raw));
     const inlinedMap = await resolveImages(Array.from(new Set(relPaths)));
     for (const img of imgNodes) {
-      const raw = img.getAttribute('data-raw-src') || '';
+      const raw = img.getAttribute('data-raw-src') ?? img.getAttribute('src') ?? '';
       img.removeAttribute('data-raw-src');
       if (raw) {
         if (Object.prototype.hasOwnProperty.call(inlinedMap, raw)) {
@@ -1992,7 +2325,235 @@ export class MilkdownHeadlessController {
         }
       }
     }
-    return clone.innerHTML;
+    return container.innerHTML;
+  }
+
+  async buildSemanticExportHtml(
+    resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
+  ): Promise<string> {
+    this.flushMarkdownSync();
+    const pmRoot = this.proseHost?.querySelector('.typeveil-prosemirror');
+    if (!pmRoot) return '';
+    const clone = pmRoot.cloneNode(true) as HTMLElement;
+    return this.finalizeExportHtmlContainer(clone, resolveImages);
+  }
+
+  async buildRichCopyPayload(
+    resolveImages: (relPaths: string[]) => Promise<Record<string, string>>,
+  ): Promise<{ html: string; plainText: string; isSelection: boolean; abortedNotice?: string }> {
+    if (!this.editor || this.destroyed) {
+      return { html: '', plainText: '', isSelection: false };
+    }
+
+    const closestEl = (node: Node | null, selector: string): HTMLElement | null => {
+      const el = node instanceof HTMLElement ? node : node?.parentElement ?? null;
+      return el?.closest<HTMLElement>(selector) ?? null;
+    };
+
+    // 1. Capture native DOM selection snapshots BEFORE any flushMarkdownSync (which could reset focus/selection).
+    const domSel = window.getSelection();
+    if (domSel && !domSel.isCollapsed && domSel.rangeCount > 0 && this.proseHost) {
+      const anchorInHost = Boolean(domSel.anchorNode && this.proseHost.contains(domSel.anchorNode));
+      const focusInHost = Boolean(domSel.focusNode && this.proseHost.contains(domSel.focusNode));
+      if (anchorInHost || focusInHost) {
+        // 1a. Embedded CM6 fenced code block selection
+        const anchorCodeCm = closestEl(domSel.anchorNode, '.typeveil-codeblock-cm');
+        const focusCodeCm = closestEl(domSel.focusNode, '.typeveil-codeblock-cm');
+        if (anchorCodeCm || focusCodeCm) {
+          if (anchorCodeCm && anchorCodeCm === focusCodeCm && this.proseHost.contains(anchorCodeCm)) {
+            const selectedCode = domSel.toString();
+            if (selectedCode.length > 0) {
+              const codeBlockEl = anchorCodeCm.closest<HTMLElement>('.typeveil-codeblock');
+              const lang = (
+                codeBlockEl?.querySelector<HTMLInputElement>('.typeveil-codeblock-lang')?.value ||
+                codeBlockEl?.getAttribute('data-code-lang') ||
+                ''
+              ).trim();
+              const container = document.createElement('div');
+              const pre = document.createElement('pre');
+              const code = document.createElement('code');
+              if (lang) code.className = `language-${lang}`;
+              code.textContent = selectedCode;
+              pre.appendChild(code);
+              container.appendChild(pre);
+              return { html: container.innerHTML, plainText: selectedCode, isSelection: true };
+            }
+          }
+          return {
+            html: '',
+            plainText: '',
+            isSelection: true,
+            abortedNotice: '当前跨区域选区不支持局部富文本复制，请缩小选区范围',
+          };
+        }
+
+        // 1b. Rendered HTML NodeView preview native DOM selection
+        const anchorPreview = closestEl(domSel.anchorNode, '[data-typeveil-html-preview]');
+        const focusPreview = closestEl(domSel.focusNode, '[data-typeveil-html-preview]');
+        if (anchorPreview || focusPreview) {
+          const previewOwner = anchorPreview?.closest<HTMLElement>('[data-typeveil-html-node]');
+          const isSingleRenderPreview =
+            Boolean(anchorPreview) &&
+            anchorPreview === focusPreview &&
+            this.proseHost.contains(anchorPreview!) &&
+            previewOwner?.getAttribute('data-html-kind') === 'render';
+          if (isSingleRenderPreview) {
+            const range = domSel.getRangeAt(0);
+            const frag = range.cloneContents();
+            const plainText = domSel.toString();
+            const container = document.createElement('div');
+            const firstEl = frag.firstElementChild;
+            if (firstEl && (firstEl.tagName === 'TD' || firstEl.tagName === 'TH')) {
+              const table = document.createElement('table');
+              const tbody = document.createElement('tbody');
+              const tr = document.createElement('tr');
+              tr.appendChild(frag);
+              tbody.appendChild(tr);
+              table.appendChild(tbody);
+              container.appendChild(table);
+            } else if (firstEl && firstEl.tagName === 'TR') {
+              const table = document.createElement('table');
+              const tbody = document.createElement('tbody');
+              tbody.appendChild(frag);
+              table.appendChild(tbody);
+              container.appendChild(table);
+            } else if (
+              firstEl &&
+              (firstEl.tagName === 'THEAD' ||
+                firstEl.tagName === 'TBODY' ||
+                firstEl.tagName === 'TFOOT')
+            ) {
+              const table = document.createElement('table');
+              table.appendChild(frag);
+              container.appendChild(table);
+            } else {
+              container.appendChild(frag);
+            }
+            const html = await this.finalizeExportHtmlContainer(container, resolveImages, false);
+            return { html, plainText, isSelection: true };
+          }
+          // Disjoint/cross-preview selection -> abort even if a stale ProseMirror selection exists.
+          return {
+            html: '',
+            plainText: '',
+            isSelection: true,
+            abortedNotice: '当前跨区域选区不支持局部富文本复制，请缩小选区范围',
+          };
+        }
+      }
+    }
+
+    // 2. Check ProseMirror selection: serialize ONLY the selected slice when non-empty.
+    const selectionExtract = this.editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const { selection, schema } = view.state;
+      if (selection.empty) return null;
+
+      const slice = selection.content();
+      if (slice.content.size === 0) return null;
+
+      const container = document.createElement('div');
+      const isPartialTableCellSelection =
+        selection instanceof CellSelection && slice.content.firstChild?.type.name !== 'table';
+
+      if (isPartialTableCellSelection) {
+        const tableEl = document.createElement('table');
+        const tbodyEl = document.createElement('tbody');
+        tbodyEl.appendChild(DOMSerializer.fromSchema(schema).serializeFragment(slice.content));
+        tableEl.appendChild(tbodyEl);
+        container.appendChild(tableEl);
+
+        let plainText = '';
+        if (
+          slice.content.firstChild?.type.name === 'table_header_row' &&
+          slice.content.childCount >= 2 &&
+          schema.nodes.table
+        ) {
+          try {
+            const tableNode = schema.nodes.table.create(null, slice.content);
+            const tableDoc = schema.topNodeType.createAndFill(null, tableNode);
+            if (tableDoc) {
+              plainText = ctx.get(serializerCtx)(tableDoc).trimEnd();
+            }
+          } catch {
+            plainText = '';
+          }
+        }
+        if (!plainText) {
+          const rows: string[] = [];
+          slice.content.forEach((row) => {
+            const cells: string[] = [];
+            row.forEach((cell) => {
+              if (
+                cell.content.size === 0 ||
+                (cell.childCount === 1 &&
+                  cell.firstChild?.type.name === 'paragraph' &&
+                  cell.firstChild.content.size === 0)
+              ) {
+                cells.push('');
+                return;
+              }
+              let cellText = '';
+              const cellDoc = schema.topNodeType.createAndFill(null, cell.content);
+              if (cellDoc) {
+                try {
+                  cellText = ctx.get(serializerCtx)(cellDoc).trim().replace(/\r?\n+/g, '<br>');
+                } catch {
+                  cellText = '';
+                }
+              }
+              if (!cellText) {
+                cellText = cell.textContent.replace(/\r?\n+/g, ' ').trim();
+              }
+              cells.push(cellText);
+            });
+            rows.push(cells.join('\t'));
+          });
+          plainText = rows.join('\n');
+        }
+        return { container, plainText, allowLiveTocFallback: false };
+      }
+
+      const domFragment = DOMSerializer.fromSchema(schema).serializeFragment(slice.content);
+      container.appendChild(domFragment);
+
+      let tempDoc = schema.topNodeType.createAndFill(null, slice.content);
+      if (!tempDoc && schema.nodes.paragraph) {
+        const wrappedPara = schema.nodes.paragraph.createAndFill(null, slice.content);
+        if (wrappedPara) {
+          tempDoc = schema.topNodeType.createAndFill(null, wrappedPara);
+        }
+      }
+      let plainText = '';
+      if (tempDoc) {
+        try {
+          plainText = ctx.get(serializerCtx)(tempDoc).trimEnd();
+        } catch {
+          plainText = '';
+        }
+      }
+      if (!plainText) {
+        plainText = view.state.doc.textBetween(selection.from, selection.to, '\n\n');
+      }
+
+      const allowLiveTocFallback =
+        selection instanceof NodeSelection && selection.node.type.name === 'toc_block';
+      return { container, plainText, allowLiveTocFallback };
+    });
+
+    if (selectionExtract) {
+      const html = await this.finalizeExportHtmlContainer(
+        selectionExtract.container,
+        resolveImages,
+        selectionExtract.allowLiveTocFallback,
+      );
+      return { html, plainText: selectionExtract.plainText, isSelection: true };
+    }
+
+    // 3. Empty selection -> flush pending sub-drafts and copy full document explicitly.
+    const fullMarkdown = this.flushMarkdownSync();
+    const html = await this.buildSemanticExportHtml(resolveImages);
+    return { html, plainText: fullMarkdown, isSelection: false };
   }
 
   focus(preventScroll = false): void {
@@ -2065,12 +2626,14 @@ export class MilkdownHeadlessController {
     this.detachDomListeners?.();
     this.detachDomListeners = null;
     this.mathDrafts.clear();
+    this.inlineToc.clear();
     this.popover?.destroy();
     this.popover = null;
     this.tableToolbar?.destroy();
     this.tableToolbar = null;
     this.headingPicker?.destroy();
     this.headingPicker = null;
+    this.toggleEmptyInlineCodeFn = null;
     try {
       if (this.editor) {
         const ed = this.editor;

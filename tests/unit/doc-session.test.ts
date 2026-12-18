@@ -1043,4 +1043,93 @@ describe('ImeAndInputGuard', () => {
       [4, 'Normal Title'],
     ]);
   });
+
+  it('P2-5: webMockBridge persists 1 clean + 32 dirty (active last) without false over-quota and restores legacy 33-entry manifest', async () => {
+    const mem = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => (mem.has(k) ? mem.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        mem.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        mem.delete(k);
+      },
+      clear: () => {
+        mem.clear();
+      },
+    });
+    try {
+      const cleanDoc = await desktopApi.readDocumentByPath('/workspace/Notes.md', 1);
+      const tabs = [
+        {
+          entryId: 'clean0',
+          docToken: cleanDoc.docToken,
+          untitledIndex: 1,
+          orphanFileName: null,
+          isDirty: false,
+          baseMtimeMs: cleanDoc.mtimeMs,
+          eol: 'LF' as const,
+          hasBom: false,
+          view: { mode: 'source' as const, cursorLine: 1, cursorCol: 0, pmPos: null, scrollTop: 0, scrollRatio: 0 },
+          draftAction: { op: 'clean' as const },
+        },
+        ...Array.from({ length: 32 }, (_, i) => ({
+          entryId: `d${i}`,
+          docToken: null,
+          untitledIndex: i + 2,
+          orphanFileName: null,
+          isDirty: true,
+          baseMtimeMs: null,
+          eol: 'LF' as const,
+          hasBom: false,
+          view: { mode: 'source' as const, cursorLine: 1, cursorCol: 0, pmPos: null, scrollTop: 0, scrollRatio: 0 },
+          draftAction: { op: 'upsert' as const, revision: 1, content: `dirty ${i}` },
+        })),
+      ];
+
+      const persistRes = await desktopApi.persistSession(tabs, 'd31');
+      expect(persistRes.allDirtyPersisted).toBe(true);
+      expect(persistRes.overQuotaEntryIds).toEqual([]);
+      await desktopApi.releaseClosedTab(cleanDoc.docToken);
+
+      // Legacy 33-entry manifest in `entries` restores all 33 tabs cleanly
+      const draftsMap: Record<string, string> = {};
+      const legacyEntries = Array.from({ length: 33 }, (_, i) => {
+        draftsMap[`leg${i}-r1`] = `legacy content ${i}`;
+        return {
+          entryId: `leg${i}`,
+          path: null,
+          untitledIndex: i + 1,
+          orphanFileName: null,
+          draftId: `leg${i}-r1`,
+          draftRevision: 1,
+          baseMtimeMs: null,
+          eol: 'LF',
+          hasBom: false,
+          view: { mode: 'source', cursorLine: 1, cursorCol: 0, pmPos: null, scrollTop: 0, scrollRatio: 0 },
+        };
+      });
+      localStorage.setItem(
+        'typeveil:sessionV1',
+        JSON.stringify({
+          version: 1,
+          uncleanRun: false,
+          activeEntryId: 'leg32',
+          entries: legacyEntries,
+          preservedEntries: [],
+        }),
+      );
+      localStorage.setItem('typeveil:sessionDraftsV1', JSON.stringify(draftsMap));
+
+      const restored = await desktopApi.restoreSession(999);
+      expect(restored.tabs.length).toBe(33);
+      expect(
+        restored.tabs.some(
+          (t) => t.entryId === 'leg32' && t.currentMarkdown === 'legacy content 32',
+        ),
+      ).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

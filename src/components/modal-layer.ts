@@ -52,7 +52,7 @@ function handleGlobalEscape(e: KeyboardEvent): void {
       target &&
       !target.closest('.find-replace-bar') &&
       target.closest(
-        '.file-inline-input, .typeveil-html-editor, .typeveil-math-inline-input, .typeveil-math-block-editor, .typeveil-image-editor-bar, .typeveil-link-popover, .typeveil-codeblock-footer, .typeveil-heading-picker, .typeveil-codeblock-mermaid.mermaid-editing',
+        '.file-inline-input, .typeveil-frontmatter-textarea, .typeveil-html-editor, .typeveil-math-inline-input, .typeveil-math-block-editor, .typeveil-image-editor-bar, .typeveil-link-popover, .typeveil-codeblock-footer, .typeveil-heading-picker, .typeveil-codeblock-mermaid.mermaid-editing',
       )
     ) {
       return;

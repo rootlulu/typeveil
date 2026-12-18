@@ -517,7 +517,7 @@ export const webMockDesktopApi = {
         if (idx >= 0) chosen.add(idx);
       }
       candidates.forEach((c, idx) => {
-        if (c.item.isDirty) {
+        if (c.item.isDirty && !chosen.has(idx)) {
           if (chosen.size < MAX_SESSION_TABS) chosen.add(idx);
           else {
             allDirtyPersisted = false;
@@ -723,11 +723,9 @@ export const webMockDesktopApi = {
         return makeEmpty(false, 'corrupt');
       }
       const combinedEntries = [
-        ...manifest.entries.slice(0, MAX_SESSION_TABS),
-        ...(Array.isArray(manifest.preservedEntries)
-          ? manifest.preservedEntries.slice(0, MAX_SESSION_TABS)
-          : []),
-      ];
+        ...manifest.entries,
+        ...(Array.isArray(manifest.preservedEntries) ? manifest.preservedEntries : []),
+      ].slice(0, MAX_SESSION_TABS * 2);
       if (combinedEntries.length === 0) {
         return makeEmpty(true, 'empty');
       }

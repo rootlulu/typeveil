@@ -30,6 +30,7 @@ export class SafeHtmlNodeView implements NodeView {
   private getDocToken: () => string | null;
   private imeGuard: ImeAndInputGuard;
   private onDraftDirtyChange?: (token: symbol, dirty: boolean) => void;
+  private onNavigateAnchor?: (hash: string) => void;
   private readonly draftToken = Symbol('htmlDraft');
   private reportedDraftDirty = false;
   private unregisterDraft: (() => void) | null = null;
@@ -50,6 +51,7 @@ export class SafeHtmlNodeView implements NodeView {
     imeGuard: ImeAndInputGuard,
     draftRegistry: MathDraftRegistry,
     onDraftDirtyChange?: (token: symbol, dirty: boolean) => void,
+    onNavigateAnchor?: (hash: string) => void,
   ) {
     this.node = node;
     this.view = view;
@@ -57,6 +59,7 @@ export class SafeHtmlNodeView implements NodeView {
     this.getDocToken = getDocToken;
     this.imeGuard = imeGuard;
     this.onDraftDirtyChange = onDraftDirtyChange;
+    this.onNavigateAnchor = onNavigateAnchor;
 
     this.dom = document.createElement('span');
     this.dom.className = 'typeveil-html-node';
@@ -123,8 +126,10 @@ export class SafeHtmlNodeView implements NodeView {
           savedRanges.push(sel.getRangeAt(i).cloneRange());
         }
       }
+      const hadNonCollapsed = savedRanges.some((r) => !r.collapsed);
       this.previewEl.focus({ preventScroll: true });
-      if (sel && savedRanges.length > 0 && sel.rangeCount === 0) {
+      if (sel && savedRanges.length > 0 && (sel.rangeCount === 0 || (hadNonCollapsed && sel.isCollapsed))) {
+        sel.removeAllRanges();
         for (const r of savedRanges) sel.addRange(r);
       }
     });
@@ -136,8 +141,10 @@ export class SafeHtmlNodeView implements NodeView {
       ev.preventDefault();
       ev.stopPropagation();
       if (openExternal) {
-        const href = anchor.getAttribute('href') || '';
-        if (/^https?:\/\//i.test(href)) {
+        const href = (anchor.getAttribute('href') || '').trim();
+        if (href.startsWith('#') && href.length > 1) {
+          this.onNavigateAnchor?.(href);
+        } else if (/^https?:\/\//i.test(href)) {
           void desktopApi.openExternalUrl(href);
         }
       }

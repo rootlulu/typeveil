@@ -37,6 +37,7 @@ import {
   getTabDisplayLabel,
   isSessionDiskStateSynced,
   normalizeFsPathForMatch,
+  type OpenDocTab,
   type ThemeId,
 } from './store/doc-session';
 import { buildExportStylesheetText } from './styles/export-styles';
@@ -105,6 +106,7 @@ export function App() {
 
   const state = useSyncExternalStore(store.subscribe, store.getState);
   const editorRef = useRef<EditorWorkspaceHandle | null>(null);
+  const editorInputSeqRef = useRef(0);
   const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(false));
   const tabOpChainRef = useRef<Promise<void>>(Promise.resolve());
   const prefsHydratedRef = useRef(false);
@@ -382,7 +384,9 @@ export function App() {
             continue;
           }
 
-          if (!tab.isDirty) {
+          const hasCommittedDirty =
+            tab.currentMarkdown !== tab.rawBaseline || Boolean(tab.orphanFileName);
+          if (!opts?.forClose ? !hasCommittedDirty : !tab.isDirty) {
             actionsByIndex.set(idx, {
               isDirty: false,
               action: { op: 'clean' },
@@ -392,31 +396,6 @@ export function App() {
           }
 
           const persisted = persistedDraftsRef.current.get(tab.entryId);
-          // Background timer must never flush or store half-typed uncommitted HTML/math sub-drafts.
-          if (!opts?.forClose && tab.hasUncommittedDraft) {
-            if (persisted && usedTotalBytes + persisted.byteLen <= MAX_TOTAL_DRAFT_BYTES) {
-              usedTotalBytes += persisted.byteLen;
-              plannedByteLengths.set(tab.entryId, persisted.byteLen);
-              actionsByIndex.set(idx, {
-                isDirty: true,
-                action: {
-                  op: 'keep',
-                  expectedDraftId: persisted.draftId,
-                  revision: persisted.revision,
-                },
-              });
-            } else if (tab.path && tab.docToken) {
-              actionsByIndex.set(idx, { isDirty: false, action: { op: 'clean' } });
-            } else {
-              actionsByIndex.set(idx, {
-                isDirty: false,
-                action: { op: 'clean' },
-                omitTab: true,
-              });
-            }
-            continue;
-          }
-
           const canKeep =
             Boolean(persisted) &&
             persisted!.revision === tab.revision &&
@@ -910,43 +889,122 @@ export function App() {
     [store],
   );
 
+  const restoreBackendActiveSession = useCallback(
+    async (
+      targetTabId: string,
+      minSessionId: number,
+      unusedDocToken?: string | null,
+    ): Promise<void> => {
+      if (unusedDocToken && !store.hasOtherTabWithToken(unusedDocToken)) {
+        await desktopApi.releaseClosedTab(unusedDocToken).catch(() => {});
+      }
+      const targetTab = store.getTabById(targetTabId);
+      if (!targetTab) return;
+      const restoreSid = Math.max(store.getState().sessionId, minSessionId) + 1;
+      try {
+        await desktopApi.activateOpenTab(restoreSid, targetTab.docToken);
+        store.activateTab(targetTabId, undefined, restoreSid);
+      } catch {
+        // Keep current frontend state intact; next tab action will resync session counter.
+      }
+    },
+    [store],
+  );
+
+  const finalizeOutgoingBeforeSwitch = useCallback(
+    async (
+      outgoingTabId: string,
+      fallbackLine: number,
+      expectedSessionId: number,
+    ): Promise<{ outgoingLine: number } | null> => {
+      if (editorRef.current?.isComposing()) {
+        const settled = await editorRef.current.waitForImeSettled();
+        if (!settled || editorRef.current?.isComposing()) {
+          showTransientNotice('正在输入法组合输入，已取消切换标签以保护内容');
+          return null;
+        }
+      }
+      const snap = store.getState();
+      if (snap.sessionId !== expectedSessionId || snap.activeTabId !== outgoingTabId) {
+        return null;
+      }
+      editorRef.current?.syncNow(outgoingTabId);
+      editorRef.current?.captureViewState();
+      if (store.getTabById(outgoingTabId)?.hasUncommittedDraft) {
+        showTransientNotice('当前内嵌编辑区含未完成或非法内容，请修正后再切换');
+        return null;
+      }
+      return { outgoingLine: editorRef.current?.getCurrentAnchorLine() ?? fallbackLine };
+    },
+    [showTransientNotice, store],
+  );
+
+  const triggerOutgoingAutoSaveIfLeft = useCallback(
+    (outgoingTabId: string): void => {
+      const snap = store.getState();
+      if (!snap.autoSave || snap.activeTabId === outgoingTabId) return;
+      const outgoingTab = store.getTabById(outgoingTabId);
+      if (
+        !outgoingTab ||
+        !outgoingTab.path ||
+        !outgoingTab.docToken ||
+        !outgoingTab.isDirty ||
+        outgoingTab.hasUncommittedDraft ||
+        closingTabIdsRef.current.has(outgoingTabId)
+      ) {
+        return;
+      }
+      void performSaveRef.current(false, true, outgoingTabId).then((saved) => {
+        if (!saved && store.getTabById(outgoingTabId)?.isDirty) {
+          scheduleDraftBackup();
+        }
+      });
+    },
+    [scheduleDraftBackup, store],
+  );
+
   const activateExistingTabInQueue = useCallback(
     async (tabId: string): Promise<void> => {
       if (tabId === store.getState().activeTabId) {
         editorRef.current?.focusActiveEditor();
         return;
       }
-      await editorRef.current?.waitUntilSettledAndSync();
+      const { activeTabId: outgoingTabId, sessionId: sessionBefore } = store.getState();
+      const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBefore);
+      if (!prepared) return;
       if (tabId === store.getState().activeTabId) return;
       const target = store.getTabById(tabId);
       if (!target) return;
-      editorRef.current?.captureViewState();
-      const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
-      const outgoingSnap = store.getState();
-      const outgoingTab = store.getTabById(outgoingSnap.activeTabId);
-      const shouldAutoSaveOutgoing = Boolean(
-        outgoingSnap.autoSave &&
-          outgoingTab &&
-          outgoingTab.path &&
-          outgoingTab.isDirty &&
-          !outgoingTab.hasUncommittedDraft &&
-          !closingTabIdsRef.current.has(outgoingTab.tabId),
-      );
-      const nextSessionId = outgoingSnap.sessionId + 1;
+      const outgoingLine = prepared.outgoingLine;
+      const nextSessionId = sessionBefore + 1;
       try {
         await desktopApi.activateOpenTab(nextSessionId, target.docToken);
-        const activated = store.activateTab(tabId, outgoingLine, nextSessionId);
+        const finalized = await finalizeOutgoingBeforeSwitch(
+          outgoingTabId,
+          outgoingLine,
+          sessionBefore,
+        );
+        if (!finalized) {
+          await restoreBackendActiveSession(outgoingTabId, nextSessionId);
+          return;
+        }
+        const activated = store.activateTab(tabId, finalized.outgoingLine, nextSessionId);
         if (activated) {
           setDocSessionKey((k) => k + 1);
-          if (shouldAutoSaveOutgoing && outgoingTab) {
-            void performSaveRef.current(false, true, outgoingTab.tabId);
-          }
+          triggerOutgoingAutoSaveIfLeft(outgoingTabId);
         }
       } catch (err) {
         await showAlert(err instanceof Error ? err.message : String(err));
       }
     },
-    [setDocSessionKey, showAlert, store],
+    [
+      finalizeOutgoingBeforeSwitch,
+      restoreBackendActiveSession,
+      setDocSessionKey,
+      showAlert,
+      store,
+      triggerOutgoingAutoSaveIfLeft,
+    ],
   );
 
   const handleSelectTab = useCallback(
@@ -960,7 +1018,7 @@ export function App() {
         if (activeDialogRef.current !== null) return;
         const currentTabs = store.getState().tabs;
         if (tabId === store.getState().activeTabId) {
-          await editorRef.current?.waitUntilSettledAndSync();
+          await editorRef.current?.waitUntilSettledAndSync(tabId);
         }
         const tab = store.getTabById(tabId);
         if (!tab) return;
@@ -981,21 +1039,42 @@ export function App() {
           return;
         }
         const label = getTabDisplayLabel(tab, store.getState().tabs);
-        if (
-          tab.isDirty &&
-          !(await showConfirm(`文档 “${label}” 有未保存修改，确定放弃更改并关闭标签页吗？`, {
+        let confirmedDiscard = false;
+        let confirmedRev = tab.revision;
+        let confirmedDraftSeq: number | null = null;
+        if (tab.isDirty || tab.hasUncommittedDraft) {
+          const draftSeqBeforeConfirm = tab.hasUncommittedDraft ? editorInputSeqRef.current : null;
+          const ok = await showConfirm(`文档 “${label}” 有未保存修改，确定放弃更改并关闭标签页吗？`, {
             title: '关闭标签页',
             confirmLabel: '放弃并关闭',
             danger: true,
-          }))
-        ) {
-          return;
+          });
+          if (!ok) return;
+          confirmedDiscard = true;
+          confirmedDraftSeq = draftSeqBeforeConfirm;
         }
+        const needsDiscardConfirm = (t: OpenDocTab): boolean =>
+          !confirmedDiscard
+            ? t.isDirty || t.hasUncommittedDraft
+            : t.revision > confirmedRev ||
+              (t.hasUncommittedDraft && confirmedDraftSeq !== editorInputSeqRef.current);
         if (tabId === store.getState().activeTabId) {
-          await editorRef.current?.waitUntilSettledAndSync();
+          await editorRef.current?.waitUntilSettledAndSync(tabId);
         }
         const latestTab = store.getTabById(tabId);
         if (!latestTab) return;
+        if (needsDiscardConfirm(latestTab)) {
+          const latestDraftSeq = latestTab.hasUncommittedDraft ? editorInputSeqRef.current : null;
+          const ok = await showConfirm(`文档 “${label}” 有新的未保存修改，确定放弃更改并关闭标签页吗？`, {
+            title: '关闭标签页',
+            confirmLabel: '放弃并关闭',
+            danger: true,
+          });
+          if (!ok) return;
+          confirmedDiscard = true;
+          confirmedRev = latestTab.revision;
+          confirmedDraftSeq = latestDraftSeq;
+        }
 
         const snapBeforeClose = store.getState();
         const closingSoleTabOnMac = isMacPlatform() && snapBeforeClose.tabs.length <= 1;
@@ -1014,6 +1093,30 @@ export function App() {
                 ? remaining[Math.min(idx, remaining.length - 1)].docToken
                 : null;
             await desktopApi.activateOpenTab(nextSessionIfSwitched, nextTok);
+            if (editorRef.current?.isComposing()) {
+              const settled = await editorRef.current.waitForImeSettled();
+              if (!settled || editorRef.current?.isComposing()) {
+                await restoreBackendActiveSession(tabId, nextSessionIfSwitched);
+                return;
+              }
+            }
+            editorRef.current?.syncNow(tabId);
+            const postAwaitTab = store.getTabById(tabId);
+            if (!postAwaitTab) return;
+            if (needsDiscardConfirm(postAwaitTab)) {
+              const ok = await showConfirm(
+                `文档 “${label}” 有新的未保存修改，确定放弃更改并关闭标签页吗？`,
+                {
+                  title: '关闭标签页',
+                  confirmLabel: '放弃并关闭',
+                  danger: true,
+                },
+              );
+              if (!ok) {
+                await restoreBackendActiveSession(tabId, nextSessionIfSwitched);
+                return;
+              }
+            }
           }
           const res = store.closeTab(tabId, nextSessionIfSwitched);
           if (res.switchedActive) {
@@ -1031,7 +1134,7 @@ export function App() {
           closingTabIdsRef.current.delete(tabId);
         }
       }),
-    [enqueueTabOp, showAlert, showConfirm, store],
+    [enqueueTabOp, restoreBackendActiveSession, showAlert, showConfirm, store],
   );
 
   const performSave = useCallback(
@@ -1046,18 +1149,24 @@ export function App() {
           let contentSnapshot: string | undefined;
           if (editorRef.current) {
             if (silent) {
-              // Re-check uncommitted draft inside the save queue (before & after IME settle) so
-              // queued AutoSave never flushes a newly started HTML draft and breaks Esc cancel.
               if (store.getTabById(targetTabId)?.hasUncommittedDraft) {
                 return false;
               }
-              await editorRef.current.waitForImeSettled();
-              if (store.getTabById(targetTabId)?.hasUncommittedDraft) {
-                return false;
+              if (store.getState().activeTabId === targetTabId) {
+                await editorRef.current.waitForImeSettled();
+                if (store.getTabById(targetTabId)?.hasUncommittedDraft) {
+                  return false;
+                }
+                contentSnapshot = editorRef.current.syncNow(targetTabId);
+              } else {
+                contentSnapshot = store.getTabById(targetTabId)?.currentMarkdown;
               }
-              contentSnapshot = editorRef.current.syncNow(targetTabId);
             } else {
               contentSnapshot = await editorRef.current.waitUntilSettledAndSync(targetTabId);
+              if (store.getTabById(targetTabId)?.hasUncommittedDraft) {
+                showTransientNotice('请先修正内嵌编辑区的非法内容后再保存');
+                return false;
+              }
             }
           } else {
             contentSnapshot = store.getTabById(targetTabId)?.currentMarkdown;
@@ -1345,12 +1454,15 @@ export function App() {
       }
       return;
     }
-    if (state.hasUncommittedDraft) return;
-    const hasUnpersistedDirty = state.tabs.some((t) => {
-      if (!t.isDirty || t.hasUncommittedDraft) return false;
-      return persistedDraftsRef.current.get(t.entryId)?.revision !== t.revision;
+    const needsSync = state.tabs.some((t) => {
+      const hasCommittedDirty =
+        t.currentMarkdown !== t.rawBaseline || Boolean(t.orphanFileName);
+      if (hasCommittedDirty) {
+        return persistedDraftsRef.current.get(t.entryId)?.revision !== t.revision;
+      }
+      return persistedDraftsRef.current.has(t.entryId);
     });
-    if (!hasUnpersistedDirty) {
+    if (!needsSync) {
       return;
     }
     scheduleDraftBackup();
@@ -1376,20 +1488,25 @@ export function App() {
           await activateExistingTabInQueue(recheck.tabId);
           return;
         }
-        await editorRef.current?.waitUntilSettledAndSync();
-        editorRef.current?.captureViewState();
-        const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
-        const sessionBeforeRead = store.getState().sessionId;
+        const { activeTabId: outgoingTabId, sessionId: sessionBeforeRead } = store.getState();
+        const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBeforeRead);
+        if (!prepared) return;
+        const outgoingLine = prepared.outgoingLine;
         try {
           const nextSessionId = sessionBeforeRead + 1;
           const doc = await desktopApi.readDocumentByPath(path, nextSessionId);
-          if (store.getState().sessionId !== sessionBeforeRead) {
-            await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+          const finalized = await finalizeOutgoingBeforeSwitch(
+            outgoingTabId,
+            outgoingLine,
+            sessionBeforeRead,
+          );
+          if (!finalized) {
+            await restoreBackendActiveSession(outgoingTabId, nextSessionId, doc.docToken);
             return;
           }
           const { supersededToken, remountRequired } = store.loadOpenedDocument(doc, {
             explicitSessionId: nextSessionId,
-            outgoingAnchorLine: outgoingLine,
+            outgoingAnchorLine: finalized.outgoingLine,
           });
           if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
             await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
@@ -1397,12 +1514,23 @@ export function App() {
           if (remountRequired) {
             setDocSessionKey((k) => k + 1);
           }
+          triggerOutgoingAutoSaveIfLeft(outgoingTabId);
         } catch (err) {
           await showAlert(err instanceof Error ? err.message : String(err));
         }
       });
     },
-    [activateExistingTabInQueue, enqueueTabOp, handleSelectTab, setDocSessionKey, showAlert, store],
+    [
+      activateExistingTabInQueue,
+      enqueueTabOp,
+      finalizeOutgoingBeforeSwitch,
+      handleSelectTab,
+      restoreBackendActiveSession,
+      setDocSessionKey,
+      showAlert,
+      store,
+      triggerOutgoingAutoSaveIfLeft,
+    ],
   );
 
   const handleOpenRecentPath = useCallback(
@@ -1417,20 +1545,25 @@ export function App() {
           await activateExistingTabInQueue(recheck.tabId);
           return;
         }
-        await editorRef.current?.waitUntilSettledAndSync();
-        editorRef.current?.captureViewState();
-        const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
-        const sessionBeforeRead = store.getState().sessionId;
+        const { activeTabId: outgoingTabId, sessionId: sessionBeforeRead } = store.getState();
+        const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBeforeRead);
+        if (!prepared) return;
+        const outgoingLine = prepared.outgoingLine;
         try {
           const nextSessionId = sessionBeforeRead + 1;
           const doc = await desktopApi.openRecentDocument(path, nextSessionId);
-          if (store.getState().sessionId !== sessionBeforeRead) {
-            await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+          const finalized = await finalizeOutgoingBeforeSwitch(
+            outgoingTabId,
+            outgoingLine,
+            sessionBeforeRead,
+          );
+          if (!finalized) {
+            await restoreBackendActiveSession(outgoingTabId, nextSessionId, doc.docToken);
             return;
           }
           const { supersededToken, remountRequired } = store.loadOpenedDocument(doc, {
             explicitSessionId: nextSessionId,
-            outgoingAnchorLine: outgoingLine,
+            outgoingAnchorLine: finalized.outgoingLine,
           });
           if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
             await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
@@ -1438,6 +1571,7 @@ export function App() {
           if (remountRequired) {
             setDocSessionKey((k) => k + 1);
           }
+          triggerOutgoingAutoSaveIfLeft(outgoingTabId);
         } catch (err) {
           const prefs = await desktopApi.loadUserPreferences();
           store.setRecentFiles(prefs.recentFiles);
@@ -1445,21 +1579,41 @@ export function App() {
         }
       });
     },
-    [activateExistingTabInQueue, enqueueTabOp, handleSelectTab, setDocSessionKey, showAlert, store],
+    [
+      activateExistingTabInQueue,
+      enqueueTabOp,
+      finalizeOutgoingBeforeSwitch,
+      handleSelectTab,
+      restoreBackendActiveSession,
+      setDocSessionKey,
+      showAlert,
+      store,
+      triggerOutgoingAutoSaveIfLeft,
+    ],
   );
 
   const handleCreateNoteInDir = useCallback(
     (parentDir: string, rawName: string): Promise<boolean> =>
       enqueueTabOp(async () => {
-        await editorRef.current?.waitUntilSettledAndSync();
-        editorRef.current?.captureViewState();
-        const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+        const { activeTabId: outgoingTabId, sessionId: sessionBefore } = store.getState();
+        const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBefore);
+        if (!prepared) return false;
+        const outgoingLine = prepared.outgoingLine;
         try {
-          const nextSessionId = store.getState().sessionId + 1;
+          const nextSessionId = sessionBefore + 1;
           const doc = await desktopApi.createDocumentInWorkspace(parentDir, rawName, nextSessionId);
+          const finalized = await finalizeOutgoingBeforeSwitch(
+            outgoingTabId,
+            outgoingLine,
+            sessionBefore,
+          );
+          if (!finalized) {
+            await restoreBackendActiveSession(outgoingTabId, nextSessionId, doc.docToken);
+            return false;
+          }
           const { supersededToken, remountRequired } = store.loadOpenedDocument(doc, {
             explicitSessionId: nextSessionId,
-            outgoingAnchorLine: outgoingLine,
+            outgoingAnchorLine: finalized.outgoingLine,
           });
           if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
             await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
@@ -1467,6 +1621,7 @@ export function App() {
           if (remountRequired) {
             setDocSessionKey((k) => k + 1);
           }
+          triggerOutgoingAutoSaveIfLeft(outgoingTabId);
           showTransientNotice(`已创建 ${getDisplayFileName(doc.path)}`);
           return true;
         } catch (err) {
@@ -1474,7 +1629,15 @@ export function App() {
           return false;
         }
       }),
-    [enqueueTabOp, showAlert, showTransientNotice, store],
+    [
+      enqueueTabOp,
+      finalizeOutgoingBeforeSwitch,
+      restoreBackendActiveSession,
+      showAlert,
+      showTransientNotice,
+      store,
+      triggerOutgoingAutoSaveIfLeft,
+    ],
   );
 
   const handleCreateFolderInDir = useCallback(
@@ -1693,24 +1856,41 @@ export function App() {
 
   const handleCopyAsRichHtml = useCallback(async () => {
     if (!editorRef.current) return;
-    const md = await editorRef.current.waitUntilSettledAndSync();
+    await editorRef.current.waitForImeSettled();
     const exportTabId = store.getState().activeTabId;
     const exportDocToken = store.getState().docToken;
-    const htmlBody = await editorRef.current.getExportHtml((relPaths) => {
-      if (store.getState().activeTabId !== exportTabId) return Promise.resolve({});
-      return desktopApi.resolveExportImagesBase64(relPaths, exportDocToken);
-    });
     try {
+      const {
+        html: htmlBody,
+        plainText,
+        isSelection,
+        abortedNotice,
+      } = await editorRef.current.getRichCopyPayload((relPaths) => {
+        if (store.getState().activeTabId !== exportTabId) return Promise.resolve({});
+        return desktopApi.resolveExportImagesBase64(relPaths, exportDocToken);
+      });
+      if (abortedNotice) {
+        showTransientNotice(abortedNotice);
+        return;
+      }
       if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
         const item = new ClipboardItem({
           'text/html': new Blob([htmlBody], { type: 'text/html' }),
-          'text/plain': new Blob([md], { type: 'text/plain' }),
+          'text/plain': new Blob([plainText], { type: 'text/plain' }),
         });
         await navigator.clipboard.write([item]);
-        showTransientNotice('已复制为富文本 HTML（可直接粘贴至飞书/Word/邮件）');
+        showTransientNotice(
+          isSelection
+            ? '已复制选中内容为富文本 HTML（可直接粘贴至飞书/Word/邮件）'
+            : '未选中内容，已复制整篇文档为富文本 HTML',
+        );
       } else if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(htmlBody);
-        showTransientNotice('当前环境不支持富文本剪贴板，已复制 HTML 源码文本');
+        showTransientNotice(
+          isSelection
+            ? '当前环境不支持富文本剪贴板，已复制选中内容的 HTML 源码'
+            : '当前环境不支持富文本剪贴板，已复制整篇文档的 HTML 源码',
+        );
       } else {
         showTransientNotice('复制失败：剪贴板不可用');
       }
@@ -1806,13 +1986,24 @@ export function App() {
                 return;
               }
             }
-            await editorRef.current?.waitUntilSettledAndSync();
-            editorRef.current?.captureViewState();
-            const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
-            const nextSessionId = store.getState().sessionId + 1;
+            const { activeTabId: outgoingTabId, sessionId: sessionBefore } = store.getState();
+            const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBefore);
+            if (!prepared) return;
+            const outgoingLine = prepared.outgoingLine;
+            const nextSessionId = sessionBefore + 1;
             await desktopApi.activateOpenTab(nextSessionId, null);
-            store.createNewTab(nextSessionId, outgoingLine);
+            const finalized = await finalizeOutgoingBeforeSwitch(
+              outgoingTabId,
+              outgoingLine,
+              sessionBefore,
+            );
+            if (!finalized) {
+              await restoreBackendActiveSession(outgoingTabId, nextSessionId);
+              return;
+            }
+            store.createNewTab(nextSessionId, finalized.outgoingLine);
             setDocSessionKey((k) => k + 1);
+            triggerOutgoingAutoSaveIfLeft(outgoingTabId);
           });
           break;
         }
@@ -1822,21 +2013,26 @@ export function App() {
         }
         case 'file.open': {
           await enqueueTabOp(async () => {
-            await editorRef.current?.waitUntilSettledAndSync();
-            editorRef.current?.captureViewState();
-            const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
+            const { activeTabId: outgoingTabId, sessionId: sessionBefore } = store.getState();
+            const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBefore);
+            if (!prepared) return;
+            const outgoingLine = prepared.outgoingLine;
             try {
-              const sessionBefore = store.getState().sessionId;
               const nextSessionId = sessionBefore + 1;
               const doc = await desktopApi.pickAndReadDocument(nextSessionId);
               if (doc) {
-                if (store.getState().sessionId !== sessionBefore) {
-                  await desktopApi.releaseClosedTab(doc.docToken).catch(() => {});
+                const finalized = await finalizeOutgoingBeforeSwitch(
+                  outgoingTabId,
+                  outgoingLine,
+                  sessionBefore,
+                );
+                if (!finalized) {
+                  await restoreBackendActiveSession(outgoingTabId, nextSessionId, doc.docToken);
                   return;
                 }
                 const { supersededToken, remountRequired } = store.loadOpenedDocument(doc, {
                   explicitSessionId: nextSessionId,
-                  outgoingAnchorLine: outgoingLine,
+                  outgoingAnchorLine: finalized.outgoingLine,
                 });
                 if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
                   await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
@@ -1844,6 +2040,7 @@ export function App() {
                 if (remountRequired) {
                   setDocSessionKey((k) => k + 1);
                 }
+                triggerOutgoingAutoSaveIfLeft(outgoingTabId);
               }
             } catch (err) {
               await showAlert(err instanceof Error ? err.message : String(err));
@@ -2124,6 +2321,7 @@ export function App() {
     [
       applyAndPersistUserTheme,
       enqueueTabOp,
+      finalizeOutgoingBeforeSwitch,
       handleCloseTab,
       handleCopyAsRichHtml,
       handlePickAndInsertImage,
@@ -2132,10 +2330,12 @@ export function App() {
       openGlobalSearch,
       performSave,
       persistUiPrefsNow,
+      restoreBackendActiveSession,
       showAlert,
       showConfirm,
       showTransientNotice,
       store,
+      triggerOutgoingAutoSaveIfLeft,
       runUpdateCheck,
     ],
    );
@@ -2180,18 +2380,33 @@ export function App() {
             const existing = store.findTabByPath(docPath);
             if (existing) {
               await activateExistingTabInQueue(existing.tabId);
+              if (store.getState().activeTabId !== existing.tabId) {
+                return;
+              }
               lastOpenedDocTabId = existing.tabId;
               continue;
             }
             try {
-              await editorRef.current?.waitUntilSettledAndSync();
-              editorRef.current?.captureViewState();
-              const outLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
-              const nextSid = store.getState().sessionId + 1;
+              const { activeTabId: outgoingTabId, sessionId: sessionBefore } = store.getState();
+              const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBefore);
+              if (!prepared) {
+                return;
+              }
+              const outLine = prepared.outgoingLine;
+              const nextSid = sessionBefore + 1;
               const doc = await desktopApi.openDroppedDocument(payload.batchId, docPath, nextSid);
+              const finalized = await finalizeOutgoingBeforeSwitch(
+                outgoingTabId,
+                outLine,
+                sessionBefore,
+              );
+              if (!finalized) {
+                await restoreBackendActiveSession(outgoingTabId, nextSid, doc.docToken);
+                return;
+              }
               const { supersededToken, remountRequired } = store.loadOpenedDocument(doc, {
                 explicitSessionId: nextSid,
-                outgoingAnchorLine: outLine,
+                outgoingAnchorLine: finalized.outgoingLine,
               });
               if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
                 await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
@@ -2200,6 +2415,7 @@ export function App() {
               if (remountRequired) {
                 setDocSessionKey((k) => k + 1);
               }
+              triggerOutgoingAutoSaveIfLeft(outgoingTabId);
             } catch (err) {
               await showAlert(err instanceof Error ? err.message : String(err));
             }
@@ -2213,14 +2429,18 @@ export function App() {
             const currentBeforeImages = store.getState();
             const imageTargetTabId = lastOpenedDocTabId ?? dropTimeTabId;
             if (
-              payload.documents.length === 0 &&
-              (currentBeforeImages.activeTabId !== dropTimeTabId ||
+              currentBeforeImages.activeTabId !== imageTargetTabId ||
+              (payload.documents.length === 0 &&
                 currentBeforeImages.sessionId !== dropTimeSessionId)
             ) {
               return;
             }
 
-            await editorRef.current?.waitUntilMounted(imageTargetTabId, docSessionKeyRef.current);
+            const mountedInitially = await editorRef.current?.waitUntilMounted(
+              imageTargetTabId,
+              docSessionKeyRef.current,
+            );
+            if (!mountedInitially) return;
             for (const imgPath of payload.images) {
               let snap = store.getState();
               if (snap.activeTabId !== imageTargetTabId) break;
@@ -2237,21 +2457,27 @@ export function App() {
                   targetTok,
                   imgPath,
                 );
-                await editorRef.current?.waitUntilMounted(
+                const preMount = store.getState();
+                if (preMount.activeTabId !== imageTargetTabId || preMount.docToken !== targetTok) {
+                  break;
+                }
+                const mountedAfterCopy = await editorRef.current?.waitUntilMounted(
                   imageTargetTabId,
                   docSessionKeyRef.current,
                 );
                 const after = store.getState();
                 if (after.activeTabId === imageTargetTabId && after.docToken === targetTok) {
                   const alt = getDisplayFileName(imgPath).replace(/\.[^.]+$/, '');
-                  const inserted =
-                    editorRef.current?.insertPastedImage(relPath, alt, imageTargetTabId) ?? false;
+                  const inserted = mountedAfterCopy
+                    ? (editorRef.current?.insertPastedImage(relPath, alt, imageTargetTabId) ?? false)
+                    : false;
                   showTransientNotice(
                     inserted
                       ? `图片已插入 (${relPath})`
                       : `图片已存入 ${relPath}（编辑器未就绪，请手动插入）`,
                   );
                 }
+                if (!mountedAfterCopy) break;
               } catch (err) {
                 await showAlert(err instanceof Error ? err.message : String(err));
               }
@@ -2262,16 +2488,28 @@ export function App() {
         }
       });
     },
-    [enqueueTabOp, persistUiPrefsNow, showAlert, showTransientNotice, store],
+    [
+      enqueueTabOp,
+      finalizeOutgoingBeforeSwitch,
+      persistUiPrefsNow,
+      restoreBackendActiveSession,
+      showAlert,
+      showTransientNotice,
+      store,
+      triggerOutgoingAutoSaveIfLeft,
+    ],
   );
 
   const drainExternalOpenedFilesBody = useCallback(async (): Promise<void> => {
     for (let i = 0; i < 64; i++) {
       if (!licenseAllowedRef.current) break;
-      await editorRef.current?.waitUntilSettledAndSync();
-      editorRef.current?.captureViewState();
-      const outgoingLine = editorRef.current?.getCurrentAnchorLine() ?? 1;
-      const sessionBefore = store.getState().sessionId;
+      const { activeTabId: outgoingTabId, sessionId: sessionBefore } = store.getState();
+      const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBefore);
+      if (!prepared) {
+        pendingExternalOpenRef.current = true;
+        break;
+      }
+      const outgoingLine = prepared.outgoingLine;
       const nextSid = sessionBefore + 1;
       let step;
       try {
@@ -2291,13 +2529,21 @@ export function App() {
         continue;
       }
       if (step.document) {
-        if (store.getState().sessionId !== sessionBefore) {
-          await desktopApi.releaseClosedTab(step.document.docToken).catch(() => {});
+        const finalized = await finalizeOutgoingBeforeSwitch(
+          outgoingTabId,
+          outgoingLine,
+          sessionBefore,
+        );
+        if (!finalized) {
+          if (step.hasMore) {
+            pendingExternalOpenRef.current = true;
+          }
+          await restoreBackendActiveSession(outgoingTabId, nextSid, step.document.docToken);
           break;
         }
         const { supersededToken, remountRequired } = store.loadOpenedDocument(step.document, {
           explicitSessionId: nextSid,
-          outgoingAnchorLine: outgoingLine,
+          outgoingAnchorLine: finalized.outgoingLine,
         });
         if (supersededToken && !store.hasOtherTabWithToken(supersededToken)) {
           await desktopApi.releaseClosedTab(supersededToken).catch(() => {});
@@ -2305,10 +2551,17 @@ export function App() {
         if (remountRequired) {
           setDocSessionKey((k) => k + 1);
         }
+        triggerOutgoingAutoSaveIfLeft(outgoingTabId);
       }
       if (!step.hasMore) break;
     }
-  }, [showAlert, store]);
+  }, [
+    finalizeOutgoingBeforeSwitch,
+    restoreBackendActiveSession,
+    showAlert,
+    store,
+    triggerOutgoingAutoSaveIfLeft,
+  ]);
 
   const drainExternalOpenedFiles = useCallback((): Promise<void> => {
     return enqueueTabOp(() => drainExternalOpenedFilesBody());
@@ -2663,25 +2916,33 @@ export function App() {
     };
   }, [setUpdateModalOpen, store, updateInstallingRef, updateModalOpenRef]);
 
-  // Auto-drain deferred OS external-open requests as soon as blocking modals / startup gates clear.
-  useEffect(() => {
+  const maybeResumePendingExternalOpen = useCallback(() => {
     if (
       pendingExternalOpenRef.current &&
-      sessionRestored &&
-      licenseStatus?.allowed &&
-      activeDialog === null &&
-      !closeConfirm.open &&
-      !updateInstalling
+      startupRestoredRef.current &&
+      licenseAllowedRef.current &&
+      activeDialogRef.current === null &&
+      !closeConfirmOpenRef.current &&
+      !updateInstallingRef.current &&
+      !store.getState().hasUncommittedDraft &&
+      !editorRef.current?.isComposing()
     ) {
       pendingExternalOpenRef.current = false;
       void drainExternalOpenedFiles();
     }
+  }, [drainExternalOpenedFiles, store, updateInstallingRef]);
+
+  // Auto-drain deferred OS external-open requests as soon as blocking modals / startup / draft gates clear.
+  useEffect(() => {
+    maybeResumePendingExternalOpen();
   }, [
     activeDialog,
     closeConfirm.open,
-    drainExternalOpenedFiles,
     licenseStatus?.allowed,
+    maybeResumePendingExternalOpen,
     sessionRestored,
+    state.activeTabId,
+    state.hasUncommittedDraft,
     updateInstalling,
   ]);
 
@@ -2930,6 +3191,19 @@ export function App() {
       } else if (e.key === '-' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         void handleMenuAction('view.zoom_out');
+      } else if (
+        (e.key === 'c' || e.key === 'C') &&
+        e.shiftKey &&
+        !e.altKey &&
+        (!inAuxiliaryField ||
+          Boolean(
+            activeEl?.closest(
+              '.typeveil-codeblock-cm .cm-content, [data-typeveil-html-node][data-html-kind="render"] [data-typeveil-html-preview]',
+            ),
+          ))
+      ) {
+        e.preventDefault();
+        void handleMenuAction('edit.copy_html');
       } else if (inAuxiliaryField) {
         return;
       } else if ((e.key === 'y' || e.key === 'Y') && !e.shiftKey && !e.altKey && !isMacPlatform()) {
@@ -2962,9 +3236,6 @@ export function App() {
       } else if (e.key === '\\' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         void handleMenuAction('fmt.clear');
-      } else if ((e.key === 'c' || e.key === 'C') && e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        void handleMenuAction('edit.copy_html');
       } else if ((e.key === 'm' || e.key === 'M') && e.shiftKey && !e.altKey) {
         e.preventDefault();
         void handleMenuAction('para.mathblock');
@@ -3089,11 +3360,21 @@ export function App() {
           return;
         }
 
+        const hasLiveAuxiliaryInput = () =>
+          Boolean(
+            editorRef.current?.isComposing() ||
+              document.activeElement?.closest('.typeveil-codeblock-lang'),
+          );
+
         if (!afterCheck.isDirty && !afterCheck.hasUncommittedDraft) {
+          if (hasLiveAuxiliaryInput()) {
+            return;
+          }
           const revBeforeRead = afterCheck.revision;
           const doc = await desktopApi.peekCurrentDocument(tokenAtStart, targetPath);
           const postRead = store.getState();
           if (
+            !hasLiveAuxiliaryInput() &&
             doc.docToken === tokenAtStart &&
             postRead.activeTabId === targetTabId &&
             postRead.docToken === tokenAtStart &&
@@ -3114,22 +3395,44 @@ export function App() {
             danger: true,
           })
         ) {
-          await editorRef.current?.waitUntilSettledAndSync();
+          await editorRef.current?.waitUntilSettledAndSync(targetTabId);
           const confirmedSnap = store.getState();
           if (
             confirmedSnap.activeTabId !== targetTabId ||
-            confirmedSnap.docToken !== tokenAtStart
+            confirmedSnap.path !== targetPath ||
+            confirmedSnap.docToken !== tokenAtStart ||
+            confirmedSnap.mtimeMs !== startMtimeMs
           ) {
             return;
           }
           const revAtConfirm = confirmedSnap.revision;
+          const hadDraftAtConfirm = confirmedSnap.hasUncommittedDraft;
+          const inputSeqAtConfirm = editorInputSeqRef.current;
           const doc = await desktopApi.peekCurrentDocument(tokenAtStart, targetPath);
-          await editorRef.current?.waitUntilSettledAndSync();
+          const preFlushSnap = store.getState();
+          if (
+            hasLiveAuxiliaryInput() ||
+            preFlushSnap.activeTabId !== targetTabId ||
+            preFlushSnap.path !== targetPath ||
+            preFlushSnap.docToken !== tokenAtStart ||
+            preFlushSnap.mtimeMs !== startMtimeMs ||
+            preFlushSnap.hasUncommittedDraft !== hadDraftAtConfirm ||
+            editorInputSeqRef.current !== inputSeqAtConfirm ||
+            preFlushSnap.revision !== revAtConfirm
+          ) {
+            return;
+          }
+          await editorRef.current?.waitUntilSettledAndSync(targetTabId);
           const postRead = store.getState();
           if (
+            !hasLiveAuxiliaryInput() &&
             doc.docToken === tokenAtStart &&
             postRead.activeTabId === targetTabId &&
+            postRead.path === targetPath &&
             postRead.docToken === tokenAtStart &&
+            postRead.mtimeMs === startMtimeMs &&
+            postRead.hasUncommittedDraft === hadDraftAtConfirm &&
+            editorInputSeqRef.current === inputSeqAtConfirm &&
             postRead.revision === revAtConfirm
           ) {
             dismissedExternalMtimeRef.current.delete(tokenAtStart);
@@ -3413,12 +3716,28 @@ export function App() {
         e.preventDefault();
         void enqueueTabOp(async () => {
           for (const f of mdFiles) {
+            const { activeTabId: outgoingTabId, sessionId: sessionBefore } = store.getState();
+            const prepared = await finalizeOutgoingBeforeSwitch(outgoingTabId, 1, sessionBefore);
+            if (!prepared) {
+              break;
+            }
+            const outgoingLine = prepared.outgoingLine;
             const text = await f.text();
-            const nextSid = store.getState().sessionId + 1;
+            const nextSid = sessionBefore + 1;
             await desktopApi.activateOpenTab(nextSid, null);
-            store.createNewTab(nextSid, editorRef.current?.getCurrentAnchorLine() ?? 1);
+            const finalized = await finalizeOutgoingBeforeSwitch(
+              outgoingTabId,
+              outgoingLine,
+              sessionBefore,
+            );
+            if (!finalized) {
+              await restoreBackendActiveSession(outgoingTabId, nextSid);
+              break;
+            }
+            store.createNewTab(nextSid, finalized.outgoingLine);
             store.applyUserEdit(text, 'source');
             setDocSessionKey((k) => k + 1);
+            triggerOutgoingAutoSaveIfLeft(outgoingTabId);
           }
         });
       }}
@@ -3582,7 +3901,31 @@ export function App() {
           onJumpHeading={handleJumpHeading}
         />
 
-        <div className="center-editor-pane">
+        <div
+          className="center-editor-pane"
+          onInputCapture={(e) => {
+            if (
+              (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) &&
+              Boolean(e.target.closest('.paper-column'))
+            ) {
+              editorInputSeqRef.current += 1;
+            }
+          }}
+          onCompositionEndCapture={() => {
+            if (editorRef.current?.isComposing() || pendingExternalOpenRef.current) {
+              void editorRef.current?.waitForImeSettled().then(() => {
+                maybeResumePendingExternalOpen();
+              });
+            }
+          }}
+          onBlurCapture={() => {
+            if (editorRef.current?.isComposing()) {
+              void editorRef.current.waitForImeSettled().then(() => {
+                maybeResumePendingExternalOpen();
+              });
+            }
+          }}
+        >
           <OpenTabsBar
             tabs={state.tabs}
             activeTabId={state.activeTabId}

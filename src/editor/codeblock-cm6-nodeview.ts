@@ -707,7 +707,7 @@ export class CodeBlockCm6NodeView implements NodeView {
       pos,
       atStart ? 'before' : 'after',
       'arrow',
-      dir === 'down',
+      dir === 'up' || dir === 'down',
     );
   }
 

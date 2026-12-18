@@ -211,7 +211,20 @@ export const mathInlineInputRule = $inputRule((ctx) => {
 export const mathBlockInputRule = $inputRule((ctx) => {
   return new InputRule(/^\$\$\s$/, (state, _match, start, end) => {
     const $from = state.doc.resolve(start);
-    if ($from.parent.type.spec.code || $from.depth !== 1 || end !== $from.end()) return null;
+    if (
+      $from.parent.type.spec.code ||
+      $from.depth !== 1 ||
+      $from.parentOffset !== 0 ||
+      $from.parent.type.name !== 'paragraph' ||
+      end !== $from.end() ||
+      $from.parent.childCount !== 1
+    ) {
+      return null;
+    }
+    const onlyChild = $from.parent.firstChild;
+    if (!onlyChild || !onlyChild.isText || onlyChild.marks.length > 0) {
+      return null;
+    }
     const mathType = mathBlockSchema.type(ctx);
     if (!$from.node(0).canReplaceWith($from.index(0), $from.indexAfter(0), mathType)) {
       return null;
@@ -638,7 +651,7 @@ class MathBlockNodeView implements NodeView {
           e.preventDefault();
           e.stopPropagation();
           this.commitDraft();
-          if (escapeBlockBoundary(this.view, pos, 'before', 'arrow', false)) {
+          if (escapeBlockBoundary(this.view, pos, 'before', 'arrow', true)) {
             this.exitEditMode(false);
           }
         }

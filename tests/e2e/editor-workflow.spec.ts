@@ -1840,4 +1840,164 @@ test.describe('Typeveil core desktop workflow', () => {
     await expect(page.getByTestId('find-replace-bar')).toHaveCount(0);
     await expect(page.getByTestId('link-popover')).toBeVisible();
   });
+
+  test('copies only selected slice as rich HTML in rich and source modes and falls back explicitly when collapsed', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const captured: Array<{ html: string; plain: string }> = [];
+      (window as unknown as { __CAPTURED_COPIES__?: typeof captured }).__CAPTURED_COPIES__ = captured;
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          async write(items: ClipboardItem[]) {
+            const first = items[0];
+            const htmlBlob = first?.types.includes('text/html') ? await first.getType('text/html') : null;
+            const plainBlob = first?.types.includes('text/plain') ? await first.getType('text/plain') : null;
+            captured.push({
+              html: htmlBlob ? await htmlBlob.text() : '',
+              plain: plainBlob ? await plainBlob.text() : '',
+            });
+          },
+          async writeText(text: string) {
+            captured.push({ html: text, plain: text });
+          },
+        },
+      });
+    });
+
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    // Create a fresh doc with secret top/bottom paragraphs and formatted middle paragraph
+    await page.keyboard.press('Control+n');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.insertText(
+      'TOP_PRIVATE_SECRET\n\n公开 **加粗重点** 段落\n\nBOTTOM_PRIVATE_SECRET',
+    );
+
+    // 1. Source mode selection copy: select only the middle line
+    await page.evaluate(() => {
+      const lines = document.querySelectorAll('.typeveil-source-host .cm-line');
+      const midLine = lines[2];
+      if (!midLine) throw new Error('Missing middle source line');
+      const range = document.createRange();
+      range.selectNodeContents(midLine);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    });
+    await page.keyboard.press('Control+Shift+C');
+    await expect(page.getByTestId('statusbar')).toContainText('已复制选中内容为富文本 HTML');
+    const sourceCopy = await page.evaluate(
+      () => (window as unknown as { __CAPTURED_COPIES__: Array<{ html: string; plain: string }> }).__CAPTURED_COPIES__.at(-1),
+    );
+    expect(sourceCopy?.html).toContain('<strong>加粗重点</strong>');
+    expect(sourceCopy?.html).not.toContain('TOP_PRIVATE_SECRET');
+    expect(sourceCopy?.html).not.toContain('BOTTOM_PRIVATE_SECRET');
+    expect(sourceCopy?.plain).toBe('公开 **加粗重点** 段落');
+
+    // 2. Switch to Rich mode and select only the middle paragraph
+    await page.keyboard.press('Control+/');
+    await expect(page.locator('.typeveil-prosemirror p')).toHaveCount(3);
+    await page.evaluate(() => {
+      const midP = document.querySelectorAll('.typeveil-prosemirror p')[1];
+      if (!midP) throw new Error('Missing middle rich paragraph');
+      const range = document.createRange();
+      range.selectNodeContents(midP);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    });
+    await page.keyboard.press('Control+Shift+C');
+    await expect(page.getByTestId('statusbar')).toContainText('已复制选中内容为富文本 HTML');
+    const richSelectionCopy = await page.evaluate(
+      () => (window as unknown as { __CAPTURED_COPIES__: Array<{ html: string; plain: string }> }).__CAPTURED_COPIES__.at(-1),
+    );
+    expect(richSelectionCopy?.html).toContain('<strong>加粗重点</strong>');
+    expect(richSelectionCopy?.html).not.toContain('TOP_PRIVATE_SECRET');
+    expect(richSelectionCopy?.html).not.toContain('BOTTOM_PRIVATE_SECRET');
+    expect(richSelectionCopy?.plain).toContain('**加粗重点**');
+    expect(richSelectionCopy?.plain).not.toContain('TOP_PRIVATE_SECRET');
+
+    // 3. Collapsed selection falls back explicitly to full document
+    await page.locator('.typeveil-prosemirror p').first().click();
+    await page.keyboard.press('Control+Shift+C');
+    await expect(page.getByTestId('statusbar')).toContainText('未选中内容，已复制整篇文档为富文本 HTML');
+    const fullDocCopy = await page.evaluate(
+      () => (window as unknown as { __CAPTURED_COPIES__: Array<{ html: string; plain: string }> }).__CAPTURED_COPIES__.at(-1),
+    );
+    expect(fullDocCopy?.html).toContain('TOP_PRIVATE_SECRET');
+    expect(fullDocCopy?.html).toContain('BOTTOM_PRIVATE_SECRET');
+  });
+
+  test('supports YAML Front Matter editing without outline pollution, live [TOC] block, and #anchor navigation', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    await page.keyboard.press('Control+n');
+    await page.keyboard.press('Control+/');
+    await page.locator('.typeveil-source-host .cm-content').click();
+    await page.keyboard.insertText(
+      [
+        '---',
+        'title: 架构文档',
+        '# yaml-comment',
+        'author: typeveil',
+        '---',
+        '',
+        '[TOC]',
+        '',
+        '# 总览',
+        '',
+        '跳转至 [目标章节](#目标章节)',
+        '',
+        '## 目标章节',
+        '',
+        '正文内容。',
+      ].join('\n'),
+    );
+    await page.keyboard.press('Control+/');
+
+    // 1. YAML renders in dedicated card, and Outline sidebar skips YAML keys/comments cleanly
+    const fmTextarea = page.getByTestId('frontmatter-textarea');
+    await expect(fmTextarea).toBeVisible();
+    await expect(fmTextarea).toHaveValue('title: 架构文档\n# yaml-comment\nauthor: typeveil');
+
+    const sidebarTocTexts = await page.getByTestId('toc-list').locator('.toc-btn').allTextContents();
+    expect(sidebarTocTexts).toEqual(['总览', '目标章节']);
+
+    // Edit YAML in rich mode -> round-trips back to source mode intact
+    await fmTextarea.fill('title: 架构文档 v2\nauthor: typeveil');
+    await page.keyboard.press('Control+/');
+    await expect(page.locator('.typeveil-source-host .cm-content')).toContainText('title: 架构文档 v2');
+    await expect(page.locator('.typeveil-source-host .cm-content')).toContainText('[TOC]');
+    await page.keyboard.press('Control+/');
+
+    // 2. Inline [TOC] block renders live headings & updates when a new heading is added
+    const inlineToc = page.getByTestId('inline-toc-block');
+    await expect(inlineToc).toBeVisible();
+    await expect(inlineToc.locator('a.typeveil-toc-link')).toHaveText(['总览', '目标章节']);
+
+    // 3. Clicking internal #anchor link opens popover with enabled jump button (↗) & navigates to target heading
+    await page.locator('.typeveil-prosemirror a[href="#目标章节"]').click();
+    await expect(page.getByTestId('link-popover')).toBeVisible();
+    await expect(page.getByTestId('link-popover-open')).toBeEnabled();
+    await page.getByTestId('link-popover-open').click();
+    await expect(page.getByTestId('toc-list').locator('.toc-btn.active')).toHaveText('目标章节');
+
+    // 4. Typing `[toc]` + Enter in a fresh doc creates live inline [TOC] block
+    await page.keyboard.press('Control+n');
+    await page.locator('.typeveil-prosemirror').click();
+    await page.keyboard.type('[toc]');
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('inline-toc-block')).toBeVisible();
+    await page.keyboard.type('# 动态新增标题');
+    await expect(page.getByTestId('inline-toc-block').locator('a.typeveil-toc-link')).toHaveText([
+      '动态新增标题',
+    ]);
+  });
 });

@@ -328,6 +328,62 @@ body.exported-paper .typeveil-math-block {
   overflow-x: auto;
 }
 
+/* Inline [TOC] Table of Contents (Rich Mode, Standalone HTML Export & Print) */
+.typeveil-toc-block {
+  margin: 1em 0 1.25em;
+  padding: 12px 16px;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--code-bg) 55%, var(--paper-bg));
+}
+
+.typeveil-toc-block.ProseMirror-selectednode {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 45%, transparent);
+  outline-offset: 2px;
+}
+
+.typeveil-toc-title {
+  font-size: 0.85em;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+  letter-spacing: 0.02em;
+}
+
+.typeveil-prosemirror .typeveil-toc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.typeveil-prosemirror .typeveil-toc-item {
+  margin: 2px 0;
+  line-height: 1.55;
+}
+
+.typeveil-prosemirror .typeveil-toc-item[data-toc-depth='1'] { padding-left: 1.15em; }
+.typeveil-prosemirror .typeveil-toc-item[data-toc-depth='2'] { padding-left: 2.3em; }
+.typeveil-prosemirror .typeveil-toc-item[data-toc-depth='3'] { padding-left: 3.45em; }
+.typeveil-prosemirror .typeveil-toc-item[data-toc-depth='4'] { padding-left: 4.6em; }
+.typeveil-prosemirror .typeveil-toc-item[data-toc-depth='5'] { padding-left: 5.75em; }
+
+.typeveil-prosemirror a.typeveil-toc-link {
+  color: var(--text-primary);
+  text-decoration: none;
+  font-size: 0.94em;
+}
+
+.typeveil-prosemirror a.typeveil-toc-link:hover {
+  color: var(--accent-color);
+  text-decoration: underline;
+}
+
+.typeveil-toc-empty {
+  font-size: 0.88em;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
 @media print {
   html.exported-doc,
   html.exported-doc[data-theme] {
