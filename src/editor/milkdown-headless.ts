@@ -27,11 +27,11 @@ import {
   turnIntoTextCommand,
   wrapInBlockquoteCommand,
   wrapInBulletListCommand,
-  wrapInHeadingCommand,
   wrapInOrderedListCommand,
 } from '@milkdown/kit/preset/commonmark';
 import { insertTableCommand, toggleStrikethroughCommand } from '@milkdown/kit/preset/gfm';
 import { lift } from '@milkdown/kit/prose/commands';
+import { closeHistory, isHistoryTransaction } from '@milkdown/kit/prose/history';
 import { keymap as proseKeymap } from '@milkdown/kit/prose/keymap';
 import { DOMSerializer, type Mark } from '@milkdown/kit/prose/model';
 import {
@@ -39,6 +39,8 @@ import {
   Plugin,
   PluginKey,
   TextSelection,
+  type EditorState,
+  type Transaction,
 } from '@milkdown/kit/prose/state';
 import {
   CellSelection,
@@ -46,6 +48,7 @@ import {
   isInTable,
   selectedRect,
 } from '@milkdown/kit/prose/tables';
+import { ReplaceStep } from '@milkdown/kit/prose/transform';
 import { Decoration, DecorationSet, type EditorView as ProseEditorView } from '@milkdown/kit/prose/view';
 import { $prose, $view, callCommand, getMarkdown } from '@milkdown/kit/utils';
 import { desktopApi, resolveMdAssetUrl } from '../bridge/tauri-api';
@@ -108,18 +111,27 @@ import {
 import { TableFloatingToolbar } from './table-toolbar';
 import {
   ESCAPABLE_INLINE_MARKS,
+  type PairedDelimiterAnchor,
   buildErgonomicCommonmark,
   buildErgonomicGfm,
   configureWysiwygErgonomics,
   createEndOfLineMarkEscapePlugin,
   createGhostStoredMarksCleanupPlugin,
+  detectPairedInlineDelimiterAnchor,
+  flexibleEmphasisStarInputRule,
   flexibleStrongStarInputRule,
   handleEmptyListItemEnter,
   handleInlineMathBackspace,
   handleListGapBackspaceAutoJoin,
   handleListItemBackspace,
+  handleOpeningMarkBackspace,
+  handlePendingInlineMarkBackspace,
+  handleSmartClearFormatting,
+  handleSmartHeadingToggle,
+  handleSmartInlineMarkToggle,
   handleSmartListDelete,
   handleSmartListOrParagraphTab,
+  handleSmartListToggle,
   handleStableShiftEnter,
   handleTableBoundaryDeleteGuard,
   handleTableCellEnter,
@@ -130,6 +142,9 @@ import {
   resolveCaretLinkEdge,
   spaceHrInputRule,
   strictStrikethroughInputRule,
+  tryConvertPairedInlineDelimiterAtAnchor,
+  tryConvertPairedInlineDelimiterInput,
+  wordBoundedEmphasisUnderscoreInputRule,
   wordBoundedStrongUnderscoreInputRule,
 } from './wysiwyg-ergonomics';
 
@@ -225,6 +240,12 @@ export interface MilkdownHeadlessCallbacks {
   onJumpHighlightChange?: (active: boolean) => void;
 }
 
+function isCodeBlockFocused(view: ProseEditorView): boolean {
+  const activeEl = view.root.activeElement;
+  const block = activeEl instanceof Element ? activeEl.closest('.typeveil-codeblock') : null;
+  return Boolean(block && view.dom.contains(block));
+}
+
 export class MilkdownHeadlessController {
   private editor: Editor | null = null;
   private popover: InlineLinkPopover | null = null;
@@ -246,7 +267,6 @@ export class MilkdownHeadlessController {
   private detachDomListeners: (() => void) | null = null;
   private detachScrollRestore: (() => void) | null = null;
   private restoringScroll = false;
-  private toggleEmptyInlineCodeFn: ((view: ProseEditorView) => boolean) | null = null;
 
   constructor(mountEl: HTMLElement, callbacks: MilkdownHeadlessCallbacks) {
     this.mountEl = mountEl;
@@ -327,38 +347,120 @@ export class MilkdownHeadlessController {
       this.callbacks.onDraftDirtyChange,
     );
 
+    interface ActiveCompositionSession {
+      id: number;
+      phase: 'composing' | 'blurred' | 'ended';
+      earlyTailHistoryId: number | null;
+      inInlineCode: boolean;
+      initialInlineCodeMarks: readonly Mark[];
+      compFrom: number;
+      compTo: number;
+      pairedAnchor: PairedDelimiterAnchor | null;
+      pendingPairedHistorySplit: boolean;
+      pairedCompositionId: number | null;
+    }
+
+    const PURE_MODIFIER_KEYS = new Set([
+      'Shift',
+      'Control',
+      'Alt',
+      'Meta',
+      'CapsLock',
+      'Dead',
+    ]);
+
     let lastHeadingHashBumpAt = 0;
-    let inlineCodeTypingActive = false;
+    let suppressInlineCodeCont = false;
+    let nextCompSessionId = 0;
+    let activeComp: ActiveCompositionSession | null = null;
     const inlineCodeContMeta = 'typeveilInlineCodeCont';
 
-    const toggleEmptyInlineCode = (view: ProseEditorView): boolean => {
-      const { state } = view;
-      const inlineCodeType = state.schema.marks.inlineCode;
-      if (!inlineCodeType) return false;
-      if (!state.selection.empty) {
-        inlineCodeTypingActive = false;
+    const isPasteDropPointerTr = (tr: Transaction): boolean => {
+      const ui = tr.getMeta('uiEvent');
+      return Boolean(tr.getMeta('pointer') || tr.getMeta('paste') || ui === 'paste' || ui === 'drop');
+    };
+
+    const isHistoryPlaybackTr = (tr: Transaction): boolean =>
+      isHistoryTransaction(tr) || Boolean(tr.getMeta('history$'));
+
+    const getPositiveCompMeta = (tr: Transaction): number | null => {
+      const meta = tr.getMeta('composition');
+      return typeof meta === 'number' && meta > 0 ? meta : null;
+    };
+
+    const isCompositionHistoryRootTr = (tr: Transaction): boolean =>
+      tr.docChanged &&
+      tr.getMeta('addToHistory') !== false &&
+      !tr.getMeta('appendedTransaction') &&
+      !isHistoryPlaybackTr(tr) &&
+      !isPasteDropPointerTr(tr) &&
+      getPositiveCompMeta(tr) !== null;
+
+    const isEarlyClearedTailCommit = (
+      tr: Transaction,
+      prevState: EditorState,
+      comp: ActiveCompositionSession,
+    ): boolean => {
+      if (
+        comp.earlyTailHistoryId === null ||
+        comp.phase === 'blurred' ||
+        getPositiveCompMeta(tr) !== null ||
+        !tr.docChanged ||
+        tr.getMeta('addToHistory') === false ||
+        Boolean(tr.getMeta('appendedTransaction')) ||
+        isHistoryPlaybackTr(tr) ||
+        isPasteDropPointerTr(tr) ||
+        Boolean(tr.getMeta(inlineCodeContMeta)) ||
+        Boolean(tr.getMeta(liveSyntaxKey))
+      ) {
         return false;
       }
-      const { $from } = state.selection;
-      if (
-        !$from.parent.isTextblock ||
-        $from.parent.type.spec.code ||
-        !$from.parent.type.allowsMarkType(inlineCodeType)
-      ) {
-        return true;
+      if (comp.compFrom < 0 || comp.compTo > prevState.doc.content.size || comp.compFrom > comp.compTo) {
+        return false;
       }
-      const currentMarks = state.storedMarks ?? $from.marks();
-      const hasCode = currentMarks.some((m) => m.type === inlineCodeType);
-      if (hasCode) {
-        inlineCodeTypingActive = false;
-        view.dispatch(
-          state.tr.setStoredMarks(currentMarks.filter((m) => m.type !== inlineCodeType)),
-        );
-      } else {
-        inlineCodeTypingActive = true;
-        view.dispatch(state.tr.setStoredMarks([inlineCodeType.create()]));
+      const $initFrom = prevState.doc.resolve(comp.compFrom);
+      const $initTo = prevState.doc.resolve(comp.compTo);
+      if (!$initFrom.sameParent($initTo) || !$initFrom.parent.isTextblock) {
+        return false;
+      }
+      let curFrom = comp.compFrom;
+      let curTo = comp.compTo;
+      for (let i = 0; i < tr.steps.length; i++) {
+        const step = tr.steps[i];
+        if (!(step instanceof ReplaceStep)) return false;
+        if (step.slice.openStart !== 0 || step.slice.openEnd !== 0) return false;
+        let allText = true;
+        step.slice.content.forEach((child) => {
+          if (!child.isText) allText = false;
+        });
+        if (!allText) return false;
+        if (step.from < curFrom || step.to > curTo) return false;
+        const map = tr.mapping.maps[i];
+        const nextDoc = tr.docs[i + 1] ?? tr.doc;
+        curFrom = Math.max(0, Math.min(map.map(curFrom, -1), nextDoc.content.size));
+        curTo = Math.max(curFrom, Math.min(map.map(curTo, 1), nextDoc.content.size));
+        const $nextFrom = nextDoc.resolve(curFrom);
+        const $nextTo = nextDoc.resolve(curTo);
+        if (!$nextFrom.sameParent($nextTo) || !$nextFrom.parent.isTextblock) {
+          return false;
+        }
       }
       return true;
+    };
+
+    const isOuterImeComposing = (view?: ProseEditorView): boolean =>
+      Boolean(
+        activeComp &&
+          activeComp.phase !== 'blurred' &&
+          this.callbacks.imeGuard.isComposing &&
+          (!view || !isCodeBlockFocused(view)),
+      );
+
+    const markSuppressInlineCodeContForTick = () => {
+      suppressInlineCodeCont = true;
+      queueMicrotask(() => {
+        suppressInlineCodeCont = false;
+      });
     };
 
     const addTableRowOrExitBlockShortcut: Parameters<typeof proseKeymap>[0][string] = (
@@ -378,6 +480,12 @@ export class MilkdownHeadlessController {
     };
 
     const handleBackspaceKey: Parameters<typeof proseKeymap>[0][string] = (state, dispatch) => {
+      if (handlePendingInlineMarkBackspace(state, dispatch)) {
+        return true;
+      }
+      if (handleOpeningMarkBackspace(state, dispatch)) {
+        return true;
+      }
       const { $from, empty } = state.selection;
       // Typeveil behavior: Backspace at start of heading steps level down (### -> ## -> # -> paragraph)
       // even when the heading sits immediately below a table (after stepping down to paragraph, Backspace enters table).
@@ -443,10 +551,18 @@ export class MilkdownHeadlessController {
           }
           return handleSmartListOrParagraphTab('outdent', state, dispatch);
         },
-        'Mod-e': (_state, _dispatch, view) => {
-          if (!view || !view.state.selection.empty) return false;
-          return toggleEmptyInlineCode(view);
-        },
+        'Mod-b': (state, dispatch) => handleSmartInlineMarkToggle('strong', state, dispatch),
+        'Mod-i': (state, dispatch) => handleSmartInlineMarkToggle('emphasis', state, dispatch),
+        'Mod-Alt-x': (state, dispatch) => handleSmartInlineMarkToggle('strike_through', state, dispatch),
+        'Mod-e': (state, dispatch) => handleSmartInlineMarkToggle('inlineCode', state, dispatch),
+        'Mod-Alt-1': (state, dispatch) => handleSmartHeadingToggle(1, state, dispatch),
+        'Mod-Alt-2': (state, dispatch) => handleSmartHeadingToggle(2, state, dispatch),
+        'Mod-Alt-3': (state, dispatch) => handleSmartHeadingToggle(3, state, dispatch),
+        'Mod-Alt-4': (state, dispatch) => handleSmartHeadingToggle(4, state, dispatch),
+        'Mod-Alt-5': (state, dispatch) => handleSmartHeadingToggle(5, state, dispatch),
+        'Mod-Alt-6': (state, dispatch) => handleSmartHeadingToggle(6, state, dispatch),
+        'Mod-Alt-7': (state, dispatch) => handleSmartListToggle('ordered', state, dispatch),
+        'Mod-Alt-8': (state, dispatch) => handleSmartListToggle('bullet', state, dispatch),
         'Mod-Enter': addTableRowOrExitBlockShortcut,
         'Ctrl-Enter': addTableRowOrExitBlockShortcut,
         'Shift-Enter': (state, dispatch) => handleStableShiftEnter(state, dispatch),
@@ -533,7 +649,25 @@ export class MilkdownHeadlessController {
         ArrowRight: (state, dispatch) => {
           const { $from, empty } = state.selection;
           if (!empty || !$from.parent.isTextblock || $from.textOffset !== 0) return false;
-          const activeMarks = state.storedMarks ?? $from.marks();
+          const inlineCodeType = state.schema.marks.inlineCode;
+          const isEndedCodeCompAtCaret = Boolean(
+            inlineCodeType &&
+              activeComp?.phase === 'ended' &&
+              activeComp.inInlineCode &&
+              $from.pos === activeComp.compTo,
+          );
+          const pendingCodeMarks =
+            isEndedCodeCompAtCaret && state.storedMarks === null
+              ? $from.nodeBefore?.isText && inlineCodeType!.isInSet($from.nodeBefore.marks)
+                ? $from.nodeBefore.marks
+                : activeComp!.compFrom === activeComp!.compTo &&
+                    activeComp!.initialInlineCodeMarks.length > 0
+                  ? activeComp!.initialInlineCodeMarks
+                  : null
+              : null;
+          const activeMarks = pendingCodeMarks
+            ? [...pendingCodeMarks, ...$from.marks().filter((m) => !m.isInSet(pendingCodeMarks))]
+            : (state.storedMarks ?? $from.marks());
           const activeEscapable = collectEscapableMarks(activeMarks);
           const afterMarks = $from.nodeAfter?.isText ? $from.nodeAfter.marks : [];
           const afterEscapable = collectEscapableMarks(afterMarks);
@@ -549,6 +683,9 @@ export class MilkdownHeadlessController {
                   m.type !== linkType &&
                   (!ESCAPABLE_INLINE_MARKS.has(m.type.name) || Boolean(m.isInSet(afterMarks))),
               );
+              if (isEndedCodeCompAtCaret && activeComp && !inlineCodeType?.isInSet(nextMarks)) {
+                activeComp.inInlineCode = false;
+              }
               dispatch(state.tr.setStoredMarks(nextMarks));
             }
             return true;
@@ -560,6 +697,9 @@ export class MilkdownHeadlessController {
               const nextMarks = activeMarks.filter(
                 (m) => !ESCAPABLE_INLINE_MARKS.has(m.type.name) || Boolean(m.isInSet(afterMarks)),
               );
+              if (isEndedCodeCompAtCaret && activeComp && !inlineCodeType?.isInSet(nextMarks)) {
+                activeComp.inInlineCode = false;
+              }
               dispatch(state.tr.setStoredMarks(nextMarks));
             }
             return true;
@@ -579,14 +719,18 @@ export class MilkdownHeadlessController {
           const { $from, empty } = state.selection;
           if (!empty || !$from.parent.isTextblock) return false;
 
-          // 0. Non-start-of-block left-edge symmetry: stepping left across the first grapheme of a
-          // marked text segment lands INSIDE its opening delimiter first instead of jumping outside.
-          if ($from.textOffset > 0 && $from.index() > 0) {
-            const curNode = $from.parent.maybeChild($from.index());
-            const prevNode = $from.parent.maybeChild($from.index() - 1);
+          // 0. Left-edge symmetry: stepping left across the first grapheme of a marked text segment
+          // lands INSIDE its opening delimiter first instead of jumping outside (including block-start inlineCode).
+          if ($from.textOffset > 0) {
+            const curIdx = $from.index();
+            const curNode = $from.parent.maybeChild(curIdx);
+            const prevNode = curIdx > 0 ? $from.parent.maybeChild(curIdx - 1) : null;
             if (curNode?.isText && curNode.text && $from.textOffset === firstGraphemeLength(curNode.text)) {
               const prevMarks = prevNode?.isText ? prevNode.marks : [];
-              const curEscapable = collectEscapableMarks(curNode.marks);
+              const curEscapable =
+                curIdx > 0
+                  ? collectEscapableMarks(curNode.marks)
+                  : curNode.marks.filter((m) => m.type.name === 'inlineCode');
               if (curEscapable.some((m) => !m.isInSet(prevMarks))) {
                 if (dispatch) {
                   const boundaryPos = $from.pos - $from.textOffset;
@@ -632,18 +776,23 @@ export class MilkdownHeadlessController {
             return true;
           }
 
-          // 3. Single-grapheme marked segment on the left (e.g. `foo **x|**` or `foo `x|``):
+          // 3. Single-grapheme marked segment on the left (e.g. `foo **x|**`, `foo `x|``, or block-start `` `x|` ``):
           // stop inside its opening delimiter first instead of jumping directly outside.
           const beforeNode = $from.nodeBefore;
           if (
             beforeNode?.isText &&
             beforeNode.text &&
             beforeNode.text.length === firstGraphemeLength(beforeNode.text) &&
-            $from.index() - 1 > 0
+            $from.index() >= 1
           ) {
-            const prevBeforeNode = $from.parent.maybeChild($from.index() - 2);
+            const beforeIdx = $from.index() - 1;
+            const prevBeforeNode = beforeIdx > 0 ? $from.parent.maybeChild(beforeIdx - 1) : null;
             const prevBeforeMarks = prevBeforeNode?.isText ? prevBeforeNode.marks : [];
-            if (beforeEscapable.some((m) => !m.isInSet(prevBeforeMarks))) {
+            const candidateMarks =
+              beforeIdx > 0
+                ? beforeEscapable
+                : beforeEscapable.filter((m) => m.type.name === 'inlineCode');
+            if (candidateMarks.some((m) => !m.isInSet(prevBeforeMarks))) {
               if (dispatch) {
                 const targetPos = $from.pos - beforeNode.nodeSize;
                 const tr = state.tr
@@ -809,6 +958,7 @@ export class MilkdownHeadlessController {
         'Mod-Backspace': (state, dispatch) => handleTableBoundaryDeleteGuard('backward', state, dispatch),
         'Shift-Backspace': (state, dispatch) => handleTableBoundaryDeleteGuard('backward', state, dispatch),
         Delete: (state, dispatch, view) =>
+          handlePendingInlineMarkBackspace(state, dispatch) ||
           handleTableBoundaryDeleteGuard('forward', state, dispatch) ||
           handleSmartListDelete(state, dispatch, view),
         'Mod-Delete': (state, dispatch) => handleTableBoundaryDeleteGuard('forward', state, dispatch),
@@ -953,9 +1103,15 @@ export class MilkdownHeadlessController {
             }
           }
 
-          // M8: Show pending inline mark delimiters on empty caret when storedMarks are explicitly armed
-          // (e.g. Ctrl+B / Ctrl+I / Ctrl+` before typing the first character).
-          if (state.storedMarks && state.storedMarks.length > 0) {
+          // M8: Show pending inline mark delimiters flanking empty caret (`**|**`) when storedMarks
+          // are explicitly armed (e.g. Cmd/Ctrl+B / I / ` before typing). Suppressed while IME is
+          // actively composing so WebKit's `deleteCompositionText -> insertFromComposition` never
+          // gets interrupted by a `contenteditable="false"` widget injection.
+          if (
+            !this.callbacks.imeGuard.isComposing &&
+            state.storedMarks &&
+            state.storedMarks.length > 0
+          ) {
             const pendingNames = Array.from(collectInlineMarkNames(state.storedMarks)).filter(
               (name) => !activeMarks || !activeMarks.has(name),
             );
@@ -974,14 +1130,37 @@ export class MilkdownHeadlessController {
                     selection.from,
                     () => {
                       const el = document.createElement('span');
-                      el.className = 'typeveil-pending-mark';
+                      el.className = 'typeveil-pending-mark typeveil-pending-mark-open';
                       el.setAttribute('data-mark-open', openTok);
+                      el.contentEditable = 'false';
+                      el.setAttribute('aria-hidden', 'true');
+                      return el;
+                    },
+                    { side: -1, key: `pending-open-${openTok}` },
+                  ),
+                  Decoration.widget(
+                    selection.from,
+                    () => {
+                      const img = document.createElement('img');
+                      img.className = 'ProseMirror-separator typeveil-pending-mark-caret';
+                      img.alt = '';
+                      img.setAttribute('contenteditable', 'inherit');
+                      img.setAttribute('aria-hidden', 'true');
+                      return img;
+                    },
+                    { side: 0, key: `pending-caret-${openTok}` },
+                  ),
+                  Decoration.widget(
+                    selection.from,
+                    () => {
+                      const el = document.createElement('span');
+                      el.className = 'typeveil-pending-mark typeveil-pending-mark-close';
                       el.setAttribute('data-mark-close', closeTok);
                       el.contentEditable = 'false';
                       el.setAttribute('aria-hidden', 'true');
                       return el;
                     },
-                    { side: -1, key: `pending-${openTok}` },
+                    { side: 1, key: `pending-close-${closeTok}` },
                   ),
                 );
               }
@@ -997,7 +1176,7 @@ export class MilkdownHeadlessController {
         state: {
           init: (_, state) => buildLiveSyntaxDecos(state),
           apply: (tr, prev, _oldState, newState) =>
-            tr.selectionSet || tr.docChanged || tr.storedMarksSet
+            tr.selectionSet || tr.docChanged || tr.storedMarksSet || tr.getMeta(liveSyntaxKey)
               ? buildLiveSyntaxDecos(newState)
               : prev,
         },
@@ -1091,40 +1270,128 @@ export class MilkdownHeadlessController {
       const inlineCodeType = inlineCodeSchema.type(ctx);
       return new Plugin({
         appendTransaction: (transactions, oldState, newState) => {
-          // M8: Keep empty-selection inlineCode armed across contiguous typing (since inlineCode is inclusive: false),
-          // resetting immediately on any non-insert navigation, deletion, newline, explicit storedMarks clear, or undo.
-          if (inlineCodeTypingActive && !transactions.some((tr) => Boolean(tr.getMeta(inlineCodeContMeta)))) {
-            const hasHistory = transactions.some((tr) => Boolean(tr.getMeta('history$')));
-            const docChanged = transactions.some((tr) => tr.docChanged);
-            const { $from, empty } = newState.selection;
-            if (
-              !hasHistory &&
-              docChanged &&
-              empty &&
-              newState.doc.content.size > oldState.doc.content.size &&
-              $from.parent.isTextblock &&
-              $from.nodeBefore?.isText &&
-              $from.nodeBefore.marks.some((m) => m.type === inlineCodeType) &&
-              !(newState.storedMarks && !newState.storedMarks.some((m) => m.type === inlineCodeType))
-            ) {
-              return newState.tr
-                .setStoredMarks($from.nodeBefore.marks)
-                .setMeta('addToHistory', false)
-                .setMeta(inlineCodeContMeta, true);
+          const hasDocChanged = transactions.some((tr) => tr.docChanged);
+          const hasHistory = transactions.some((tr) => isHistoryPlaybackTr(tr));
+          const hasCompMeta = transactions.some((tr) => getPositiveCompMeta(tr) !== null);
+          const isCompositionTr =
+            hasCompMeta ||
+            (Boolean(activeComp && activeComp.phase === 'composing') &&
+              this.callbacks.imeGuard.isComposing);
+          const hasPasteDropPointer = transactions.some((tr) => isPasteDropPointerTr(tr));
+          const hasInlineCodeContMeta = transactions.some((tr) => Boolean(tr.getMeta(inlineCodeContMeta)));
+
+          // Keep active IME composition range & paired-delimiter history state synced across composition doc changes.
+          if (activeComp && hasDocChanged && isCompositionTr) {
+            for (const tr of transactions) {
+              if (!tr.docChanged) continue;
+              const maxPos = tr.doc.content.size;
+              activeComp.compFrom = Math.max(0, Math.min(tr.mapping.map(activeComp.compFrom, -1), maxPos));
+              activeComp.compTo = Math.max(
+                activeComp.compFrom,
+                Math.min(tr.mapping.map(activeComp.compTo, 1), maxPos),
+              );
+              if (
+                activeComp.pairedAnchor &&
+                activeComp.pendingPairedHistorySplit &&
+                isCompositionHistoryRootTr(tr)
+              ) {
+                activeComp.pairedCompositionId = getPositiveCompMeta(tr);
+                activeComp.pendingPairedHistorySplit = false;
+              }
             }
-            const explicitCodeArmed =
-              !docChanged &&
-              newState.storedMarks !== null &&
-              newState.storedMarks.some((m) => m.type === inlineCodeType);
-            if (!explicitCodeArmed) {
-              inlineCodeTypingActive = false;
+          }
+
+          // W3: During IME composition inside inlineCode, NEVER call `setStoredMarks` (which triggers
+          // ProseMirror's `clearComposition`, breaking `compositionID++` and causing cross-paragraph Undo).
+          // Instead, apply `addMark(inlineCode)` to any unmarked text inside the mapped composition range.
+          if (
+            isCompositionTr &&
+            activeComp?.inInlineCode &&
+            hasDocChanged &&
+            !hasHistory &&
+            !suppressInlineCodeCont &&
+            !hasInlineCodeContMeta &&
+            !hasPasteDropPointer &&
+            activeComp.compTo > activeComp.compFrom
+          ) {
+            const $cFrom = newState.doc.resolve(activeComp.compFrom);
+            const $cTo = newState.doc.resolve(activeComp.compTo);
+            if (
+              $cFrom.sameParent($cTo) &&
+              $cFrom.parent.isTextblock &&
+              !$cFrom.parent.type.spec.code &&
+              $cFrom.parent.type.allowsMarkType(inlineCodeType)
+            ) {
+              let needsCodeMark = false;
+              newState.doc.nodesBetween(activeComp.compFrom, activeComp.compTo, (node) => {
+                if (node.isText && !inlineCodeType.isInSet(node.marks)) {
+                  needsCodeMark = true;
+                  return false;
+                }
+                return true;
+              });
+              if (needsCodeMark) {
+                const tr = newState.tr
+                  .addMark(activeComp.compFrom, activeComp.compTo, inlineCodeType.create())
+                  .setMeta(inlineCodeContMeta, true);
+                for (let i = transactions.length - 1; i >= 0; i--) {
+                  const compMeta = getPositiveCompMeta(transactions[i]);
+                  if (compMeta !== null) {
+                    tr.setMeta('composition', compMeta);
+                    break;
+                  }
+                }
+                return tr;
+              }
+            }
+          }
+
+          // P0-3 + M8: Non-IME stateless inlineCode continuation derived from `oldState` (since inlineCode is
+          // `inclusive: false`). Preserves typing after Ctrl+`, ArrowLeft/ArrowRight step-in, paired `` `|` ``,
+          // partial Backspace inside inlineCode, and heading ID sync (`setNodeMarkup`); never steals
+          // paste/drop/undo/pointer/natural right-edge typing or final-char M7 cleanup.
+          if (
+            !isCompositionTr &&
+            hasDocChanged &&
+            !hasHistory &&
+            !suppressInlineCodeCont &&
+            !hasInlineCodeContMeta &&
+            !hasPasteDropPointer
+          ) {
+            const wasInlineCodeActive =
+              oldState.selection.empty &&
+              (oldState.storedMarks ?? oldState.selection.$from.marks()).some(
+                (m) => m.type === inlineCodeType,
+              );
+            const explicitlyClearedCode = transactions.some(
+              (tr) =>
+                tr.storedMarksSet &&
+                !(tr.storedMarks ?? []).some((m) => m.type === inlineCodeType),
+            );
+            const alreadyActive =
+              newState.selection.empty &&
+              (newState.storedMarks ?? newState.selection.$from.marks()).some(
+                (m) => m.type === inlineCodeType,
+              );
+            if (wasInlineCodeActive && !explicitlyClearedCode && !alreadyActive && newState.selection.empty) {
+              const { $from } = newState.selection;
+              if (
+                $from.parent.isTextblock &&
+                $from.nodeBefore?.isText &&
+                $from.nodeBefore.marks.some((m) => m.type === inlineCodeType)
+              ) {
+                return newState.tr
+                  .setStoredMarks($from.nodeBefore.marks)
+                  .setMeta('addToHistory', false)
+                  .setMeta(inlineCodeContMeta, true);
+              }
             }
           }
 
           // Typeveil task list ergonomics: pressing Enter on a checked task `- [x] done|` creates
           // a NEW unchecked task `- [ ] |` instead of inheriting `checked: true`.
-          if (!transactions.some((tr) => tr.docChanged)) return null;
-          if (transactions.some((tr) => Boolean(tr.getMeta('history$')))) return null;
+          if (!hasDocChanged) return null;
+          if (hasHistory) return null;
           if (newState.doc.content.size <= oldState.doc.content.size) return null;
           const { $from, empty } = newState.selection;
           if (!empty || $from.parent.content.size !== 0) return null;
@@ -1168,10 +1435,21 @@ export class MilkdownHeadlessController {
           },
         }),
         props: {
-          handleTextInput: (view, from, to, text) => {
+          handleTextInput: (view, from, to, text, deflt) => {
             if (from !== to) return false;
             const $from = view.state.doc.resolve(from);
-            if ($from.parent.type.name === 'heading' && $from.parentOffset === 0) {
+            const hasCompDeflt =
+              activeComp?.phase === 'blurred' &&
+              typeof deflt === 'function' &&
+              getPositiveCompMeta(deflt()) !== null;
+            const inInlineCode = Boolean(
+              inlineCodeType.isInSet(view.state.storedMarks ?? $from.marks()) ||
+                (activeComp?.inInlineCode &&
+                  (activeComp.phase !== 'blurred' || hasCompDeflt) &&
+                  activeComp.compFrom <= from &&
+                  from <= activeComp.compTo),
+            );
+            if ($from.parent.type.name === 'heading' && $from.parentOffset === 0 && !inInlineCode) {
               // Typeveil behavior: typing `#` at start of heading deepens level (# -> ## -> ... -> ######)
               if (text === '#') {
                 const curLevel = Number($from.parent.attrs.level) || 1;
@@ -1192,9 +1470,198 @@ export class MilkdownHeadlessController {
                 return true;
               }
             }
+            // P0-2: Typing inside manually entered symmetric delimiters (`****` -> `**|**` -> `a` -> `**a|**`).
+            // Never rewrite surrounding delimiters during active IME composition (`readDOMChange` calls handleTextInput).
+            if (!view.composing && !isOuterImeComposing(view) && !hasCompDeflt) {
+              const pairedTr = tryConvertPairedInlineDelimiterInput(view.state, from, to, text);
+              if (pairedTr) {
+                view.dispatch(pairedTr);
+                return true;
+              }
+            }
             return false;
           },
           handleDOMEvents: {
+            focusout: (view, event) => {
+              if (activeComp?.phase === 'composing' && event.target === view.dom) {
+                activeComp.phase = 'blurred';
+              }
+              return false;
+            },
+            focusin: (_view, event) => {
+              if (
+                activeComp &&
+                event.target instanceof Element &&
+                event.target.closest('.typeveil-codeblock')
+              ) {
+                activeComp = null;
+              }
+              return false;
+            },
+            contextmenu: () => {
+              if (activeComp && activeComp.phase !== 'ended') {
+                activeComp = null;
+              }
+              return false;
+            },
+            keydown: (_view, event) => {
+              if (
+                activeComp &&
+                activeComp.phase !== 'ended' &&
+                !event.isComposing &&
+                event.keyCode !== 229 &&
+                event.key !== 'Process' &&
+                !PURE_MODIFIER_KEYS.has(event.key)
+              ) {
+                activeComp = null;
+              }
+              return false;
+            },
+            compositionstart: (view) => {
+              const { state } = view;
+              const prevComp = activeComp;
+              const { $from } = state.selection;
+              const activeMarks = state.storedMarks ?? $from.marks();
+              const directlyInCode =
+                state.selection.empty && Boolean(inlineCodeType.isInSet(activeMarks));
+              const sameEnd = Boolean(
+                prevComp?.phase === 'ended' &&
+                  state.selection.empty &&
+                  state.selection.from === prevComp.compTo &&
+                  prevComp.compFrom >= $from.start() &&
+                  prevComp.compFrom <= $from.pos,
+              );
+              const inheritedInCode =
+                !directlyInCode &&
+                sameEnd &&
+                prevComp!.inInlineCode &&
+                state.storedMarks === null;
+              const inInlineCode = directlyInCode || inheritedInCode;
+              const initialInlineCodeMarks: readonly Mark[] = directlyInCode
+                ? activeMarks.filter((m) => m.type === inlineCodeType)
+                : inheritedInCode
+                  ? $from.nodeBefore?.isText && inlineCodeType.isInSet($from.nodeBefore.marks)
+                    ? $from.nodeBefore.marks
+                    : prevComp!.initialInlineCodeMarks
+                  : [];
+
+              let inheritedAnchor: PairedDelimiterAnchor | null = null;
+              if (
+                prevComp?.phase === 'ended' &&
+                prevComp.pairedAnchor &&
+                state.selection.empty &&
+                $from.start() === prevComp.pairedAnchor.blockStart &&
+                state.selection.from === prevComp.compTo &&
+                prevComp.pairedAnchor.innerFrom <= prevComp.compTo
+              ) {
+                const { openFrom, innerFrom, delim } = prevComp.pairedAnchor;
+                const closeTo = prevComp.compTo + delim.length;
+                if (
+                  openFrom >= $from.start() &&
+                  closeTo <= $from.end() &&
+                  state.doc.textBetween(openFrom, innerFrom, '\ufffc', '\ufffc') === delim &&
+                  state.doc.textBetween(prevComp.compTo, closeTo, '\ufffc', '\ufffc') === delim
+                ) {
+                  inheritedAnchor = prevComp.pairedAnchor;
+                }
+              }
+              const freshAnchor = inheritedAnchor ? null : detectPairedInlineDelimiterAnchor(state);
+              const pairedAnchor = inheritedAnchor ?? freshAnchor;
+              const inheritCodeRange = sameEnd && inInlineCode && prevComp!.inInlineCode;
+              const inheritEarlyTail = Boolean(
+                prevComp &&
+                  prevComp.earlyTailHistoryId !== null &&
+                  (Boolean(inheritedAnchor) ||
+                    (sameEnd &&
+                      (inheritCodeRange ||
+                        (!prevComp.inInlineCode &&
+                          !inInlineCode &&
+                          state.storedMarks?.length !== 0)))),
+              );
+              const compFrom =
+                inheritCodeRange || Boolean(inheritedAnchor) || inheritEarlyTail
+                  ? Math.min(prevComp!.compFrom, state.selection.from)
+                  : state.selection.from;
+              const compTo = state.selection.to;
+
+              const startedComp: ActiveCompositionSession = {
+                id: ++nextCompSessionId,
+                phase: 'composing',
+                earlyTailHistoryId: inheritEarlyTail ? prevComp!.earlyTailHistoryId : null,
+                inInlineCode,
+                initialInlineCodeMarks,
+                compFrom,
+                compTo,
+                pairedAnchor,
+                pendingPairedHistorySplit: inheritedAnchor
+                  ? prevComp!.pendingPairedHistorySplit
+                  : Boolean(freshAnchor),
+                pairedCompositionId: inheritedAnchor ? prevComp!.pairedCompositionId : null,
+              };
+              activeComp = startedComp;
+              if (this.callbacks.imeGuard.isComposing) {
+                this.callbacks.imeGuard.runWhenSettled(() => {
+                  if (activeComp?.id === startedComp.id && activeComp.phase !== 'ended') {
+                    activeComp = null;
+                  }
+                });
+              }
+              return false;
+            },
+            compositionend: (view) => {
+              if (activeComp) {
+                activeComp.phase = 'ended';
+              }
+              const comp = activeComp;
+              const onSettled = () => {
+                if (this.destroyed || view.isDestroyed || view.composing) return;
+                if (comp && activeComp?.id !== comp.id) return;
+                if (comp && activeComp?.id === comp.id) {
+                  activeComp = null;
+                }
+                if (comp?.pairedAnchor) {
+                  const pairedTr = tryConvertPairedInlineDelimiterAtAnchor(
+                    view.state,
+                    comp.pairedAnchor,
+                    comp.pairedCompositionId,
+                  );
+                  if (pairedTr) {
+                    view.dispatch(pairedTr);
+                    return;
+                  }
+                }
+                const tr = view.state.tr
+                  .setMeta('addToHistory', false)
+                  .setMeta(liveSyntaxKey, true);
+                if (comp?.inInlineCode && view.state.selection.empty) {
+                  const { $from } = view.state.selection;
+                  if (
+                    view.state.storedMarks === null &&
+                    $from.pos === comp.compTo &&
+                    $from.nodeBefore?.isText &&
+                    inlineCodeType.isInSet($from.nodeBefore.marks)
+                  ) {
+                    tr.setStoredMarks($from.nodeBefore.marks).setMeta(inlineCodeContMeta, true);
+                  } else if (
+                    (view.state.storedMarks === null || view.state.storedMarks.length === 0) &&
+                    comp.compFrom === comp.compTo &&
+                    $from.pos === comp.compFrom &&
+                    $from.parent.isTextblock &&
+                    $from.parent.type.allowsMarkType(inlineCodeType) &&
+                    comp.initialInlineCodeMarks.length > 0
+                  ) {
+                    tr.setStoredMarks(comp.initialInlineCodeMarks).setMeta(inlineCodeContMeta, true);
+                  }
+                }
+                view.dispatch(tr);
+              };
+              if (this.callbacks.imeGuard.isComposing) {
+                this.callbacks.imeGuard.runWhenSettled(onSettled);
+              } else {
+                setTimeout(onSettled, 0);
+              }
+              return false;
+            },
             click: (_view, event) => {
               const target = event.target instanceof HTMLElement ? event.target : null;
               const anchor = target?.closest('a[href]');
@@ -1250,6 +1717,7 @@ export class MilkdownHeadlessController {
             },
           },
           handlePaste: (view, event) => {
+            markSuppressInlineCodeContForTick();
             const files = event.clipboardData?.files;
             if (files && files.length > 0) {
               for (let i = 0; i < files.length; i++) {
@@ -1274,6 +1742,7 @@ export class MilkdownHeadlessController {
             return false;
           },
           handleDrop: (_view, event) => {
+            markSuppressInlineCodeContForTick();
             // In Tauri desktop runtime, WindowEvent::DragDrop already owns dropped OS files;
             // skip HTML5 drop here to prevent saving & inserting the same image twice.
             if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
@@ -1299,8 +1768,6 @@ export class MilkdownHeadlessController {
       });
     });
 
-    this.toggleEmptyInlineCodeFn = toggleEmptyInlineCode;
-
     const editor = Editor.make()
       .config((ctx) => {
         ctx.set(rootCtx, proseHost);
@@ -1315,14 +1782,74 @@ export class MilkdownHeadlessController {
           listItemIndent: 'one' as const,
         }));
         configureWysiwygErgonomics(ctx);
-        ctx.update(editorViewOptionsCtx, (prev) => ({
-          ...prev,
-          attributes: {
-            ...(typeof prev.attributes === 'object' ? prev.attributes : {}),
-            ...COMMON_EDITOR_CONTENT_ATTRS,
-            class: 'typeveil-prosemirror',
-          },
-        }));
+        ctx.update(editorViewOptionsCtx, (prev) => {
+          const prevDispatchTransaction = prev.dispatchTransaction;
+          return {
+            ...prev,
+            dispatchTransaction(this: ProseEditorView, tr: Transaction) {
+              if (isCodeBlockFocused(this)) {
+                activeComp = null;
+              }
+              const rawCompMeta = getPositiveCompMeta(tr);
+              if (rawCompMeta !== null && rawCompMeta > nextCompSessionId) {
+                nextCompSessionId = rawCompMeta;
+              }
+              const isInternalMeta = Boolean(
+                tr.getMeta(inlineCodeContMeta) || tr.getMeta(liveSyntaxKey),
+              );
+              let earlyClearedTail = false;
+              if (activeComp && !isInternalMeta) {
+                if (activeComp.phase === 'blurred') {
+                  if (rawCompMeta === null && (tr.docChanged || tr.selectionSet || tr.storedMarksSet)) {
+                    activeComp = null;
+                  }
+                } else if (activeComp.phase === 'composing') {
+                  if (isHistoryPlaybackTr(tr) || isPasteDropPointerTr(tr)) {
+                    activeComp = null;
+                  } else if (tr.docChanged && rawCompMeta === null) {
+                    earlyClearedTail = isEarlyClearedTailCommit(tr, this.state, activeComp);
+                    if (!earlyClearedTail) {
+                      activeComp = null;
+                    }
+                  }
+                } else if (activeComp.phase === 'ended' && tr.docChanged && rawCompMeta === null) {
+                  earlyClearedTail = isEarlyClearedTailCommit(tr, this.state, activeComp);
+                }
+              }
+
+              if (activeComp) {
+                if (rawCompMeta !== null && this.composing && activeComp.phase === 'composing') {
+                  activeComp.earlyTailHistoryId = null;
+                }
+                if (isCompositionHistoryRootTr(tr) || earlyClearedTail) {
+                  const historyId =
+                    activeComp.pairedCompositionId ??
+                    (earlyClearedTail ? activeComp.earlyTailHistoryId : null) ??
+                    activeComp.id;
+                  tr.setMeta('composition', historyId);
+                  if (activeComp.pairedAnchor && activeComp.pendingPairedHistorySplit) {
+                    closeHistory(tr);
+                  }
+                }
+              }
+
+              const wasPmComposing = this.composing;
+              if (prevDispatchTransaction) {
+                prevDispatchTransaction.call(this, tr);
+              } else {
+                this.updateState(this.state.apply(tr));
+              }
+              if (wasPmComposing && !this.composing && activeComp && activeComp.phase !== 'ended') {
+                activeComp.earlyTailHistoryId ??= activeComp.pairedCompositionId ?? activeComp.id;
+              }
+            },
+            attributes: {
+              ...(typeof prev.attributes === 'object' ? prev.attributes : {}),
+              ...COMMON_EDITOR_CONTENT_ATTRS,
+              class: 'typeveil-prosemirror',
+            },
+          };
+        });
       })
       .use(blockquoteExitKeymap)
       .use(buildErgonomicCommonmark())
@@ -1330,6 +1857,8 @@ export class MilkdownHeadlessController {
       .use(strictStrikethroughInputRule)
       .use(flexibleStrongStarInputRule)
       .use(wordBoundedStrongUnderscoreInputRule)
+      .use(flexibleEmphasisStarInputRule)
+      .use(wordBoundedEmphasisUnderscoreInputRule)
       .use(liveLinkInputRule)
       .use(pureTextCodeBlockInputRule)
       .use(spaceHrInputRule)
@@ -1345,8 +1874,8 @@ export class MilkdownHeadlessController {
       .use(mathBlockInputRule)
       .use(history)
       .use(typeveilInteractionPlugin)
-      .use($prose(() => createGhostStoredMarksCleanupPlugin()))
-      .use($prose(() => createEndOfLineMarkEscapePlugin()))
+      .use($prose(() => createGhostStoredMarksCleanupPlugin(isOuterImeComposing)))
+      .use($prose(() => createEndOfLineMarkEscapePlugin(isOuterImeComposing)))
       .use(clipboard)
       .use(trailing)
       .use(codeBlockViewPlugin)
@@ -1863,9 +2392,19 @@ export class MilkdownHeadlessController {
       case 'h3':
       case 'h4':
       case 'h5':
-      case 'h6':
-        this.editor.action(callCommand(wrapInHeadingCommand.key, Number(action.slice(1))));
+      case 'h6': {
+        const level = Number(action.slice(1));
+        const skipped = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          if (isCodeBlockFocused(view)) {
+            return true;
+          }
+          handleSmartHeadingToggle(level, view.state, view.dispatch);
+          return false;
+        });
+        if (skipped) return;
         break;
+      }
       case 'paragraph':
         this.editor.action(callCommand(turnIntoTextCommand.key));
         break;
@@ -1894,33 +2433,68 @@ export class MilkdownHeadlessController {
         }
         break;
       }
-      case 'ul':
-        this.editor.action(callCommand(wrapInBulletListCommand.key));
+      case 'ul': {
+        const handled = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          return handleSmartListToggle('bullet', view.state, view.dispatch);
+        });
+        if (!handled) {
+          this.editor.action(callCommand(wrapInBulletListCommand.key));
+        }
         break;
-      case 'ol':
-        this.editor.action(callCommand(wrapInOrderedListCommand.key));
+      }
+      case 'ol': {
+        const handled = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          return handleSmartListToggle('ordered', view.state, view.dispatch);
+        });
+        if (!handled) {
+          this.editor.action(callCommand(wrapInOrderedListCommand.key));
+        }
         break;
+      }
       case 'task':
         this.toggleTaskList();
         break;
       case 'hr':
         this.editor.action(callCommand(insertHrCommand.key));
         break;
-      case 'bold':
-        this.editor.action(callCommand(toggleStrongCommand.key));
-        break;
-      case 'italic':
-        this.editor.action(callCommand(toggleEmphasisCommand.key));
-        break;
-      case 'strike':
-        this.editor.action(callCommand(toggleStrikethroughCommand.key));
-        break;
-      case 'inline_code': {
-        const handledEmpty = this.editor.action((ctx) => {
+      case 'bold': {
+        const handled = this.editor.action((ctx) => {
           const view = ctx.get(editorViewCtx);
-          return this.toggleEmptyInlineCodeFn ? this.toggleEmptyInlineCodeFn(view) : false;
+          return handleSmartInlineMarkToggle('strong', view.state, view.dispatch);
         });
-        if (!handledEmpty) {
+        if (!handled) {
+          this.editor.action(callCommand(toggleStrongCommand.key));
+        }
+        break;
+      }
+      case 'italic': {
+        const handled = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          return handleSmartInlineMarkToggle('emphasis', view.state, view.dispatch);
+        });
+        if (!handled) {
+          this.editor.action(callCommand(toggleEmphasisCommand.key));
+        }
+        break;
+      }
+      case 'strike': {
+        const handled = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          return handleSmartInlineMarkToggle('strike_through', view.state, view.dispatch);
+        });
+        if (!handled) {
+          this.editor.action(callCommand(toggleStrikethroughCommand.key));
+        }
+        break;
+      }
+      case 'inline_code': {
+        const handled = this.editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          return handleSmartInlineMarkToggle('inlineCode', view.state, view.dispatch);
+        });
+        if (!handled) {
           this.editor.action(callCommand(toggleInlineCodeCommand.key));
         }
         break;
@@ -2052,9 +2626,7 @@ export class MilkdownHeadlessController {
     if (!this.editor || this.destroyed) return;
     this.editor.action((ctx) => {
       const view = ctx.get(editorViewCtx);
-      const { from, to, empty } = view.state.selection;
-      if (empty) return;
-      view.dispatch(view.state.tr.removeMark(from, to, null));
+      handleSmartClearFormatting(view.state, view.dispatch);
     });
   }
 
@@ -2139,7 +2711,7 @@ export class MilkdownHeadlessController {
     });
     container
       .querySelectorAll(
-        '.typeveil-image-editor-bar, .typeveil-image-broken, .typeveil-pending-mark, [data-frontmatter]',
+        '.typeveil-image-editor-bar, .typeveil-image-broken, .typeveil-pending-mark, .typeveil-pending-mark-caret, [data-frontmatter]',
       )
       .forEach((el) => {
         el.remove();
@@ -2633,7 +3205,6 @@ export class MilkdownHeadlessController {
     this.tableToolbar = null;
     this.headingPicker?.destroy();
     this.headingPicker = null;
-    this.toggleEmptyInlineCodeFn = null;
     try {
       if (this.editor) {
         const ed = this.editor;

@@ -8,6 +8,7 @@ import remarkMath from 'remark-math';
 import { isMacPlatform } from '../bridge/tauri-api';
 import { escapeBlockBoundary } from './block-escape';
 import type { ImeAndInputGuard } from './ime-guard';
+import { canApplyInlineInputRule } from './wysiwyg-ergonomics';
 
 const mathPrevHeadKey = new PluginKey<number>('typeveilMathPrevHead');
 
@@ -194,15 +195,9 @@ export const insertMathBlockCommand = $command('InsertMathBlock', (ctx) => () =>
 // Require non-whitespace adjacent to `$` so currency like `$100 and $200` is never misparsed as math.
 export const mathInlineInputRule = $inputRule((ctx) => {
   return new InputRule(/(?<!\$|\\)\$([^\s$](?:[^$\n]*[^\s$])?)\$$/, (state, match, start, end) => {
-    const $from = state.doc.resolve(start);
-    if (
-      $from.parent.type.spec.code ||
-      $from.marks().some((m) => Boolean(m.type.spec.code))
-    ) {
-      return null;
-    }
     const latex = match[1];
-    if (!latex) return null;
+    if (!latex || latex.includes('\ufffc')) return null;
+    if (!canApplyInlineInputRule(state, start, end)) return null;
     const node = mathInlineSchema.type(ctx).create({ value: latex });
     return state.tr.replaceWith(start, end, node);
   });

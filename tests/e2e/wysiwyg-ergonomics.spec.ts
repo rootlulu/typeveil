@@ -179,17 +179,32 @@ test.describe('WYSIWYG ergonomics real-Chrome keyboard & mouse workflow', () => 
     await expect(page.locator('.typeveil-prosemirror p strong').first()).toHaveText('加粗');
     await expect(page.locator('.typeveil-prosemirror p').first()).toHaveText('加粗普通文字');
 
-    // M8: Empty-selection Ctrl+` shows pending mark widget and keeps contiguous typing in inline code
+    // M8: Empty-selection Ctrl+` shows flanking pending mark widgets and keeps contiguous typing in inline code
     await loadMarkdownInRichMode(page, '');
     await page.locator('.typeveil-prosemirror').click();
     await page.keyboard.press('Control+`');
-    await expect(page.locator('.typeveil-pending-mark')).toHaveCount(1);
-    await expect(page.locator('.typeveil-pending-mark')).toHaveAttribute('data-mark-open', '`');
+    await expect(page.locator('.typeveil-pending-mark')).toHaveCount(2);
+    await expect(page.locator('.typeveil-pending-mark[data-mark-open]')).toHaveAttribute('data-mark-open', '`');
+    await expect(page.locator('.typeveil-pending-mark[data-mark-close]')).toHaveAttribute('data-mark-close', '`');
     await page.keyboard.type('foo');
     await page.keyboard.press('ArrowRight');
     await page.keyboard.type('bar');
     await expect(page.locator('.typeveil-prosemirror p code').first()).toHaveText('foo');
     await expect(page.locator('.typeveil-prosemirror p').first()).toHaveText('foobar');
+
+    // Empty ordered list item 3. + Ctrl+B: Backspace cancels pending bold without deleting item 3,
+    // and bold + IME commit keeps item 3 and outputs bold text
+    await loadMarkdownInRichMode(page, '1. first\n2. second\n3.\n   - sub1');
+    await page.locator('.typeveil-prosemirror ol > li').nth(2).locator('p').first().click();
+    await page.keyboard.press('Control+b');
+    await expect(page.locator('.typeveil-pending-mark')).toHaveCount(2);
+    await page.keyboard.press('Backspace');
+    await expect(page.locator('.typeveil-pending-mark')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror ol > li')).toHaveCount(3);
+    await page.keyboard.press('Control+b');
+    await page.keyboard.type('BoldTitle');
+    await expect(page.locator('.typeveil-prosemirror ol > li').nth(2).locator('p strong')).toHaveText('BoldTitle');
+    await expect(page.locator('.typeveil-prosemirror ol > li')).toHaveCount(3);
 
     // M9: Backspace immediately to right of inline math `$x+1$` opens math input for editing at end
     await loadMarkdownInRichMode(page, '$x+1$');
@@ -300,5 +315,94 @@ test.describe('WYSIWYG ergonomics real-Chrome keyboard & mouse workflow', () => 
     expect(captured?.plain).toBe('const alpha = 1;');
     expect(captured?.html).toContain('const alpha = 1;');
     expect(captured?.html).not.toContain('const beta = 2;');
+  });
+
+  test('Typora alignment (P0-1..P0-4, P1-1..P1-9): manual ****, word toggle, empty-3 click/Delete/Backspace, inlineCode continuation, strict italic, list/heading toggle & clear_format', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page.locator('.typeveil-prosemirror h1')).toBeVisible();
+
+    // P0-2: Manual `****` -> ArrowLeft x2 -> type `abc` -> bold, single Ctrl+Z restores `****`
+    await loadMarkdownInRichMode(page, '');
+    await page.locator('.typeveil-prosemirror').click();
+    await page.keyboard.type('****');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.type('abc');
+    await expect(page.locator('.typeveil-prosemirror p strong')).toHaveText('abc');
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(page.locator('.typeveil-prosemirror p strong')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror p')).toHaveText('****');
+
+    // P0-1 & P1-6 & P1-9: Caret inside `**hel|lo**` -> Mod+B unwraps; inside `hel|lo` -> Mod+B wraps; Ctrl+\ clears
+    await loadMarkdownInRichMode(page, '**hello**');
+    const strongEl = page.locator('.typeveil-prosemirror p strong');
+    await strongEl.click();
+    await page.keyboard.press('End');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ControlOrMeta+b');
+    await expect(page.locator('.typeveil-prosemirror p strong')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror p')).toHaveText('hello');
+    await page.keyboard.press('ControlOrMeta+b');
+    await expect(page.locator('.typeveil-prosemirror p strong')).toHaveText('hello');
+    await page.keyboard.press('Control+\\');
+    await expect(page.locator('.typeveil-prosemirror p strong')).toHaveCount(0);
+
+    // P1-1 & P1-3 & P1-2: Empty 3. + Ctrl+B -> click on line keeps bold -> Delete keeps 3. -> 3. **|bold** Backspace unwraps keeping 3.
+    await loadMarkdownInRichMode(page, '1. first\n2. second\n3.');
+    const p3 = page.locator('.typeveil-prosemirror ol > li').nth(2).locator('p');
+    await p3.click();
+    await page.keyboard.press('Control+b');
+    await expect(page.locator('.typeveil-pending-mark')).toHaveCount(2);
+    const box3 = await p3.boundingBox();
+    expect(box3).not.toBeNull();
+    await page.mouse.click(box3!.x + 28, box3!.y + box3!.height / 2);
+    await expect(page.locator('.typeveil-pending-mark')).toHaveCount(2);
+    await page.keyboard.press('Delete');
+    await expect(page.locator('.typeveil-pending-mark')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror ol > li')).toHaveCount(3);
+    await page.keyboard.press('Control+b');
+    await page.keyboard.type('bold');
+    await expect(page.locator('.typeveil-prosemirror ol > li').nth(2).locator('p strong')).toHaveText('bold');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('Backspace');
+    await expect(page.locator('.typeveil-prosemirror ol > li')).toHaveCount(3);
+    await expect(page.locator('.typeveil-prosemirror ol > li').nth(2).locator('p strong')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror ol > li').nth(2)).toHaveText('bold');
+
+    // P0-3 & P0-4: `foo `code`|` -> ArrowLeft -> type `xy` stays in code; `2 * 3 * 4` stays plain
+    await loadMarkdownInRichMode(page, 'foo `code`');
+    await page.locator('.typeveil-prosemirror p').click();
+    await page.keyboard.press('End');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.type('xy');
+    await expect(page.locator('.typeveil-prosemirror p code')).toHaveText('codexy');
+
+    await loadMarkdownInRichMode(page, '');
+    await page.locator('.typeveil-prosemirror').click();
+    await page.keyboard.type('2 * 3 * 4');
+    await expect(page.locator('.typeveil-prosemirror p em')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror p')).toHaveText('2 * 3 * 4');
+
+    // P1-7 & P1-8: ul <-> ol conversion & same-list toggle; ## Heading -> Ctrl+2 toggles to paragraph
+    await loadMarkdownInRichMode(page, '- alpha\n- beta');
+    await page.locator('.typeveil-prosemirror ul li p').first().click();
+    await page.keyboard.press('Control+Shift+[');
+    await expect(page.locator('.typeveil-prosemirror ol > li')).toHaveCount(2);
+    await page.keyboard.press('Control+Shift+]');
+    await expect(page.locator('.typeveil-prosemirror ul > li')).toHaveCount(2);
+    await page.keyboard.press('Control+Shift+]');
+    await expect(page.locator('.typeveil-prosemirror > p').first()).toHaveText('alpha');
+
+    await loadMarkdownInRichMode(page, '## Section');
+    await page.locator('.typeveil-prosemirror h2').click();
+    await page.keyboard.press('Control+2');
+    await expect(page.locator('.typeveil-prosemirror h2')).toHaveCount(0);
+    await expect(page.locator('.typeveil-prosemirror p').first()).toHaveText('Section');
   });
 });

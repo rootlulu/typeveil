@@ -1,8 +1,12 @@
-import { remarkStringifyOptionsCtx } from '@milkdown/kit/core';
+import { editorStateOptionsCtx, inputRulesCtx, remarkStringifyOptionsCtx } from '@milkdown/kit/core';
 import {
   codeBlockSchema,
   commonmark,
   createCodeBlockInputRule,
+  emphasisSchema,
+  emphasisStarInputRule,
+  emphasisUnderscoreInputRule,
+  headingKeymap,
   headingSchema,
   hrSchema,
   insertHrInputRule,
@@ -12,6 +16,10 @@ import {
   remarkPreserveEmptyLinePlugin,
   strongInputRule,
   strongSchema,
+  wrapInBlockquoteInputRule,
+  wrapInBulletListInputRule,
+  wrapInHeadingInputRule,
+  wrapInOrderedListInputRule,
 } from '@milkdown/kit/preset/commonmark';
 import {
   extendListItemSchemaForTask,
@@ -23,9 +31,17 @@ import {
   tableHeaderSchema,
   tableKeymap,
 } from '@milkdown/kit/preset/gfm';
-import { joinTextblockForward } from '@milkdown/kit/prose/commands';
+import { customInputRulesKey } from '@milkdown/kit/prose';
+import { joinTextblockForward, setBlockType } from '@milkdown/kit/prose/commands';
+import { closeHistory, isHistoryTransaction } from '@milkdown/kit/prose/history';
 import { InputRule } from '@milkdown/kit/prose/inputrules';
-import { Fragment, type Mark, type MarkType, type Node as ProseNode } from '@milkdown/kit/prose/model';
+import {
+  Fragment,
+  type Mark,
+  type MarkType,
+  type Node as ProseNode,
+  type ResolvedPos,
+} from '@milkdown/kit/prose/model';
 import { liftListItem, sinkListItem } from '@milkdown/kit/prose/schema-list';
 import {
   type EditorState,
@@ -50,8 +66,27 @@ export const ESCAPABLE_INLINE_MARKS = new Set([
   'link',
 ]);
 
-const EOL_ESCAPE_MARKS = new Set(['strong', 'emphasis', 'strike_through']);
+const EOL_ESCAPE_MARKS = new Set(['strong', 'emphasis', 'strike_through', 'inlineCode']);
+const INLINE_TOGGLE_MARK_ORDER: Record<string, number> = {
+  strong: 0,
+  emphasis: 1,
+  strike_through: 2,
+  inlineCode: 3,
+};
+const NON_CJK_WORD_CHAR_RE = /[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}0-9_]/u;
 const LIST_NODE_NAMES = new Set(['bullet_list', 'ordered_list']);
+
+function hasMarkType(marks: readonly Mark[], markType: MarkType): boolean {
+  return marks.some((m) => m.type === markType);
+}
+
+function endsWithOddBackslashes(text: string): boolean {
+  let count = 0;
+  for (let i = text.length - 1; i >= 0 && text[i] === '\\'; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
 
 // ============================================================================
 // Section A: Pure ProseMirror Editing Commands & Ergonomic Plugins
@@ -641,19 +676,668 @@ export function resolveCaretLinkEdge(
   return null;
 }
 
+export interface MarkSpanRange {
+  from: number;
+  to: number;
+}
+
+/**
+ * Finds the maximal contiguous range within `$pos.parent` (a textblock) carrying `markType`
+ * (and matching `href` when `markType.name === 'link'` and `href !== undefined`), spanning across
+ * nested formatting splits such as `**bold *italic* bold**`.
+ */
+export function findContiguousMarkSpan(
+  $pos: ResolvedPos,
+  markType: MarkType,
+  preferredSide: 'after' | 'before' | 'either' = 'either',
+  linkHref?: string,
+): MarkSpanRange | null {
+  if (!$pos.parent.isTextblock) return null;
+  const parent = $pos.parent;
+  const parentStart = $pos.start($pos.depth);
+  const offset = $pos.parentOffset;
+
+  const segs: Array<{ from: number; to: number; matches: boolean }> = [];
+  let cursor = 0;
+  parent.forEach((child) => {
+    const len = child.nodeSize;
+    const matches =
+      child.isText &&
+      child.marks.some(
+        (m) =>
+          m.type === markType &&
+          (linkHref === undefined || String(m.attrs.href ?? '') === linkHref),
+      );
+    segs.push({ from: cursor, to: cursor + len, matches });
+    cursor += len;
+  });
+
+  let activeIdx = segs.findIndex((s) => s.matches && offset > s.from && offset < s.to);
+  if (activeIdx < 0) {
+    const afterIdx = segs.findIndex((s) => s.matches && offset === s.from);
+    const beforeIdx = segs.findIndex((s) => s.matches && offset === s.to);
+    if (preferredSide === 'after') {
+      activeIdx = afterIdx;
+    } else if (preferredSide === 'before') {
+      activeIdx = beforeIdx;
+    } else {
+      activeIdx = afterIdx >= 0 ? afterIdx : beforeIdx;
+    }
+  }
+  if (activeIdx < 0) return null;
+
+  let startIdx = activeIdx;
+  while (startIdx > 0 && segs[startIdx - 1].matches) startIdx--;
+  let endIdx = activeIdx;
+  while (endIdx + 1 < segs.length && segs[endIdx + 1].matches) endIdx++;
+
+  return {
+    from: parentStart + segs[startIdx].from,
+    to: parentStart + segs[endIdx].to,
+  };
+}
+
+/**
+ * Typora-aligned empty-selection inline format toggle (`strong`, `emphasis`, `strike_through`, `inlineCode`):
+ * - Non-empty selections return `false` so callers delegate to Milkdown's native commands (preserving
+ *   `toggleInlineCodeCommand` conflicting-mark stripping and `toggleMark` whitespace trimming).
+ * - Inside or at the visible opening delimiter (`**hel|lo**`, `**|hello**`): unwraps the full contiguous span.
+ * - At the right edge (`**hello|**`) or empty pending mark (`3. **|**`): exits/cancels `storedMarks`.
+ * - Strictly inside an unformatted non-CJK word (`he|llo`, excluding URLs/domains): wraps the whole word.
+ * - Otherwise (empty line, list head, CJK, word boundary): arms pending `storedMarks`.
+ */
+export function handleSmartInlineMarkToggle(
+  markName: 'strong' | 'emphasis' | 'strike_through' | 'inlineCode',
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const { selection } = state;
+  if (!selection.empty) return false;
+  const markType = state.schema.marks[markName];
+  if (!markType) return false;
+
+  const { $from } = selection;
+  if (
+    !$from.parent.isTextblock ||
+    $from.parent.type.spec.code ||
+    !$from.parent.type.allowsMarkType(markType)
+  ) {
+    return false;
+  }
+
+  const effectiveMarks = state.storedMarks ?? $from.marks();
+  const isActive = hasMarkType(effectiveMarks, markType);
+  const afterMarks = $from.nodeAfter?.isText ? $from.nodeAfter.marks : [];
+  const afterHas = hasMarkType(afterMarks, markType);
+
+  if (isActive) {
+    if (afterHas) {
+      const span = findContiguousMarkSpan($from, markType, 'after');
+      if (span) {
+        if (dispatch) {
+          const nextMarks = effectiveMarks.filter((m) => m.type !== markType);
+          dispatch(
+            state.tr
+              .removeMark(span.from, span.to, markType)
+              .setStoredMarks(nextMarks)
+              .scrollIntoView(),
+          );
+        }
+        return true;
+      }
+    }
+    if (dispatch) {
+      const nextMarks = effectiveMarks.filter((m) => m.type !== markType);
+      dispatch(state.tr.setStoredMarks(nextMarks).setMeta('addToHistory', false));
+    }
+    return true;
+  }
+
+  // Keep inlineCode exclusive: ignore bold/italic/strikethrough shortcuts while inside inlineCode.
+  if (markName !== 'inlineCode' && effectiveMarks.some((m) => Boolean(m.type.spec.code))) {
+    return true;
+  }
+
+  // Auto-wrap unformatted non-CJK word when caret sits strictly inside it (e.g. `he|llo` -> `**he|llo**`).
+  if (
+    $from.textOffset > 0 &&
+    $from.nodeAfter?.isText &&
+    (!state.storedMarks || state.storedMarks.length === 0)
+  ) {
+    const curIdx = $from.index();
+    const curNode = $from.parent.maybeChild(curIdx);
+    if (curNode?.isText && curNode.text && curNode.marks.length === 0) {
+      const text = curNode.text;
+      const off = $from.textOffset;
+      const leftCh = text[off - 1] ?? '';
+      const rightCh = text[off] ?? '';
+      if (NON_CJK_WORD_CHAR_RE.test(leftCh) && NON_CJK_WORD_CHAR_RE.test(rightCh)) {
+        let wStart = off;
+        while (wStart > 0 && NON_CJK_WORD_CHAR_RE.test(text[wStart - 1])) wStart--;
+        let wEnd = off;
+        while (wEnd < text.length && NON_CJK_WORD_CHAR_RE.test(text[wEnd])) wEnd++;
+
+        const prevSib = curIdx > 0 ? $from.parent.maybeChild(curIdx - 1) : null;
+        const nextSib =
+          curIdx + 1 < $from.parent.childCount ? $from.parent.maybeChild(curIdx + 1) : null;
+        const touchesPrevWord =
+          wStart === 0 &&
+          Boolean(
+            prevSib?.isText &&
+              prevSib.text &&
+              NON_CJK_WORD_CHAR_RE.test(prevSib.text[prevSib.text.length - 1]),
+          );
+        const touchesNextWord =
+          wEnd === text.length &&
+          Boolean(nextSib?.isText && nextSib.text && NON_CJK_WORD_CHAR_RE.test(nextSib.text[0]));
+
+        const nodeStartPos = $from.pos - off;
+        const wordFrom = nodeStartPos + wStart;
+        const wordTo = nodeStartPos + wEnd;
+        const charBeforeWord = wStart > 0 ? text[wStart - 1] : '';
+        const charAfterWord = wEnd < text.length ? text[wEnd] : '';
+        const charAfterDot = charAfterWord === '.' && wEnd + 1 < text.length ? text[wEnd + 1] : '';
+        const isPathOrDomain =
+          /[:/@.]/.test(charBeforeWord) ||
+          /[:/@]/.test(charAfterWord) ||
+          (charAfterWord === '.' && NON_CJK_WORD_CHAR_RE.test(charAfterDot));
+
+        if (
+          !touchesPrevWord &&
+          !touchesNextWord &&
+          !isPathOrDomain &&
+          !isInsideUrlContext(state, wordFrom)
+        ) {
+          if (dispatch) {
+            const mark =
+              markName === 'strong' || markName === 'emphasis'
+                ? markType.create({ marker: '*' })
+                : markType.create();
+            dispatch(state.tr.addMark(wordFrom, wordTo, mark).scrollIntoView());
+          }
+          return true;
+        }
+      }
+    }
+  }
+
+  // Arm pending inline mark at caret.
+  if (dispatch) {
+    const mark =
+      markName === 'strong' || markName === 'emphasis'
+        ? markType.create({ marker: '*' })
+        : markType.create();
+    const nextMarks =
+      markName === 'inlineCode' ? [mark] : mark.addToSet(effectiveMarks);
+    dispatch(state.tr.setStoredMarks(nextMarks).setMeta('addToHistory', false));
+  }
+  return true;
+}
+
+/**
+ * Typora-aligned `Cmd/Ctrl+\` clear formatting supporting both ranged selections and collapsed carets:
+ * - Non-empty selection: removes all inline marks across `[from, to]` and clears `storedMarks`.
+ * - Collapsed caret: clears contiguous spans of active inline marks (preserving links on natural
+ *   non-inclusive right edge `[link](url)|`, while unlinking strictly inside `[li|nk](url)`) and pending marks.
+ */
+export function handleSmartClearFormatting(
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const { selection } = state;
+  const { $from, from, to, empty } = selection;
+  if ($from.parent.type.spec.code) return false;
+
+  if (!empty) {
+    if (dispatch) {
+      dispatch(state.tr.removeMark(from, to, null).setStoredMarks([]).scrollIntoView());
+    }
+    return true;
+  }
+
+  if (!$from.parent.isTextblock) return false;
+  const effective = state.storedMarks ?? $from.marks();
+  const hasPending = Boolean(state.storedMarks && state.storedMarks.length > 0);
+  const tr = state.tr;
+  let removedAnySpan = false;
+  const seenTypes = new Set<MarkType>();
+
+  for (const m of effective) {
+    if (!ESCAPABLE_INLINE_MARKS.has(m.type.name) || seenTypes.has(m.type)) continue;
+    seenTypes.add(m.type);
+    if (m.type.name === 'link') {
+      const href = String(m.attrs.href ?? '');
+      const span = findContiguousMarkSpan($from, m.type, 'either', href);
+      if (span) {
+        tr.removeMark(span.from, span.to, m.type);
+        removedAnySpan = true;
+      }
+      continue;
+    }
+    const span = findContiguousMarkSpan($from, m.type, 'either');
+    if (span) {
+      tr.removeMark(span.from, span.to, m.type);
+      removedAnySpan = true;
+    }
+  }
+
+  if (!removedAnySpan && !hasPending) return false;
+  if (dispatch) {
+    tr.setStoredMarks([]);
+    if (!removedAnySpan) {
+      tr.setMeta('addToHistory', false);
+    }
+    dispatch(tr.scrollIntoView());
+  }
+  return true;
+}
+
+/**
+ * Typora-aligned Backspace for empty pending inline marks (`3. **|**`, `foo **|**`) and `Delete` on `3. **|**`:
+ * when explicit `storedMarks` holds an escapable inline mark that is NOT continued from either
+ * adjacent text side, cancels the pending mark first instead of lifting/deleting the enclosing
+ * list item, heading, blockquote, or preceding character.
+ */
+export function handlePendingInlineMarkBackspace(
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const { selection, storedMarks } = state;
+  if (!selection.empty || !storedMarks || storedMarks.length === 0) return false;
+  const { $from } = selection;
+  if (!$from.parent.isTextblock) return false;
+
+  const beforeMarks = $from.nodeBefore?.isText ? $from.nodeBefore.marks : [];
+  const afterMarks = $from.nodeAfter?.isText ? $from.nodeAfter.marks : [];
+  const nextMarks = storedMarks.filter((m) => {
+    if (!ESCAPABLE_INLINE_MARKS.has(m.type.name)) return true;
+    return hasMarkType(beforeMarks, m.type) || hasMarkType(afterMarks, m.type);
+  });
+  if (nextMarks.length === storedMarks.length) return false;
+
+  if (dispatch) {
+    dispatch(state.tr.setStoredMarks(nextMarks).setMeta('addToHistory', false));
+  }
+  return true;
+}
+
+/**
+ * Typora-aligned Backspace right inside a visible opening inline delimiter (`3. **|bold**`, `foo **|bold**`):
+ * unwraps the innermost opening inline format span instead of lifting the list item or deleting
+ * the preceding space/character across the visible delimiter.
+ */
+export function handleOpeningMarkBackspace(
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const { selection } = state;
+  if (!selection.empty) return false;
+  const { $from } = selection;
+  if (!$from.parent.isTextblock || $from.textOffset !== 0) return false;
+
+  const activeMarks = state.storedMarks ?? $from.marks();
+  if (activeMarks.length === 0) return false;
+  const beforeMarks = $from.nodeBefore?.isText ? $from.nodeBefore.marks : [];
+  const afterMarks = $from.nodeAfter?.isText ? $from.nodeAfter.marks : [];
+
+  const candidates: Array<{ mark: Mark; span: MarkSpanRange; order: number }> = [];
+  for (const m of activeMarks) {
+    const order = INLINE_TOGGLE_MARK_ORDER[m.type.name];
+    if (order === undefined) continue;
+    if (hasMarkType(beforeMarks, m.type) || !hasMarkType(afterMarks, m.type)) continue;
+    const span = findContiguousMarkSpan($from, m.type, 'after');
+    if (span) {
+      candidates.push({ mark: m, span, order });
+    }
+  }
+  if (candidates.length === 0) return false;
+
+  // Innermost opening delimiter first: shorter span wins, ties broken by higher nesting order.
+  candidates.sort(
+    (a, b) => (a.span.to - a.span.from) - (b.span.to - b.span.from) || b.order - a.order,
+  );
+  const target = candidates[0];
+  if (dispatch) {
+    const nextMarks = activeMarks.filter((m) => m.type !== target.mark.type);
+    dispatch(
+      state.tr
+        .removeMark(target.span.from, target.span.to, target.mark.type)
+        .setStoredMarks(nextMarks)
+        .scrollIntoView(),
+    );
+  }
+  return true;
+}
+
+/**
+ * Typora-aligned heading shortcut toggle (`Cmd/Ctrl+1..6`):
+ * pressing the active heading's own level toggles it back to a normal paragraph.
+ */
+export function handleSmartHeadingToggle(
+  level: number,
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const { selection, schema } = state;
+  const headingType = schema.nodes.heading;
+  const paragraphType = schema.nodes.paragraph;
+  if (!headingType || !paragraphType) return false;
+  if (selection.$from.parent.type.spec.code || selection.$to.parent.type.spec.code) return true;
+
+  let textblockCount = 0;
+  let allSameHeadingLevel = true;
+  let touchesCodeBlock = false;
+  state.doc.nodesBetween(selection.from, selection.to, (node) => {
+    if (node.type.spec.code) {
+      touchesCodeBlock = true;
+      return false;
+    }
+    if (node.isTextblock) {
+      textblockCount++;
+      if (node.type !== headingType || Number(node.attrs.level) !== level) {
+        allSameHeadingLevel = false;
+      }
+      return false;
+    }
+    return true;
+  });
+
+  if (touchesCodeBlock) return true;
+  if (textblockCount > 0 && allSameHeadingLevel) {
+    return setBlockType(paragraphType)(state, dispatch);
+  }
+  return setBlockType(headingType, { level })(state, dispatch);
+}
+
+/**
+ * Typora-aligned list shortcut toggle & in-place conversion (`ul` / `ol`):
+ * - Outside a list: returns `false` so caller wraps via Milkdown's `wrapInBulletListCommand` / `wrapInOrderedListCommand`.
+ * - Task item on `ul`: clears `checked: null` first (`- [ ] a` -> `- a`); second press lifts out.
+ * - Same plain list type: lifts current item out one level via `liftListItem`.
+ * - Opposite list type (`bullet_list <-> ordered_list`): converts the nearest enclosing list container
+ *   and updates direct child `list_item` `listType`/`label`/`checked: null` atomically (compatible with
+ *   Milkdown's `syncListOrderPlugin` and `document-typography.css` task styling).
+ */
+export function handleSmartListToggle(
+  targetKind: 'bullet' | 'ordered',
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const { $from } = state.selection;
+  const { bullet_list: bulletListType, ordered_list: orderedListType, list_item: listItemType } =
+    state.schema.nodes;
+  if (!bulletListType || !orderedListType || !listItemType) return false;
+
+  let liDepth = -1;
+  for (let d = $from.depth; d >= 2; d--) {
+    if ($from.node(d).type === listItemType) {
+      liDepth = d;
+      break;
+    }
+  }
+  if (liDepth < 2) return false;
+
+  const listDepth = liDepth - 1;
+  const listNode = $from.node(listDepth);
+  if (!LIST_NODE_NAMES.has(listNode.type.name)) return false;
+
+  const targetListType = targetKind === 'ordered' ? orderedListType : bulletListType;
+  const currentLi = $from.node(liDepth);
+
+  if (listNode.type === targetListType) {
+    if (targetKind === 'bullet' && typeof currentLi.attrs.checked === 'boolean') {
+      if (dispatch) {
+        const listPos = $from.before(listDepth);
+        const tr = state.tr;
+        let childPos = listPos + 1;
+        for (let i = 0; i < listNode.childCount; i++) {
+          const child = listNode.child(i);
+          const childEnd = childPos + child.nodeSize;
+          if (
+            child.type === listItemType &&
+            typeof child.attrs.checked === 'boolean' &&
+            childEnd > state.selection.from &&
+            childPos <= state.selection.to
+          ) {
+            tr.setNodeMarkup(childPos, undefined, { ...child.attrs, checked: null });
+          }
+          childPos = childEnd;
+        }
+        dispatch(tr.scrollIntoView());
+      }
+      return true;
+    }
+    return liftListItem(listItemType)(state, dispatch);
+  }
+
+  // Opposite list type -> in-place atomic conversion of the nearest enclosing list.
+  if (dispatch) {
+    const listPos = $from.before(listDepth);
+    const spread = Boolean(listNode.attrs.spread);
+    const listAttrs = targetKind === 'ordered' ? { order: 1, spread } : { spread };
+    const tr = state.tr.setNodeMarkup(listPos, targetListType, listAttrs);
+    let childPos = listPos + 1;
+    for (let i = 0; i < listNode.childCount; i++) {
+      const child = listNode.child(i);
+      if (child.type === listItemType) {
+        tr.setNodeMarkup(childPos, undefined, {
+          ...child.attrs,
+          listType: targetKind,
+          label: targetKind === 'ordered' ? `${i + 1}.` : '•',
+          checked: null,
+        });
+      }
+      childPos += child.nodeSize;
+    }
+    dispatch(tr.scrollIntoView());
+  }
+  return true;
+}
+
+export interface PairedDelimiterAnchor {
+  blockStart: number;
+  openFrom: number;
+  innerFrom: number;
+  delim: '**' | '~~' | '`' | '*';
+}
+
+interface PairedDelimiterSpec {
+  delim: '**' | '~~' | '`' | '*';
+  markName: 'strong' | 'strike_through' | 'inlineCode' | 'emphasis';
+  marker?: string;
+}
+
+const PAIRED_DELIMITER_SPECS: readonly PairedDelimiterSpec[] = [
+  { delim: '**', markName: 'strong', marker: '*' },
+  { delim: '~~', markName: 'strike_through' },
+  { delim: '`', markName: 'inlineCode' },
+  { delim: '*', markName: 'emphasis', marker: '*' },
+];
+
+function buildPairedDelimiterConvertTr(
+  state: EditorState,
+  spec: PairedDelimiterSpec,
+  openFrom: number,
+  closeTo: number,
+  inner: string,
+  opts?: { closeHistoryGroup?: boolean; compositionId?: number | null },
+): Transaction | null {
+  const markType = state.schema.marks[spec.markName];
+  if (!markType) return null;
+  if (!inner || inner.includes('\n') || inner.includes('\ufffc') || inner.includes(spec.delim[0])) {
+    return null;
+  }
+  if (spec.markName !== 'inlineCode') {
+    if (/^\s|\s$/.test(inner) || endsWithOddBackslashes(inner)) return null;
+    if (isInsideUrlContext(state, openFrom)) return null;
+  }
+
+  const $open = state.doc.resolve(openFrom);
+  const $close = state.doc.resolve(closeTo);
+  if (!$open.sameParent($close) || !$open.parent.isTextblock) return null;
+  if (!$open.parent.type.allowsMarkType(markType)) return null;
+  if (
+    hasCodeOrLinkMark(state, $open) ||
+    hasCodeOrLinkMark(state, $close) ||
+    rangeHasForbiddenMark(state, openFrom, closeTo)
+  ) {
+    return null;
+  }
+
+  const blockStart = $open.start();
+  const blockEnd = $open.end();
+  const prefixBeforeOpen = state.doc.textBetween(blockStart, openFrom, '\ufffc', '\ufffc');
+  if (prefixBeforeOpen.endsWith(spec.delim[0]) || endsWithOddBackslashes(prefixBeforeOpen)) {
+    return null;
+  }
+  if (closeTo < blockEnd) {
+    const charAfterClose = state.doc.textBetween(closeTo, closeTo + 1, '\ufffc', '\ufffc');
+    if (charAfterClose === spec.delim[0]) return null;
+  }
+
+  const mark = spec.marker ? markType.create({ marker: spec.marker }) : markType.create();
+  const baseMarks = ($open.nodeAfter?.isText ? $open.nodeAfter.marks : $open.marks()).filter(
+    (m) => m.type !== markType && !Boolean(m.type.spec.code),
+  );
+  const targetMarks = spec.markName === 'inlineCode' ? [mark] : mark.addToSet(baseMarks);
+
+  const tr = state.tr.replaceWith(openFrom, closeTo, state.schema.text(inner, targetMarks));
+  const caretPos = openFrom + inner.length;
+  tr.setSelection(TextSelection.create(tr.doc, caretPos));
+  tr.setStoredMarks(targetMarks);
+  if (opts?.closeHistoryGroup) {
+    closeHistory(tr);
+  } else if (opts?.compositionId) {
+    tr.setMeta('composition', opts.compositionId);
+  }
+  return tr.scrollIntoView();
+}
+
+/**
+ * Detects whether a collapsed caret sits strictly between an empty literal symmetric delimiter pair
+ * (`**|**`, `~~|~~`, `` `|` ``, `*|*`) so IME `compositionstart` can anchor it safely.
+ */
+export function detectPairedInlineDelimiterAnchor(state: EditorState): PairedDelimiterAnchor | null {
+  const { selection } = state;
+  if (!selection.empty) return null;
+  const { $from } = selection;
+  if (!$from.parent.isTextblock || $from.parent.type.spec.code) return null;
+  if (hasCodeOrLinkMark(state, $from)) return null;
+
+  const blockStart = $from.start();
+  const blockEnd = $from.end();
+  const pos = $from.pos;
+
+  for (const spec of PAIRED_DELIMITER_SPECS) {
+    const dLen = spec.delim.length;
+    const openFrom = pos - dLen;
+    const closeTo = pos + dLen;
+    if (openFrom < blockStart || closeTo > blockEnd) continue;
+    if (state.doc.textBetween(openFrom, pos, '\ufffc', '\ufffc') !== spec.delim) continue;
+    if (state.doc.textBetween(pos, closeTo, '\ufffc', '\ufffc') !== spec.delim) continue;
+
+    const prefixBeforeOpen = state.doc.textBetween(blockStart, openFrom, '\ufffc', '\ufffc');
+    if (prefixBeforeOpen.endsWith(spec.delim[0]) || endsWithOddBackslashes(prefixBeforeOpen)) {
+      continue;
+    }
+    if (closeTo < blockEnd) {
+      const charAfterClose = state.doc.textBetween(closeTo, closeTo + 1, '\ufffc', '\ufffc');
+      if (charAfterClose === spec.delim[0]) continue;
+    }
+    if (rangeHasForbiddenMark(state, openFrom, closeTo)) continue;
+    if (spec.markName !== 'inlineCode' && isInsideUrlContext(state, openFrom)) continue;
+
+    return { blockStart, openFrom, innerFrom: pos, delim: spec.delim };
+  }
+  return null;
+}
+
+/**
+ * P0-2 (direct typing): converts typing inside manually entered symmetric delimiters
+ * (`****` -> `**|**` -> type `a` -> `**a|**`) into the real inline mark in one history-isolated step.
+ */
+export function tryConvertPairedInlineDelimiterInput(
+  state: EditorState,
+  from: number,
+  to: number,
+  text: string,
+): Transaction | null {
+  if (from !== to || !text) return null;
+  const $pos = state.doc.resolve(from);
+  if (!$pos.parent.isTextblock || $pos.parent.type.spec.code) return null;
+
+  const blockStart = $pos.start();
+  const blockEnd = $pos.end();
+  for (const spec of PAIRED_DELIMITER_SPECS) {
+    const dLen = spec.delim.length;
+    const openFrom = from - dLen;
+    const closeTo = from + dLen;
+    if (openFrom < blockStart || closeTo > blockEnd) continue;
+    if (state.doc.textBetween(openFrom, from, '\ufffc', '\ufffc') !== spec.delim) continue;
+    if (state.doc.textBetween(from, closeTo, '\ufffc', '\ufffc') !== spec.delim) continue;
+
+    const tr = buildPairedDelimiterConvertTr(state, spec, openFrom, closeTo, text, {
+      closeHistoryGroup: true,
+    });
+    if (tr) return tr;
+  }
+  return null;
+}
+
+/**
+ * P0-2 (IME commit): re-validates a `compositionstart` paired-delimiter anchor after `compositionend`
+ * settles and converts the committed text atomically within the same composition undo group.
+ */
+export function tryConvertPairedInlineDelimiterAtAnchor(
+  state: EditorState,
+  anchor: PairedDelimiterAnchor,
+  compositionId?: number | null,
+): Transaction | null {
+  const { selection } = state;
+  if (!selection.empty) return null;
+  const { $from } = selection;
+  if (!$from.parent.isTextblock || $from.start() !== anchor.blockStart) return null;
+  if ($from.pos <= anchor.innerFrom) return null;
+
+  const spec = PAIRED_DELIMITER_SPECS.find((s) => s.delim === anchor.delim);
+  if (!spec) return null;
+  const dLen = spec.delim.length;
+  const closeTo = $from.pos + dLen;
+  if (anchor.openFrom < anchor.blockStart || closeTo > $from.end()) return null;
+  if (state.doc.textBetween(anchor.openFrom, anchor.innerFrom, '\ufffc', '\ufffc') !== spec.delim) {
+    return null;
+  }
+  if (state.doc.textBetween($from.pos, closeTo, '\ufffc', '\ufffc') !== spec.delim) {
+    return null;
+  }
+
+  const inner = state.doc.textBetween(anchor.innerFrom, $from.pos, '\ufffc', '\ufffc');
+  return buildPairedDelimiterConvertTr(state, spec, anchor.openFrom, closeTo, inner, {
+    compositionId,
+  });
+}
+
 const ghostMarkCleanupKey = new PluginKey('typeveilGhostMarkCleanup');
 
 /**
  * M7: When a real text deletion empties the last character of an inline mark run (leaving neither
  * adjacent side carrying that mark), clears the orphaned mark from `storedMarks` so invisible bold/italic
  * never lingers after the user deletes the formatted text.
+ * Skips IME composition transactions (e.g. WebKit `deleteCompositionText` before `insertFromComposition`)
+ * so active bold/italic/strikethrough/code marks survive IME commit and pinyin editing.
  */
-export function createGhostStoredMarksCleanupPlugin(): Plugin {
+export function createGhostStoredMarksCleanupPlugin(isComposing?: () => boolean): Plugin {
   return new Plugin({
     key: ghostMarkCleanupKey,
     appendTransaction(transactions, oldState, newState) {
       if (transactions.some((tr) => tr.getMeta(ghostMarkCleanupKey))) return null;
       if (transactions.some((tr) => Boolean(tr.getMeta('history$')))) return null;
+      if (
+        isComposing?.() ||
+        transactions.some((tr) => Boolean(tr.getMeta('composition')))
+      ) {
+        return null;
+      }
       if (!newState.selection.empty || !newState.selection.$from.parent.isTextblock) return null;
 
       // Only inspect pure intra-block deletion transactions that shrank the document.
@@ -707,31 +1391,79 @@ export function createGhostStoredMarksCleanupPlugin(): Plugin {
 }
 
 const eolMarkEscapeKey = new PluginKey('typeveilEolMarkEscape');
+const pendingPointerPreserveMeta = 'typeveilPendingPointerPreserve';
 
 function clearTrailingEolMarksIfAtEnd(view: ProseEditorView): boolean {
   const { state } = view;
   const { selection } = state;
   if (!selection.empty) return false;
   const { $from } = selection;
-  if (!$from.parent.isTextblock || $from.parentOffset !== $from.parent.content.size) {
+  if (
+    !$from.parent.isTextblock ||
+    $from.parent.content.size === 0 ||
+    $from.parentOffset !== $from.parent.content.size
+  ) {
     return false;
   }
+  const beforeMarks = $from.nodeBefore?.isText ? $from.nodeBefore.marks : [];
+  if (beforeMarks.length === 0) return false;
   const activeMarks = state.storedMarks ?? $from.marks();
-  const hasEolMark = activeMarks.some((m) => EOL_ESCAPE_MARKS.has(m.type.name));
-  if (!hasEolMark) return false;
-  const nextMarks = activeMarks.filter((m) => !EOL_ESCAPE_MARKS.has(m.type.name));
+  const nextMarks = activeMarks.filter(
+    (m) => !(EOL_ESCAPE_MARKS.has(m.type.name) && hasMarkType(beforeMarks, m.type)),
+  );
+  if (nextMarks.length === activeMarks.length) return false;
   view.dispatch(state.tr.setStoredMarks(nextMarks).setMeta('addToHistory', false));
   return true;
 }
 
 /**
- * M5: Conservative end-of-line format escape while preserving `inclusive: true` for normal `Cmd+B` typing:
+ * M5 + P1-1: Conservative end-of-line format escape while preserving `inclusive: true` for normal `Cmd+B` typing
+ * and protecting armed pending inline marks (`3. **|**`, `foo **|**`) against same-position pointer clicks:
  * - Plain click strictly in the empty right margin past the last character of a formatted line end -> plain typing.
- * - `End` or macOS `Cmd+ArrowRight` landing at the logical end of a formatted line -> plain typing.
+ * - `End` or macOS `Cmd+ArrowRight` landing at the logical end of a formatted line -> plain typing (never clears pending marks).
+ * - Same-position `pointer` `setSelection` (ProseMirror `MouseDown.select(pos, first=true)`) restores pending marks.
  */
-export function createEndOfLineMarkEscapePlugin(): Plugin {
+export function createEndOfLineMarkEscapePlugin(isComposing?: () => boolean): Plugin {
   return new Plugin({
     key: eolMarkEscapeKey,
+    appendTransaction(transactions, oldState, newState) {
+      if (isComposing?.()) return null;
+      if (transactions.some((tr) => Boolean(tr.getMeta(pendingPointerPreserveMeta)))) return null;
+      if (transactions.some((tr) => isHistoryTransaction(tr) || Boolean(tr.getMeta('history$')))) {
+        return null;
+      }
+      if (!transactions.some((tr) => Boolean(tr.getMeta('pointer')))) return null;
+      if (transactions.some((tr) => tr.docChanged || tr.storedMarksSet)) return null;
+      if (
+        !oldState.selection.empty ||
+        !newState.selection.empty ||
+        oldState.selection.from !== newState.selection.from ||
+        newState.storedMarks !== null ||
+        !oldState.storedMarks ||
+        oldState.storedMarks.length === 0
+      ) {
+        return null;
+      }
+      const { $from } = newState.selection;
+      if (!$from.parent.isTextblock) return null;
+      const beforeMarks = $from.nodeBefore?.isText ? $from.nodeBefore.marks : [];
+      const afterMarks = $from.nodeAfter?.isText ? $from.nodeAfter.marks : [];
+      const pendingMarks = oldState.storedMarks.filter(
+        (m) =>
+          ESCAPABLE_INLINE_MARKS.has(m.type.name) &&
+          !hasMarkType(beforeMarks, m.type) &&
+          !hasMarkType(afterMarks, m.type),
+      );
+      if (pendingMarks.length === 0) return null;
+      const naturalMarks = $from.marks();
+      const restoredMarks = oldState.storedMarks.filter(
+        (m) => m.isInSet(pendingMarks) || m.isInSet(naturalMarks),
+      );
+      return newState.tr
+        .setStoredMarks(restoredMarks)
+        .setMeta('addToHistory', false)
+        .setMeta(pendingPointerPreserveMeta, true);
+    },
     props: {
       handleClick(view, _pos, event) {
         if (event.button !== 0 || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) {
@@ -744,11 +1476,19 @@ export function createEndOfLineMarkEscapePlugin(): Plugin {
         const { selection } = view.state;
         if (!selection.empty) return false;
         const { $from } = selection;
-        if (!$from.parent.isTextblock || $from.parentOffset !== $from.parent.content.size) {
+        if (
+          !$from.parent.isTextblock ||
+          $from.parent.content.size === 0 ||
+          $from.parentOffset !== $from.parent.content.size
+        ) {
           return false;
         }
+        const beforeMarks = $from.nodeBefore?.isText ? $from.nodeBefore.marks : [];
+        if (beforeMarks.length === 0) return false;
         const activeMarks = view.state.storedMarks ?? $from.marks();
-        if (!activeMarks.some((m) => EOL_ESCAPE_MARKS.has(m.type.name))) return false;
+        if (!activeMarks.some((m) => EOL_ESCAPE_MARKS.has(m.type.name) && hasMarkType(beforeMarks, m.type))) {
+          return false;
+        }
 
         try {
           const endCoords = view.coordsAtPos($from.pos);
@@ -783,8 +1523,17 @@ export function createEndOfLineMarkEscapePlugin(): Plugin {
 // Section B: Milkdown Preset Overrides, InputRules & Lossless Round-Trip
 // ============================================================================
 
-function hasCodeOrLinkMark(state: EditorState, pos: number): boolean {
-  const $pos = state.doc.resolve(pos);
+let activeTextInput: { state: EditorState; from: number } | null = null;
+const wrappedCustomInputRulesPlugins = new WeakSet<Plugin>();
+
+function resolveInputRuleFrom(state: EditorState, end: number): number {
+  if (activeTextInput?.state === state) {
+    return activeTextInput.from;
+  }
+  return state.selection.to === end ? state.selection.from : end;
+}
+
+function hasCodeOrLinkMark(state: EditorState, $pos: ResolvedPos): boolean {
   if ($pos.parent.type.spec.code) return true;
   const marks = state.storedMarks ?? $pos.marks();
   return marks.some((m) => Boolean(m.type.spec.code) || m.type.name === 'link');
@@ -806,6 +1555,20 @@ function rangeHasForbiddenMark(state: EditorState, from: number, to: number): bo
   return forbidden;
 }
 
+export function canApplyInlineInputRule(state: EditorState, start: number, end: number): boolean {
+  const from = resolveInputRuleFrom(state, end);
+  if (start < 0 || start > from || from > end || end > state.doc.content.size) {
+    return false;
+  }
+  const $start = state.doc.resolve(start);
+  const $end = state.doc.resolve(end);
+  return (
+    $start.sameParent($end) &&
+    !hasCodeOrLinkMark(state, $start) &&
+    !(start < end && (hasCodeOrLinkMark(state, $end) || rangeHasForbiddenMark(state, start, end)))
+  );
+}
+
 function isInsideUrlContext(state: EditorState, matchStart: number): boolean {
   const $start = state.doc.resolve(matchStart);
   const blockStart = $start.start();
@@ -823,21 +1586,7 @@ function applyInlineDelimiterMarkRule(
   mark: Mark,
 ): Transaction | null {
   const fullMatch = match[0];
-  if (start < 0 || start > end || end > state.doc.content.size) {
-    return null;
-  }
   const $start = state.doc.resolve(start);
-  const $end = state.doc.resolve(end);
-  if (!$start.sameParent($end)) {
-    return null;
-  }
-  if (
-    hasCodeOrLinkMark(state, start) ||
-    hasCodeOrLinkMark(state, end) ||
-    (start < end && rangeHasForbiddenMark(state, start, end))
-  ) {
-    return null;
-  }
 
   const filterBase = (marks: readonly Mark[]) => marks.filter((m) => m.type !== mark.type);
   const docBaseMarks = filterBase(
@@ -890,7 +1639,8 @@ export const strictStrikethroughInputRule = $inputRule((ctx) => {
   const strikeType = strikethroughSchema.type(ctx);
   return new InputRule(/(?<!~|\\)~~([^~\s](?:[^~\n]*[^~\s])?)~~$/, (state, match, start, end) => {
     const inner = match[1];
-    if (!inner || inner.includes('\ufffc')) return null;
+    if (!inner || inner.includes('\ufffc') || endsWithOddBackslashes(inner)) return null;
+    if (!canApplyInlineInputRule(state, start, end)) return null;
     return applyInlineDelimiterMarkRule(state, match, start, end, 2, inner, strikeType.create());
   });
 });
@@ -903,7 +1653,8 @@ export const flexibleStrongStarInputRule = $inputRule((ctx) => {
   const strongType = strongSchema.type(ctx);
   return new InputRule(/(?<!\*|\\)\*\*([^*\s](?:[^*\n]*[^*\s])?)\*\*$/, (state, match, start, end) => {
     const inner = match[1];
-    if (!inner || inner.includes('\ufffc')) return null;
+    if (!inner || inner.includes('\ufffc') || endsWithOddBackslashes(inner)) return null;
+    if (!canApplyInlineInputRule(state, start, end)) return null;
     if (isInsideUrlContext(state, start)) return null;
     return applyInlineDelimiterMarkRule(
       state,
@@ -921,7 +1672,8 @@ export const wordBoundedStrongUnderscoreInputRule = $inputRule((ctx) => {
   const strongType = strongSchema.type(ctx);
   return new InputRule(/(?<![\w:/\\])__([^_\s](?:[^_\n]*[^_\s])?)__$/, (state, match, start, end) => {
     const inner = match[1];
-    if (!inner || inner.includes('\ufffc')) return null;
+    if (!inner || inner.includes('\ufffc') || endsWithOddBackslashes(inner)) return null;
+    if (!canApplyInlineInputRule(state, start, end)) return null;
     if (isInsideUrlContext(state, start)) return null;
     const $end = state.doc.resolve(end);
     if ($end.parentOffset < $end.parent.content.size) {
@@ -936,6 +1688,58 @@ export const wordBoundedStrongUnderscoreInputRule = $inputRule((ctx) => {
       2,
       inner,
       strongType.create({ marker: '_' }),
+    );
+  });
+});
+
+/**
+ * P0-4: Strict `*italic*` & word-bounded `_italic_` InputRules replacing Milkdown's permissive defaults
+ * (prevents `2 * 3 * 4`, `\*foo*`, `*foo\*`, `\_foo_`, and URL `_foo_` misfires; mounted AFTER strong rules).
+ */
+export const flexibleEmphasisStarInputRule = $inputRule((ctx) => {
+  const emphasisType = emphasisSchema.type(ctx);
+  return new InputRule(/(?<!\*|\\)\*([^*\s](?:[^*\n]*[^*\s])?)\*$/, (state, match, start, end) => {
+    const inner = match[1];
+    if (!inner || inner.includes('\ufffc') || endsWithOddBackslashes(inner)) return null;
+    if (!canApplyInlineInputRule(state, start, end)) return null;
+    if (isInsideUrlContext(state, start)) return null;
+    const $end = state.doc.resolve(end);
+    if ($end.parentOffset < $end.parent.content.size) {
+      const charAfter = state.doc.textBetween(end, end + 1, '\ufffc', '\ufffc');
+      if (charAfter === '*') return null;
+    }
+    return applyInlineDelimiterMarkRule(
+      state,
+      match,
+      start,
+      end,
+      1,
+      inner,
+      emphasisType.create({ marker: '*' }),
+    );
+  });
+});
+
+export const wordBoundedEmphasisUnderscoreInputRule = $inputRule((ctx) => {
+  const emphasisType = emphasisSchema.type(ctx);
+  return new InputRule(/(?<![\w:/\\])_([^_\s](?:[^_\n]*[^_\s])?)_$/, (state, match, start, end) => {
+    const inner = match[1];
+    if (!inner || inner.includes('\ufffc') || endsWithOddBackslashes(inner)) return null;
+    if (!canApplyInlineInputRule(state, start, end)) return null;
+    if (isInsideUrlContext(state, start)) return null;
+    const $end = state.doc.resolve(end);
+    if ($end.parentOffset < $end.parent.content.size) {
+      const charAfter = state.doc.textBetween(end, end + 1, '\ufffc', '\ufffc');
+      if (/^[\w/_]/.test(charAfter)) return null;
+    }
+    return applyInlineDelimiterMarkRule(
+      state,
+      match,
+      start,
+      end,
+      1,
+      inner,
+      emphasisType.create({ marker: '_' }),
     );
   });
 });
@@ -987,6 +1791,7 @@ export const liveLinkInputRule = $inputRule((ctx) => {
       const label = match[1];
       const rawHref = match[2];
       if (!label || !rawHref || label.includes('\ufffc') || rawHref.includes('\ufffc')) return null;
+      if (!canApplyInlineInputRule(state, start, end)) return null;
       const parsedHref = parseBalancedLinkDestination(rawHref);
       if (!parsedHref) return null;
       const safeHref = sanitizeEditableLinkHref(parsedHref);
@@ -1117,14 +1922,105 @@ export const remarkBrHardbreakPlugin = $remark('remarkBrHardbreak', () => remark
  * - Removes premature `insertHrInputRule`, restrictive `strongInputRule`, single-tilde `strikethroughInputRule`.
  * - Inserts `remarkBrHardbreakPlugin` strictly before `remarkPreserveEmptyLinePlugin`.
  */
+const COMMONMARK_BLOCK_INPUT_RULES = new Set<MilkdownPlugin>([
+  wrapInHeadingInputRule,
+  wrapInBlockquoteInputRule,
+  wrapInBulletListInputRule,
+  wrapInOrderedListInputRule,
+]);
+
+type RawInputRuleHandler = (
+  state: EditorState,
+  match: RegExpMatchArray,
+  start: number,
+  end: number,
+  text?: string,
+) => Transaction | null;
+
+function isCodeMarkedBlockTrigger(state: EditorState, start: number, end: number): boolean {
+  const from = resolveInputRuleFrom(state, end);
+  if (start < 0 || start > from || from > end || end > state.doc.content.size) {
+    return true;
+  }
+  const $start = state.doc.resolve(start);
+  const $from = state.doc.resolve(from);
+  if (!$start.sameParent($from) || $start.parentOffset !== 0) {
+    return true;
+  }
+  if ($start.parent.type.spec.code) return true;
+  const $end = from === end ? $from : state.doc.resolve(end);
+  const activeMarks =
+    state.storedMarks ?? (from === end ? $from.marks() : ($from.marksAcross($end) ?? []));
+  if (activeMarks.some((m) => Boolean(m.type.spec.code))) {
+    return true;
+  }
+  if (start < from) {
+    let hasCodeInPrefix = false;
+    state.doc.nodesBetween(start, from, (node) => {
+      if (node.isInline && node.marks.some((m) => Boolean(m.type.spec.code))) {
+        hasCodeInPrefix = true;
+        return false;
+      }
+      return true;
+    });
+    if (hasCodeInPrefix) return true;
+  }
+  return false;
+}
+
+function guardCommonmarkBlockInputRule(basePlugin: MilkdownPlugin): MilkdownPlugin {
+  const wrapped: MilkdownPlugin = (ctx) => {
+    const proxyCtx = new Proxy(ctx, {
+      get(target, prop) {
+        if (prop === 'update') {
+          const update: Ctx['update'] = (sliceType, updater) => {
+            if (Object.is(sliceType, inputRulesCtx)) {
+              target.update(inputRulesCtx, (prev) => {
+                const next = (updater as unknown as (irs: InputRule[]) => InputRule[])(prev);
+                for (const ir of next) {
+                  if (!prev.includes(ir)) {
+                    const raw = ir as unknown as { handler: RawInputRuleHandler };
+                    const origHandler = raw.handler;
+                    raw.handler = (state, match, start, end, text) =>
+                      isCodeMarkedBlockTrigger(state, start, end)
+                        ? null
+                        : origHandler(state, match, start, end, text);
+                  }
+                }
+                return next;
+              });
+              return;
+            }
+            target.update(sliceType, updater);
+          };
+          return update;
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    return basePlugin(proxyCtx);
+  };
+  if (basePlugin.meta) {
+    wrapped.meta = basePlugin.meta;
+  }
+  return wrapped;
+}
+
 export function buildErgonomicCommonmark(): MilkdownPlugin[] {
   const out: MilkdownPlugin[] = [];
   for (const plugin of commonmark) {
     if (
       plugin === strongInputRule ||
+      plugin === emphasisStarInputRule ||
+      plugin === emphasisUnderscoreInputRule ||
       plugin === insertHrInputRule ||
       plugin === createCodeBlockInputRule
     ) {
+      continue;
+    }
+    if (COMMONMARK_BLOCK_INPUT_RULES.has(plugin)) {
+      out.push(guardCommonmarkBlockInputRule(plugin));
       continue;
     }
     if (plugin === remarkPreserveEmptyLinePlugin.plugin) {
@@ -1206,6 +2102,15 @@ export function configureWysiwygErgonomics(ctx: Ctx): void {
     ...prev,
     LiftFirstListItem: {
       ...prev.LiftFirstListItem,
+      shortcuts: ['Backspace'],
+    },
+  }));
+
+  // P1-3: Remove `Delete` from Milkdown's `DowngradeHeading` so forward Delete at `# |Title` deletes text instead of downgrading.
+  ctx.update(headingKeymap.key, (prev) => ({
+    ...prev,
+    DowngradeHeading: {
+      ...prev.DowngradeHeading,
       shortcuts: ['Backspace'],
     },
   }));
@@ -1339,5 +2244,30 @@ export function configureWysiwygErgonomics(ctx: Ctx): void {
         },
       },
     };
+  });
+
+  // Track exact `from` passed into Milkdown's customInputRules `handleTextInput` so prefixed
+  // multi-char inputs (including `readDOMChange` diffs where `chFrom !== selection.from`) are
+  // accurately detected by `canApplyInlineInputRule` and `isCodeMarkedBlockTrigger`.
+  ctx.update(editorStateOptionsCtx, (prev) => (options) => {
+    const next = prev(options);
+    for (const plugin of next.plugins ?? []) {
+      if (plugin.spec.key === customInputRulesKey && !wrappedCustomInputRulesPlugins.has(plugin)) {
+        wrappedCustomInputRulesPlugins.add(plugin);
+        const origHandleTextInput = plugin.props.handleTextInput;
+        if (origHandleTextInput) {
+          plugin.props.handleTextInput = (view, from, to, text, deflt) => {
+            const prevInput = activeTextInput;
+            activeTextInput = { state: view.state, from };
+            try {
+              return origHandleTextInput.call(plugin, view, from, to, text, deflt);
+            } finally {
+              activeTextInput = prevInput;
+            }
+          };
+        }
+      }
+    }
+    return next;
   });
 }

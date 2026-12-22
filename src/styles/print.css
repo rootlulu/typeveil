@@ -161,7 +161,8 @@ body.exported-paper {
   .typeveil-prosemirror .typeveil-active-heading::before,
   .typeveil-prosemirror .typeveil-active-mark::before,
   .typeveil-prosemirror .typeveil-active-mark::after,
-  .typeveil-prosemirror .typeveil-pending-mark {
+  .typeveil-prosemirror .typeveil-pending-mark,
+  .typeveil-prosemirror .typeveil-pending-mark-caret {
     content: none !important;
     display: none !important;
   }
