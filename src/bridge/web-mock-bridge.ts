@@ -105,7 +105,7 @@ const mockUpdateProgressListeners = new Set<(payload: UpdateProgressPayload) => 
 
 let mockUpdateState: UpdateCheckResult = {
   available: false,
-  currentVersion: '0.3.6',
+  currentVersion: '0.3.7',
   version: null,
   pubDate: null,
   notes: null,
